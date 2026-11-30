@@ -72,5 +72,14 @@ class FileStore:
     def raw_path(self, document: Document) -> Path:
         return self.path(f"documents/{document.id}/{document.version}/raw{Path(document.filename).suffix.lower()}")
 
+    def source_bytes(self) -> int:
+        total = 0
+        for path in self.root.glob("documents/*/*/raw.*"):
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                continue  # Concurrent deletion.
+        return total
+
     def documents(self) -> list[dict]:
         return [json.loads(p.read_text()) for p in sorted(self.root.glob("documents/*/*/metadata.json"))]

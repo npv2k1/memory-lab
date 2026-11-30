@@ -126,3 +126,16 @@ docker compose -f docker-compose.enterprise.yml up -d --scale api=4 --scale work
 ```
 
 > **Lưu ý khi scale đa máy chủ (Multi-Node / Kubernetes)**: thay named volume `shared_artifacts` bằng storage chia sẻ RWX (NFS / EFS / CephFS) hoặc chuyển hoàn toàn sang đọc/ghi trực tiếp qua MinIO/S3 (`S3ObjectMirror`), chạy Qdrant ở chế độ distributed cluster, và cấu hình PostgreSQL Primary + Read Replica.
+
+## Workspace nhiều team
+
+Mỗi tenant là một team. Người dùng đăng nhập qua OIDC, có một vai trò riêng cho từng team. Người tạo tổ chức có thể tạo team trong tổ chức đó. Quyền truy cập tài liệu, memory, jobs và MCP HTTP được kiểm tra theo team trong từng request. API key và JWT cấp từ key giữ phạm vi team, kể cả key có vai trò admin. Hãy chuyển tích hợp quản lý toàn nền tảng sang bootstrap secret ở phía server trước khi nâng cấp.
+
+Khai báo `WORKSPACE_URL` là origin HTTPS của giao diện, cùng `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` và một `JWT_SECRET` ngẫu nhiên dùng chung giữa các replica. Đăng ký callback `https://<host>/api/auth/oidc/callback` tại IdP. Tài khoản nhận lời mời cần claim email đã xác minh. Cấu hình SMTP STARTTLS qua các biến trong `.env.enterprise.example`.
+
+1. Đăng nhập ở thanh bên. Tạo tổ chức đầu tiên hoặc mở liên kết mời. Trong “Tổ chức và team”, chọn một tổ chức mình sở hữu để tạo thêm team.
+2. Trong “Quản trị team”, admin mời thành viên, gửi lại hoặc hủy lời mời, sửa vai trò và gỡ thành viên. Lời mời hết hạn sau 7 ngày. Team phải giữ ít nhất một admin sau khi đã có admin cá nhân.
+3. Chọn team ở thanh bên. URL giữ team của từng tab. Session cá nhân hết hạn sau 8 giờ. Các lời gọi phía server bằng API key vẫn dùng header như trước.
+4. Dashboard quản trị đếm phiên bản tài liệu, memory và byte file nguồn hiện tại. Số job chạy gồm job đang chờ hủy. Platform operator đặt giới hạn qua `PUT /workspace/job-limit` với `{"limit":2}` hoặc `PUT /workspace/storage-limit` với `{"bytes":1073741824}`, kèm bootstrap secret và team đích. Mặc định mỗi team có 2 suất worker và không giới hạn byte nguồn. `POST /jobs/{id}/cancel` hủy ngay job đang xếp hàng. Job đang chạy giữ suất đến khi bước xử lý kết thúc. `POST /jobs/{id}/retry` xếp lại job đã hủy hoặc lỗi.
+
+Khi nâng cấp, sao lưu metadata DB. Migration tự ánh xạ từng tenant hiện có vào một tổ chức riêng, giữ nguyên ID, API key và đường dẫn dữ liệu. Admin có thể mời người quản trị đầu tiên của team cũ qua API bằng key quản trị của team. Các nhãn Neo4j mới tách theo team; bản sao đồ thị trên filesystem lưu dữ liệu cũ.

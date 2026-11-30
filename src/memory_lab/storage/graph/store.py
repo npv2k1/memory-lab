@@ -219,13 +219,18 @@ class Neo4jGraphStore:
         database: str = "neo4j",
         *,
         mirror: FileGraphStore | None = None,
+        namespace: str = "",
     ):
+        from hashlib import sha256
+        self.label_suffix = "_" + sha256(namespace.encode()).hexdigest() if namespace else ""
         self.url = url.rstrip("/")
         self.auth = (user, password)
         self.database = database
         self.mirror = mirror
 
     def _cypher(self, statements: list[dict[str, Any]]) -> dict[str, Any]:
+        if self.label_suffix:
+            statements = [{**item, "statement": item["statement"].replace(":MemoryRecord", ":MemoryRecord" + self.label_suffix).replace(":Entity", ":Entity" + self.label_suffix).replace(":RELATED", ":RELATED" + self.label_suffix)} for item in statements]
         endpoint = f"{self.url}/db/{self.database}/tx/commit"
         with httpx.Client(timeout=15, auth=self.auth) as client:
             response = client.post(endpoint, json={"statements": statements})
@@ -319,6 +324,8 @@ class Neo4jGraphStore:
                 ]
             )
             rows = payload["results"][0]["data"]
+            if self.label_suffix and not rows and self.mirror:
+                return self.mirror.query_by_entities(entities, limit=limit, predicates=predicates)
             return [(row["row"][0], float(row["row"][1])) for row in rows]
         except Exception:
             if self.mirror:

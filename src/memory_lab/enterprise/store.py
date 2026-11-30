@@ -8,6 +8,7 @@ import threading
 from typing import Any
 from uuid import uuid4
 from memory_lab.core.models import utc_now_iso
+from memory_lab.enterprise.workspaces import SCHEMA
 
 
 def hash_secret(raw: str) -> str:
@@ -91,8 +92,8 @@ class EnterpriseStore:
                 import psycopg  # type: ignore[import-not-found]
                 self._psycopg = psycopg
                 self._pg = True
-            except ImportError:
-                self._pg = False
+            except ImportError as exc:
+                raise RuntimeError("PostgreSQL configuration requires psycopg") from exc
 
         self.sqlite_path = self.data_dir / "enterprise.db"
         self._init_schema()
@@ -121,6 +122,7 @@ class EnterpriseStore:
             else:
                 conn = sqlite3.connect(str(self.sqlite_path), timeout=30)
                 conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 try:
@@ -151,10 +153,26 @@ class EnterpriseStore:
         cur.close()
         return count
 
-    def _init_schema(self) -> None:
+    @contextmanager
+    def write_transaction(self):
         with self._conn() as conn:
-            for ddl in SCHEMA_SQL:
+            if self._pg:
+                conn.execute("SELECT pg_advisory_xact_lock(18492871)")
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def _legacy_team(self, conn, tenant, name):
+        org = "legacy:" + tenant
+        self._execute(conn, "INSERT INTO organizations(id,name) VALUES(?,?) ON CONFLICT(id) DO NOTHING", (org,name))
+        self._execute(conn, "INSERT INTO teams(id,org_id) VALUES(?,?) ON CONFLICT(id) DO NOTHING", (tenant,org))
+
+    def _init_schema(self) -> None:
+        with self.write_transaction() as conn:
+            for ddl in SCHEMA_SQL + SCHEMA:
                 self._execute(conn, ddl)
+            for row in self._fetchall(conn, "SELECT id,name FROM tenants WHERE id NOT IN (SELECT id FROM teams)"):
+                self._legacy_team(conn,row["id"],row["name"])
 
     # --- Tenants ---
 
@@ -169,9 +187,9 @@ class EnterpriseStore:
         rate_limit_rpm: int = 600,
     ) -> dict[str, Any]:
         safe_id = tenant_id.strip().lower()
-        if not safe_id or "/" in safe_id or ".." in safe_id:
+        if not safe_id or safe_id == "." or "/" in safe_id or ".." in safe_id:
             raise ValueError("Invalid tenant_id")
-        with self._conn() as conn:
+        with self.write_transaction() as conn:
             existing = self._fetchone(conn, "SELECT * FROM tenants WHERE id = ?", (safe_id,))
             if existing:
                 return existing
@@ -182,6 +200,7 @@ class EnterpriseStore:
                 "VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
                 (safe_id, name, plan, max_documents, max_memories, rate_limit_rpm, now),
             )
+            self._legacy_team(conn,safe_id,name)
             return self._fetchone(conn, "SELECT * FROM tenants WHERE id = ?", (safe_id,)) or {}
 
     def get_tenant(self, tenant_id: str) -> dict[str, Any] | None:
@@ -232,6 +251,10 @@ class EnterpriseStore:
                 return None
             return row
 
+    def active_key(self, key_id):
+        with self._conn() as conn:
+            return self._fetchone(conn, "SELECT id FROM api_keys WHERE id=? AND revoked=0", (key_id,))
+
     def list_api_keys(self, tenant_id: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:
             if tenant_id:
@@ -246,8 +269,10 @@ class EnterpriseStore:
                 "SELECT id, tenant_id, name, role, key_prefix, revoked, created_at FROM api_keys ORDER BY created_at DESC",
             )
 
-    def revoke_api_key(self, key_id: str) -> bool:
+    def revoke_api_key(self, key_id: str, tenant_id: str | None = None) -> bool:
         with self._conn() as conn:
+            if tenant_id is not None:
+                return self._execute(conn, "UPDATE api_keys SET revoked=1 WHERE id=? AND tenant_id=?", (key_id,tenant_id)) > 0
             return self._execute(conn, "UPDATE api_keys SET revoked = 1 WHERE id = ?", (key_id,)) > 0
 
     # --- Async Jobs ---
@@ -286,8 +311,10 @@ class EnterpriseStore:
 
     def claim_next_queued_job(self, worker_id: str) -> dict[str, Any] | None:
         now = utc_now_iso()
-        with self._conn() as conn:
-            row = self._fetchone(conn, "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
+        with self.write_transaction() as conn:
+            row = self._fetchone(conn, """SELECT j.* FROM jobs j JOIN teams t ON t.id=j.tenant_id
+                WHERE j.status='queued' AND t.job_limit > (SELECT count(*) FROM jobs r
+                WHERE r.tenant_id=j.tenant_id AND r.status IN ('running','cancelling')) ORDER BY j.created_at,j.id LIMIT 1""")
             if not row:
                 return None
             updated = self._execute(
@@ -299,6 +326,25 @@ class EnterpriseStore:
             if updated == 0:
                 return None
             return self._decode_job(self._fetchone(conn, "SELECT * FROM jobs WHERE id = ?", (row["id"],)))
+
+    def transition_job(self, tenant_id, job_id, action):
+        with self.write_transaction() as conn:
+            sql = "SELECT status FROM jobs WHERE id=? AND tenant_id=?"
+            job = self._fetchone(conn, sql + (" FOR UPDATE" if self._pg else ""), (job_id,tenant_id))
+            if not job:
+                raise FileNotFoundError(job_id)
+            state = job["status"]
+            if action == "retry" and state in {"cancelled", "failed"}:
+                target = "queued"
+            elif action == "cancel" and state in {"queued","running"}:
+                target = "cancelled" if state == "queued" else "cancelling"
+            elif (action == "retry" and state == "queued") or (action == "cancel" and state in {"cancelled","cancelling"}):
+                return state
+            else:
+                raise ValueError("Job transition not available")
+            self._execute(conn, "UPDATE jobs SET status=?,error=NULL,result_json=NULL,updated_at=? WHERE id=?",
+                          (target,utc_now_iso(),job_id))
+            return target
 
     def update_job(
         self,
@@ -314,7 +360,7 @@ class EnterpriseStore:
         with self._conn() as conn:
             self._execute(
                 conn,
-                "UPDATE jobs SET status = ?, progress = ?, result_json = ?, error = ?, "
+                "UPDATE jobs SET status = CASE WHEN status='cancelling' THEN 'cancelled' ELSE ? END, progress = ?, result_json = ?, error = ?, "
                 "worker_id = COALESCE(?, worker_id), updated_at = ? WHERE id = ?",
                 (
                     status,

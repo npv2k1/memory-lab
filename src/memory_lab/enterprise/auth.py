@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import HTTPException, Request
 from memory_lab.core.config import Settings
 from memory_lab.enterprise.store import EnterpriseStore
+from memory_lab.enterprise.workspaces import Workspaces
 
 Role = Literal["viewer", "editor", "admin"]
 ROLE_ORDER: dict[str, int] = {"viewer": 1, "editor": 2, "admin": 3}
@@ -86,11 +87,10 @@ class AuthService:
             if not key_row:
                 raise HTTPException(status_code=401, detail="Invalid or revoked API key")
             tenant = key_row["tenant_id"]
-            if requested_tenant and requested_tenant != tenant and key_row["role"] != "admin":
+            if requested_tenant and requested_tenant != tenant:
                 raise HTTPException(status_code=403, detail="Cross-tenant access denied")
-            target_tenant = requested_tenant if (requested_tenant and key_row["role"] == "admin") else tenant
             return AuthContext(
-                tenant_id=target_tenant,
+                tenant_id=tenant,
                 actor=f"key:{key_row['id']}:{key_row['name']}",
                 role=key_row["role"],  # type: ignore[arg-type]
                 auth_method="api_key",
@@ -103,19 +103,31 @@ class AuthService:
                 claims = verify_jwt(token, self.settings.jwt_secret)
             except Exception as exc:
                 raise HTTPException(status_code=401, detail=f"Invalid bearer token: {exc}") from exc
+            actor = str(claims.get("sub", ""))
+            if actor.startswith("key:") and not self.store.active_key(actor.split(":")[1]):
+                raise HTTPException(401, "API key revoked")
             tenant = str(claims.get("tenant_id", self.settings.default_tenant_id))
             role = str(claims.get("role", "viewer"))
             if role not in ROLE_ORDER:
                 raise HTTPException(status_code=401, detail="Invalid token role")
-            if requested_tenant and requested_tenant != tenant and role != "admin":
+            if requested_tenant and requested_tenant != tenant:
                 raise HTTPException(status_code=403, detail="Cross-tenant access denied")
-            target_tenant = requested_tenant if (requested_tenant and role == "admin") else tenant
             return AuthContext(
-                tenant_id=target_tenant,
+                tenant_id=tenant,
                 actor=str(claims.get("sub", "jwt-user")),
                 role=role,  # type: ignore[arg-type]
                 auth_method="jwt",
             )
+
+        token = request.cookies.get("mlab_session")
+        if token and self.settings.auth_mode == "enterprise":
+            user = Workspaces(self.store).user(token)
+            with self.store._conn() as conn:
+                team = self.store._fetchone(conn, "SELECT team_id AS id,role FROM memberships WHERE user_id=? AND team_id=?",
+                                            (user["id"],requested_tenant))
+            if not team:
+                raise HTTPException(403, "Select an active team membership")
+            return AuthContext(team["id"], user["id"], team["role"], "session")
 
         # 4. Open mode (local dev / single-tenant / E2E backwards compatibility)
         if self.settings.auth_mode == "disabled":

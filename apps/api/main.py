@@ -88,6 +88,7 @@ def create_app(
                 settings.neo4j_password,
                 settings.neo4j_database,
                 mirror=file_graph,
+                namespace=settings.default_tenant_id if settings.auth_mode == "enterprise" else "",
             )
             if settings.neo4j_url
             else file_graph
@@ -101,6 +102,8 @@ def create_app(
             default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         )
 
+    base_embedding = pipeline.embedding
+    base_identity = pipeline.embedding_identity
     embedding_settings_service = EmbeddingSettingsService()
     if not injected_pipeline:
         embedding_settings_service.apply_persisted_if_exists(
@@ -124,7 +127,7 @@ def create_app(
         atlas=atlas,
         mcp=mcp_server,
     )
-    registry = TenantContextRegistry(settings, default_services)
+    registry = TenantContextRegistry(settings, default_services, base_embedding=base_embedding, base_identity=base_identity)
     ent_store = EnterpriseStore(store.root, settings.database_url)
     auth_service = AuthService(settings, ent_store)
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
@@ -160,14 +163,14 @@ def create_app(
 
         rl_headers: dict[str, str] = {}
         if request.url.path not in {"/health", "/ready", "/metrics"} and settings.rate_limit_rpm > 0:
-            tenant_hint = ""
-            raw_key = request.headers.get("X-API-Key", "").strip()
-            if raw_key:
-                key_row = ent_store.lookup_api_key(raw_key)
-                if key_row:
-                    tenant_hint = key_row["tenant_id"]
-            if not tenant_hint:
-                tenant_hint = request.headers.get("X-Tenant-ID", settings.default_tenant_id).strip().lower() or settings.default_tenant_id
+            try:
+                request.state.verified_context = auth_service.authenticate(request)
+                tenant_hint = request.state.verified_context.tenant_id
+            except HTTPException:
+                # A rejected request with a valid service credential still consumes its own budget.
+                key = request.headers.get("X-API-Key")
+                owner = ent_store.lookup_api_key(key) if key else None
+                tenant_hint = owner["tenant_id"] if owner else "unauthenticated"
             tenant_row = ent_store.get_tenant(tenant_hint)
             limit_rpm = int(tenant_row["rate_limit_rpm"]) if tenant_row else settings.rate_limit_rpm
             allowed, limit, remaining = rate_limiter.check(tenant_hint, limit_rpm=limit_rpm)
@@ -208,7 +211,7 @@ def create_app(
         return response
 
     def resolve(request: Request, required_role: Role = "viewer") -> tuple[AuthContext, TenantServices]:
-        ctx = auth_service.authenticate(request)
+        ctx = getattr(request.state, "verified_context", None) or auth_service.authenticate(request)
         auth_service.require_role(ctx, required_role)
         request.state.auth_ctx = ctx
         return ctx, registry.get(ctx.tenant_id)
@@ -225,6 +228,9 @@ def create_app(
                     "Enable AUTH_MODE=enterprise or provide a valid X-Admin-Secret.",
                 )
         return resolve(request, "admin")
+
+    from apps.api.workspaces import install_workspaces
+    install_workspaces(app, settings, ent_store, resolve, resolve_admin)
 
     @app.exception_handler(FileNotFoundError)
     async def missing(_request, _exc):
@@ -276,6 +282,8 @@ def create_app(
     @app.post("/auth/token")
     def issue_token(request: Request):
         ctx = auth_service.authenticate(request)
+        if ctx.auth_method != "api_key":
+            raise HTTPException(403, "API key required for token exchange")
         return auth_service.issue_token_for_context(ctx)
 
     @app.get("/auth/me")
@@ -296,12 +304,16 @@ def create_app(
 
     @app.get("/admin/tenants")
     def admin_list_tenants(request: Request):
-        resolve_admin(request)
+        ctx, _ = resolve_admin(request)
+        if ctx.auth_method != "admin_secret":
+            raise HTTPException(403, "Platform operator required")
         return ent_store.list_tenants()
 
     @app.post("/admin/tenants", status_code=201)
     def admin_create_tenant(request: Request, payload: TenantCreateRequest):
-        resolve_admin(request)
+        ctx, _ = resolve_admin(request)
+        if ctx.auth_method != "admin_secret":
+            raise HTTPException(403, "Platform operator required")
         return ent_store.ensure_tenant(
             payload.id,
             payload.name,
@@ -314,18 +326,22 @@ def create_app(
     @app.get("/admin/api-keys")
     def admin_list_api_keys(request: Request, tenant_id: str | None = Query(None)):
         ctx, _svc = resolve_admin(request)
+        if tenant_id and tenant_id != ctx.tenant_id and ctx.auth_method != "admin_secret":
+            raise HTTPException(403, "Team mismatch")
         return ent_store.list_api_keys(tenant_id=tenant_id or ctx.tenant_id)
 
     @app.post("/admin/api-keys", status_code=201)
     def admin_create_api_key(request: Request, payload: ApiKeyCreateRequest):
         ctx, _svc = resolve_admin(request)
         target_tenant = payload.tenant_id or ctx.tenant_id
+        if target_tenant != ctx.tenant_id and ctx.auth_method != "admin_secret":
+            raise HTTPException(403, "Team mismatch")
         return ent_store.create_api_key(target_tenant, payload.name, payload.role)
 
     @app.delete("/admin/api-keys/{key_id}")
     def admin_revoke_api_key(request: Request, key_id: str):
-        resolve_admin(request)
-        if not ent_store.revoke_api_key(key_id):
+        ctx, _ = resolve_admin(request)
+        if not ent_store.revoke_api_key(key_id, None if ctx.auth_method == "admin_secret" else ctx.tenant_id):
             raise HTTPException(404, "API key not found")
         return {"id": key_id, "revoked": True}
 
@@ -402,14 +418,23 @@ def create_app(
     def upload(request: Request, file: UploadFile = File(...), document_id: UUID | None = None):
         ctx, svc = resolve(request, "editor")
         tenant = ent_store.get_tenant(ctx.tenant_id)
-        if tenant and len(svc.store.documents()) >= int(tenant["max_documents"]):
-            raise HTTPException(429, "Tenant max_documents quota reached")
         content = file.file.read(settings.max_upload_bytes + 1)
         if len(content) > settings.max_upload_bytes:
             raise HTTPException(413, "File exceeds MAX_UPLOAD_BYTES")
         if not content:
             raise HTTPException(422, "File is empty")
-        doc = svc.ingestion.ingest(file.filename or "document.txt", content, str(document_id) if document_id else None)
+        from memory_lab.storage.filesystem.store import digest
+        version = digest(content)
+        with svc.store.lock("upload-quota"):
+            if not svc.store.path(f"documents/{document_id or version}/{version}/metadata.json").exists():
+                if tenant and len(svc.store.documents()) >= int(tenant["max_documents"]):
+                    raise HTTPException(429, "Tenant max_documents quota reached")
+                with ent_store._conn() as conn:
+                    quota = ent_store._fetchone(conn, "SELECT max_source_bytes FROM teams WHERE id=?", (ctx.tenant_id,))
+                maximum = quota and quota["max_source_bytes"]
+                if maximum is not None and svc.store.source_bytes() + len(content) > maximum:
+                    raise HTTPException(429, "Team storage quota reached")
+            doc = svc.ingestion.ingest(file.filename or "document.txt", content, str(document_id) if document_id else None)
         if s3_mirror.enabled:
             s3_mirror.put_object(
                 f"tenants/{ctx.tenant_id}/documents/{doc.id}/{doc.version}/{doc.filename}",
