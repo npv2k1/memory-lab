@@ -34,3 +34,12 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     metrics_enabled: bool = True
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    workspace_url: str = "https://localhost"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_from: str = "memory-lab@localhost"
+    smtp_user: str = ""
+    smtp_password: str = ""

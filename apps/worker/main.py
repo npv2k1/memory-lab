@@ -39,7 +39,8 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     file_graph = FileGraphStore(store)
     graph = (
         Neo4jGraphStore(
-            settings.neo4j_url, settings.neo4j_user, settings.neo4j_password, settings.neo4j_database, mirror=file_graph
+            settings.neo4j_url, settings.neo4j_user, settings.neo4j_password, settings.neo4j_database, mirror=file_graph,
+            namespace=settings.default_tenant_id if settings.auth_mode == "enterprise" else "",
         )
         if settings.neo4j_url
         else file_graph

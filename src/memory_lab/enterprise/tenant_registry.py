@@ -37,7 +37,11 @@ class TenantContextRegistry:
         default_services: TenantServices,
         *,
         max_cached_tenants: int = 128,
+        base_embedding=None,
+        base_identity=None,
     ):
+        self.base_embedding = base_embedding or default_services.pipeline.embedding
+        self.base_identity = base_identity or default_services.pipeline.embedding_identity
         self.settings = settings
         self.default_services = default_services
         self.max_cached_tenants = max_cached_tenants
@@ -65,8 +69,8 @@ class TenantContextRegistry:
             else:
                 tenant_index = base_index
 
-            emb = self.default_services.pipeline.embedding
-            emb_id = f"{safe_id}:{self.default_services.pipeline.embedding_identity}"
+            emb = self.base_embedding
+            emb_id = f"{safe_id}:{self.base_identity}"
             pipeline = DocumentPipeline(store, emb, tenant_index, emb_id)
 
             file_graph = FileGraphStore(store)
@@ -77,6 +81,7 @@ class TenantContextRegistry:
                     self.settings.neo4j_password,
                     self.settings.neo4j_database,
                     mirror=file_graph,
+                    namespace=safe_id,
                 )
                 if self.settings.neo4j_url
                 else file_graph

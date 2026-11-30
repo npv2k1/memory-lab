@@ -51,7 +51,6 @@ class JobQueue:
     ) -> dict[str, Any]:
         wid = worker_id or socket.gethostname()
         job_id = job["id"]
-        self.store.update_job(job_id, status="running", progress=25, worker_id=wid)
         try:
             tenant_services = registry.get(job["tenant_id"])
             if job["job_type"] == "document_process":
@@ -84,13 +83,7 @@ class JobQueue:
         wid = worker_id or socket.gethostname()
         if self._redis is not None:
             try:
-                popped = self._redis.brpop(REDIS_QUEUE_KEY, timeout=block_seconds)
-                if popped:
-                    raw_id = popped[1]
-                    job_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-                    job = self.store.get_job(job_id)
-                    if job and job["status"] == "queued":
-                        return self.execute_job(job, registry, worker_id=wid)
+                self._redis.brpop(REDIS_QUEUE_KEY, timeout=block_seconds)
             except Exception:
                 pass
 

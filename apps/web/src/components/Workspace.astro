@@ -1,0 +1,27 @@
+<section id="workspace-panel" class="card card-pad" hidden>
+  <div id="personal-controls" hidden>
+    <label class="field-label" for="workspace-select">Team đang mở</label>
+    <select id="workspace-select" class="input"></select>
+    <button id="workspace-logout" class="btn">Đăng xuất</button>
+    <details>
+      <summary>Tổ chức và team</summary>
+      <form id="workspace-create">
+        <label>Tên <input class="input" name="name" required maxlength="120" /></label>
+        <select class="input" name="org" aria-label="Tổ chức"><option value="">Tạo tổ chức mới</option></select>
+        <button class="btn" type="submit">Tạo</button>
+      </form>
+    </details>
+    <details id="workspace-admin" hidden>
+      <summary>Quản trị team</summary>
+      <p id="workspace-usage"></p>
+      <form id="workspace-invite">
+        <label>Email <input class="input" name="email" type="email" required /></label>
+        <select name="role" class="input" aria-label="Vai trò"><option>viewer</option><option>editor</option><option>admin</option></select>
+        <button class="btn" type="submit">Mời thành viên</button>
+      </form>
+      <div id="workspace-members"></div>
+    </details>
+  </div>
+  <a id="workspace-login" class="btn" href="/api/auth/oidc/login" hidden>Đăng nhập</a>
+  <p id="workspace-message" role="status"></p>
+</section>

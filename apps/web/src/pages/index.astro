@@ -1,5 +1,6 @@
 ---
 import '../styles/app.css';
+import Workspace from '../components/Workspace.astro';
 ---
 <!doctype html>
 <html lang="vi">
@@ -24,6 +25,7 @@ import '../styles/app.css';
       </div>
     </div>
 
+    <Workspace />
     <nav class="nav-primary" role="tablist" aria-label="Tác vụ chính">
       <button type="button" class="nav-item is-active" data-screen="ask" role="tab" aria-selected="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -674,6 +676,7 @@ import '../styles/app.css';
 <div id="toast-rack" class="toast-rack" aria-live="polite"></div>
 
 <script>
+import { initWorkspace, workspaceHeaders } from "../lib/workspace";
 import {
   renderTopicTreemap,
   EgoGraphRenderer,
@@ -779,7 +782,7 @@ function authHeaders(): Record<string, string> {
     if (key.toLowerCase().startsWith('bearer ')) h['Authorization'] = key;
     else h['X-API-Key'] = key;
   }
-  return h;
+  return {...h,...workspaceHeaders()};
 }
 
 async function apiFetch(path: string, init?: RequestInit) {
@@ -2188,7 +2191,7 @@ async function loadDevEval() {
 
 // Restore persisted settings
 $input('api-endpoint').value = localStorage.getItem(STORAGE_KEYS.api) || '/api';
-$input('tenant-id').value = localStorage.getItem(STORAGE_KEYS.tenant) || '';
+$input('tenant-id').value = new URL(location.href).searchParams.get('team') || sessionStorage.getItem(STORAGE_KEYS.tenant) || '';
 applyDevModeUI();
 
 // Sidebar nav clicks
@@ -2464,7 +2467,7 @@ $('emb-settings-form').addEventListener('submit', async (ev) => {
 $('api-conn-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   localStorage.setItem(STORAGE_KEYS.api, $input('api-endpoint').value.trim() || '/api');
-  localStorage.setItem(STORAGE_KEYS.tenant, $input('tenant-id').value.trim());
+  sessionStorage.setItem(STORAGE_KEYS.tenant, $input('tenant-id').value.trim());
   await checkHealth();
   await loadAskIdleData();
   toast('Đã cập nhật kết nối API', 'ok');
@@ -2537,9 +2540,26 @@ $('btn-eval-compare').addEventListener('click', async () => {
   }
 });
 
-// Initial load
-checkHealth();
-loadAskIdleData();
+// Downloads also require the selected team and service credentials.
+document.addEventListener('click', async event => {
+  const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[download]');
+  if (!link || !Object.keys(authHeaders()).length) return;
+  const url = new URL(link.href);
+  const base = new URL(apiBase() + '/', location.href);
+  if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname + 'documents/')) return;
+  event.preventDefault();
+  try {
+    const res = await fetch(url, {headers:authHeaders()});
+    if (!res.ok) throw Error(String(res.status));
+    const blob = URL.createObjectURL(await res.blob());
+    const anchor = document.createElement('a');
+    anchor.href = blob; anchor.download = link.download || 'document';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(blob), 30000);
+  } catch (error) {toast(String(error), 'err');}
+});
+// Restore the tab workspace before issuing scoped reads.
+initWorkspace().finally(() => {checkHealth(); loadAskIdleData();});
 </script>
 </body>
 </html>
