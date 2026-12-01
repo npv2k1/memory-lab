@@ -100,6 +100,15 @@ uv run --no-sync pytest
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
 - `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`.
 
+### Action Log (debug)
+
+Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memory`, `search`, `pipeline`, `mcp`) được ghi kèm `request_id` (lấy từ header `X-Request-ID` hoặc tự sinh, trả về trong response header), tenant, thời gian xử lý và lỗi. Log nằm trong ring buffer bộ nhớ và file `DATA_DIR/logs/actions.jsonl` (tự xoay vòng sang `.1`); text dài bị cắt ở 300 ký tự, khoá bí mật bị mask.
+
+- `GET /logs/actions?kind=&status=ok|error&request_id=&q=&limit=200` — mới nhất trước, lọc theo tenant hiện tại.
+- `DELETE /logs/actions` — xoá log của tenant hiện tại (role `editor`).
+- UI: bật Developer Mode trong Cài đặt → **Action Log** (lọc, tự làm mới 3s, bấm `request_id` để xem cả chuỗi lời gọi của một request).
+- Cấu hình: `ACTION_LOG_ENABLED=true`, `ACTION_LOG_MAX_ENTRIES=5000`, `ACTION_LOG_FILE_MAX_MB=20`.
+
 ### Runtime Embedding Provider Settings
 
 - `GET /settings/embedding` xem cấu hình hiện tại (API key luôn được mask), namespace và danh sách presets.

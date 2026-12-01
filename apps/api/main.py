@@ -37,11 +37,16 @@ from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
 from memory_lab.mcp.server import MCPServer
+from memory_lab.observability import action_log, set_context
 from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
+
+
+# Polled by the UI / probes: logging them would drown out real actions.
+ACTION_LOG_SKIP_PATHS = {"/health", "/ready", "/metrics", "/logs/actions"}
 
 
 class TenantCreateRequest(BaseModel):
@@ -137,6 +142,12 @@ def create_app(
         region=settings.s3_region,
     )
     metrics = MetricsRegistry()
+    action_log.configure(
+        store.root / "logs" / "actions.jsonl",
+        max_entries=settings.action_log_max_entries,
+        max_file_bytes=settings.action_log_file_max_mb * 1024 * 1024,
+        enabled=settings.action_log_enabled,
+    )
 
     app = FastAPI(title="Memory Lab Enterprise", version="0.3.0")
     app.state.registry = registry
@@ -156,6 +167,7 @@ def create_app(
     async def enterprise_observability_and_ratelimit(request: Request, call_next):
         request_id = request.headers.get("X-Request-ID") or uuid4().hex[:16]
         request.state.request_id = request_id
+        set_context(request_id=request_id, tenant_id=None, actor=None)
         started = time.perf_counter()
 
         rl_headers: dict[str, str] = {}
@@ -178,13 +190,19 @@ def create_app(
             if not allowed:
                 metrics.observe_rate_limit(tenant_hint)
                 metrics.observe_request(request.method, request.url.path, 429, time.perf_counter() - started)
+                _log_request(request, 429, started, tenant_hint)
                 return JSONResponse(
                     status_code=429,
                     content={"detail": "Rate limit exceeded for tenant"},
                     headers={**rl_headers, "Retry-After": "60", "X-Request-ID": request_id},
                 )
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            _log_request(request, 500, started, None, error=f"{type(exc).__name__}: {exc}")
+            raise
+        _log_request(request, response.status_code, started, None)
         elapsed = time.perf_counter() - started
         metrics.observe_request(request.method, request.url.path, response.status_code, elapsed)
         response.headers["X-Request-ID"] = request_id
@@ -207,10 +225,29 @@ def create_app(
                 pass
         return response
 
+    def _log_request(request: Request, status_code: int, started: float, tenant_hint: str | None, error: str | None = None):
+        if request.method == "OPTIONS" or request.url.path in ACTION_LOG_SKIP_PATHS:
+            return
+        ctx: AuthContext | None = getattr(request.state, "auth_ctx", None)
+        action_log.record(
+            "http",
+            f"{request.method} {request.url.path}",
+            status="ok" if status_code < 400 else "error",
+            duration_ms=(time.perf_counter() - started) * 1000,
+            error=error,
+            tenant_id=(ctx.tenant_id if ctx else tenant_hint) or settings.default_tenant_id,
+            status_code=status_code,
+            query=str(request.url.query) or None,
+            client=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            actor=ctx.actor if ctx else None,
+        )
+
     def resolve(request: Request, required_role: Role = "viewer") -> tuple[AuthContext, TenantServices]:
         ctx = auth_service.authenticate(request)
         auth_service.require_role(ctx, required_role)
         request.state.auth_ctx = ctx
+        set_context(tenant_id=ctx.tenant_id, actor=ctx.actor)
         return ctx, registry.get(ctx.tenant_id)
 
     def resolve_admin(request: Request) -> tuple[AuthContext, TenantServices]:
@@ -333,6 +370,25 @@ def create_app(
     def admin_audit_logs(request: Request, limit: int = Query(100, ge=1, le=500)):
         ctx, _svc = resolve_admin(request)
         return ent_store.list_audit_logs(tenant_id=ctx.tenant_id, limit=limit)
+
+    # --- Action Log (request + outbound call trace) ---
+
+    @app.get("/logs/actions")
+    def list_action_logs(
+        request: Request,
+        kind: str | None = Query(None),
+        status: str | None = Query(None, pattern="^(ok|error)$"),
+        request_id: str | None = Query(None),
+        q: str | None = Query(None, max_length=200),
+        limit: int = Query(200, ge=1, le=2000),
+    ):
+        ctx, _svc = resolve(request, "viewer")
+        return action_log.query(tenant_id=ctx.tenant_id, kind=kind, status=status, request_id=request_id, q=q, limit=limit)
+
+    @app.delete("/logs/actions")
+    def clear_action_logs(request: Request):
+        ctx, _svc = resolve(request, "editor")
+        return {"cleared": action_log.clear(tenant_id=ctx.tenant_id)}
 
     # --- Runtime Embedding Provider Settings ---
 

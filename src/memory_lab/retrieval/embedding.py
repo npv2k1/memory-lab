@@ -1,4 +1,5 @@
 import httpx
+from memory_lab.observability import action_log
 
 
 class OpenAIEmbeddings:
@@ -13,12 +14,20 @@ class OpenAIEmbeddings:
         with httpx.Client(timeout=120, headers=headers) as client:
             for offset in range(0, len(texts), 32):
                 batch = texts[offset:offset + 32]
-                response = client.post(f"{self.base_url}/embeddings", json={"model": self.model, "input": batch})
-                response.raise_for_status()
-                items = sorted(response.json()["data"], key=lambda row: row["index"])
-                if [item["index"] for item in items] != list(range(len(batch))):
-                    raise ValueError("Invalid embedding batch response")
-                vectors.extend(item["embedding"] for item in items)
+                with action_log.span(
+                    "embedding", "embed", base_url=self.base_url, model=self.model, batch_size=len(batch),
+                    batch_offset=offset, total_texts=len(texts), chars=sum(len(t) for t in batch), sample=batch[0][:120],
+                ) as span:
+                    response = client.post(f"{self.base_url}/embeddings", json={"model": self.model, "input": batch})
+                    span["http_status"] = response.status_code
+                    if response.is_error:
+                        span["response_body"] = response.text[:500]
+                    response.raise_for_status()
+                    items = sorted(response.json()["data"], key=lambda row: row["index"])
+                    if [item["index"] for item in items] != list(range(len(batch))):
+                        raise ValueError("Invalid embedding batch response")
+                    span["dimension"] = len(items[0]["embedding"]) if items else 0
+                    vectors.extend(item["embedding"] for item in items)
         if any(not vector for vector in vectors) or len({len(v) for v in vectors}) > 1:
             raise ValueError("Invalid embedding dimensions")
         return vectors

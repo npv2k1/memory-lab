@@ -1,6 +1,7 @@
 from typing import Any
 from qdrant_client import QdrantClient, models
 from memory_lab.core.models import Chunk, Evidence
+from memory_lab.observability import action_log
 
 
 def create_qdrant_client(qdrant_url: str) -> QdrantClient:
@@ -43,7 +44,8 @@ class QdrantIndex:
                 models.PointStruct(id=chunk.id, vector=vector, payload=chunk.model_dump())
                 for chunk, vector in zip(chunks[offset:offset + 64], vectors[offset:offset + 64], strict=True)
             ]
-            self.client.upsert(name, points=points, wait=True)
+            with action_log.span("qdrant", "upsert", collection=name, points=len(points), batch_offset=offset):
+                self.client.upsert(name, points=points, wait=True)
 
     def search(
         self, vector: list[float], limit: int, namespace: str, filters: dict[str, str] | None = None
@@ -52,9 +54,11 @@ class QdrantIndex:
         if not self.client.collection_exists(name):
             return []
         query_filter = self._build_filter(filters)
-        hits = self.client.query_points(
-            name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
-        ).points
+        with action_log.span("qdrant", "query_points", collection=name, limit=limit, filters=filters) as span:
+            hits = self.client.query_points(
+                name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
+            ).points
+            span["hits"] = len(hits)
         result = []
         for hit in hits:
             chunk = Chunk.model_validate(hit.payload)
@@ -83,7 +87,8 @@ class QdrantIndex:
             models.PointStruct(id=pid, vector=vec, payload=payload)
             for pid, vec, payload in zip(point_ids, vectors, payloads, strict=True)
         ]
-        self.client.upsert(name, points=points, wait=True)
+        with action_log.span("qdrant", "upsert", collection=name, points=len(points)):
+            self.client.upsert(name, points=points, wait=True)
 
     def search_points(
         self, vector: list[float], limit: int, namespace: str, filters: dict[str, str] | None = None
@@ -92,9 +97,11 @@ class QdrantIndex:
         if not self.client.collection_exists(name):
             return []
         query_filter = self._build_filter(filters)
-        hits = self.client.query_points(
-            name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
-        ).points
+        with action_log.span("qdrant", "query_points", collection=name, limit=limit, filters=filters) as span:
+            hits = self.client.query_points(
+                name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
+            ).points
+            span["hits"] = len(hits)
         return [(str(hit.id), float(hit.score), dict(hit.payload or {})) for hit in hits]
 
     def delete_points(self, point_ids: list[str], namespace: str) -> None:

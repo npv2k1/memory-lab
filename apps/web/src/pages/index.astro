@@ -64,6 +64,10 @@ import '../styles/app.css';
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
           <span>Thử nghiệm &amp; Eval</span>
         </button>
+        <button type="button" class="nav-item" data-screen="dev-logs">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+          <span>Action Log</span>
+        </button>
       </nav>
     </div>
 
@@ -565,6 +569,53 @@ import '../styles/app.css';
       <div id="dev-atlas-selected" class="card card-pad" style="margin-top:14px;" hidden></div>
     </section>
 
+    <!-- ==================== DEV SCREEN 4: ACTION LOG ==================== -->
+    <section id="screen-dev-logs" class="screen screen-wide" hidden>
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Action Log</h1>
+          <p class="page-subtitle">Theo dõi request API và các lời gọi bên trong (embedding, Qdrant, memory, pipeline, MCP) theo request_id để debug.</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label style="display:flex;gap:6px;align-items:center;font-size:13px;color:var(--ink-secondary);">
+            <input type="checkbox" id="logs-auto" /> Tự làm mới
+          </label>
+          <button type="button" class="btn btn-sm" id="btn-logs-refresh">Làm mới</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-logs-clear">Xoá log</button>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+        <select id="logs-kind" class="filter-select">
+          <option value="">Mọi loại</option>
+          <option value="http">http</option>
+          <option value="embedding">embedding</option>
+          <option value="qdrant">qdrant</option>
+          <option value="memory">memory</option>
+          <option value="search">search</option>
+          <option value="pipeline">pipeline</option>
+          <option value="mcp">mcp</option>
+        </select>
+        <select id="logs-status" class="filter-select">
+          <option value="">Mọi trạng thái</option>
+          <option value="ok">ok</option>
+          <option value="error">error</option>
+        </select>
+        <input id="logs-q" class="input" style="max-width:260px;" placeholder="Tìm trong log (path, model, lỗi…)" />
+        <input id="logs-request-id" class="input" style="max-width:200px;font-family:var(--font-mono);" placeholder="request_id" />
+        <span id="logs-meta" style="font-size:12px;color:var(--ink-muted);"></span>
+      </div>
+
+      <div class="card" style="overflow:auto;">
+        <table class="data-table action-log-table">
+          <thead>
+            <tr><th>Thời gian</th><th>Loại</th><th>Action</th><th>Trạng thái</th><th style="text-align:right;">ms</th><th>request_id</th><th>Chi tiết</th></tr>
+          </thead>
+          <tbody id="logs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- ==================== DEV SCREEN 3: EXPERIMENTS & EVAL ==================== -->
     <section id="screen-dev-eval" class="screen screen-wide" hidden>
       <div class="page-header">
@@ -900,7 +951,10 @@ function switchScreen(screen: string) {
     loadDevAtlas();
   } else if (screen === 'dev-eval') {
     loadDevEval();
+  } else if (screen === 'dev-logs') {
+    loadActionLogs();
   }
+  syncLogsAutoRefresh();
 }
 
 function jumpToEntityEgoGraph(entityId: string) {
@@ -2056,6 +2110,114 @@ async function loadEmbeddingSettings() {
 }
 
 // ==================== DEV MODE SCREENS ====================
+
+// ==================== Action Log ====================
+
+let logsTimer: number | null = null;
+let logsCache: any[] = [];
+
+function logSummary(e: any): string {
+  const a = e.attrs || {};
+  const parts: string[] = [];
+  if (a.status_code) parts.push(`HTTP ${a.status_code}`);
+  if (a.model) parts.push(a.model);
+  if (a.batch_size) parts.push(`batch ${a.batch_size}`);
+  if (a.dimension) parts.push(`dim ${a.dimension}`);
+  if (a.collection) parts.push(a.collection);
+  if (a.points) parts.push(`${a.points} pts`);
+  if (a.hits !== undefined) parts.push(`${a.hits} hits`);
+  if (a.strategy) parts.push(a.strategy);
+  if (a.query) parts.push(`“${String(a.query).slice(0, 60)}”`);
+  if (a.mcp_error) parts.push(`MCP: ${a.mcp_error}`);
+  return parts.join(' · ');
+}
+
+async function loadActionLogs() {
+  const params = new URLSearchParams({ limit: '500' });
+  const kind = $select('logs-kind').value;
+  const status = $select('logs-status').value;
+  const q = $input('logs-q').value.trim();
+  const rid = $input('logs-request-id').value.trim();
+  if (kind) params.set('kind', kind);
+  if (status) params.set('status', status);
+  if (q) params.set('q', q);
+  if (rid) params.set('request_id', rid);
+  const tbody = $('logs-tbody');
+  try {
+    logsCache = await apiFetch(`/logs/actions?${params}`);
+    $('logs-meta').textContent = `${logsCache.length} bản ghi · ${logsCache.filter((e) => e.status === 'error').length} lỗi`;
+    if (!logsCache.length) {
+      tbody.innerHTML = `<tr><td colspan="7" style="color:var(--ink-muted);">Chưa có action nào khớp bộ lọc.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = logsCache
+      .map((e, i) => {
+        const time = new Date(e.ts).toLocaleTimeString('vi-VN', { hour12: false }) + '.' + String(new Date(e.ts).getMilliseconds()).padStart(3, '0');
+        return `
+          <tr class="${e.status === 'error' ? 'log-row-error' : ''}">
+            <td style="font-family:var(--font-mono);font-size:12px;white-space:nowrap;" title="${esc(e.ts)}">${esc(time)}</td>
+            <td><span class="tag-pill log-kind-${esc(e.kind)}">${esc(e.kind)}</span></td>
+            <td style="font-family:var(--font-mono);font-size:12.5px;">${esc(e.action)}</td>
+            <td><span class="log-status ${e.status === 'error' ? 'is-err' : 'is-ok'}">${esc(e.status)}</span></td>
+            <td style="text-align:right;font-family:var(--font-mono);font-size:12px;">${e.duration_ms ?? ''}</td>
+            <td>${e.request_id ? `<button type="button" class="btn btn-ghost btn-sm log-rid" data-log-rid="${esc(e.request_id)}">${esc(e.request_id)}</button>` : ''}</td>
+            <td style="font-size:12.5px;color:var(--ink-secondary);">
+              ${e.error ? `<div style="color:var(--danger);">${esc(e.error)}</div>` : ''}
+              <div>${esc(logSummary(e))}</div>
+              <button type="button" class="btn btn-ghost btn-sm" style="padding:2px 0;" data-log-detail="${i}">JSON</button>
+              <pre class="code-box" data-log-pre="${i}" hidden></pre>
+            </td>
+          </tr>`;
+      })
+      .join('');
+  } catch (err: any) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--danger);">${esc(err.message)}</td></tr>`;
+  }
+}
+
+function syncLogsAutoRefresh() {
+  const on = activeScreen === 'dev-logs' && $input('logs-auto').checked;
+  if (on && logsTimer === null) logsTimer = window.setInterval(loadActionLogs, 3000);
+  if (!on && logsTimer !== null) {
+    clearInterval(logsTimer);
+    logsTimer = null;
+  }
+}
+
+$('logs-tbody').addEventListener('click', (ev) => {
+  const target = ev.target as HTMLElement;
+  const rid = target.closest<HTMLElement>('[data-log-rid]')?.dataset.logRid;
+  if (rid) {
+    $input('logs-request-id').value = rid;
+    loadActionLogs();
+    return;
+  }
+  const idx = target.closest<HTMLElement>('[data-log-detail]')?.dataset.logDetail;
+  if (idx !== undefined) {
+    const pre = document.querySelector<HTMLElement>(`[data-log-pre="${idx}"]`);
+    if (!pre) return;
+    pre.hidden = !pre.hidden;
+    if (!pre.hidden) pre.textContent = JSON.stringify(logsCache[Number(idx)], null, 2);
+  }
+});
+['logs-kind', 'logs-status'].forEach((id) => $(id).addEventListener('change', loadActionLogs));
+['logs-q', 'logs-request-id'].forEach((id) =>
+  $(id).addEventListener('keydown', (ev) => {
+    if ((ev as KeyboardEvent).key === 'Enter') loadActionLogs();
+  })
+);
+$('btn-logs-refresh').addEventListener('click', loadActionLogs);
+$input('logs-auto').addEventListener('change', syncLogsAutoRefresh);
+$('btn-logs-clear').addEventListener('click', async () => {
+  if (!confirm('Xoá toàn bộ action log của tenant hiện tại?')) return;
+  try {
+    const res = await apiFetch('/logs/actions', { method: 'DELETE' });
+    toast(`Đã xoá ${res.cleared} bản ghi`, 'ok');
+    loadActionLogs();
+  } catch (err: any) {
+    toast(err.message, 'err');
+  }
+});
 
 async function loadDevPipelineRuns() {
   const list = $('dev-runs-list');

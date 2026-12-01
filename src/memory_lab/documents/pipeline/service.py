@@ -1,6 +1,7 @@
 import json
 import logging
 import shutil
+from memory_lab.observability import action_log
 from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import Evidence, PipelineConfig, PipelineStageName, SearchMode, utc_now_iso
 from memory_lab.documents.chunkers.service import ChunkingService
@@ -121,6 +122,15 @@ class DocumentPipeline:
         self.store.put(f"{prefix}/manifest.json", manifest)
 
     def process(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
+        with action_log.span(
+            "pipeline", "process", document_id=identity, version=document_version,
+            parser=config.parser, chunker=config.chunker, enrich=config.enrich,
+        ) as span:
+            manifest = self._process(identity, document_version, config)
+            span.update(pipeline_run_id=manifest.get("pipeline_run_id"), chunk_count=manifest.get("chunk_count"))
+            return manifest
+
+    def _process(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
         doc, spec, run_id = self._validate_and_spec(identity, document_version, config)
         prefix = f"runs/{run_id}"
         now = utc_now_iso()
@@ -409,6 +419,28 @@ class DocumentPipeline:
         mode: SearchMode = "dense",
         dedupe: bool = True,
     ) -> list[Evidence]:
+        with action_log.span(
+            "search", f"documents.{mode}", query=query, limit=limit, document_id=document_id,
+            version=version, pipeline_run_id=pipeline_run_id, dedupe=dedupe,
+        ) as span:
+            hits = self._search(
+                query, limit, document_id=document_id, version=version,
+                pipeline_run_id=pipeline_run_id, mode=mode, dedupe=dedupe,
+            )
+            span["hits"] = len(hits)
+            return hits
+
+    def _search(
+        self,
+        query: str,
+        limit: int,
+        *,
+        document_id: str | None = None,
+        version: str | None = None,
+        pipeline_run_id: str | None = None,
+        mode: SearchMode = "dense",
+        dedupe: bool = True,
+    ) -> list[Evidence]:
         filters = {
             k: v
             for k, v in {
@@ -438,8 +470,9 @@ class DocumentPipeline:
             try:
                 vector = self.embedding.embed([query])[0]
                 dense_hits = self._dense_search(vector, candidate_limit, filters)
-            except Exception:
+            except Exception as exc:
                 logger.warning("hybrid_search_dense_unavailable_falling_back_to_sparse")
+                action_log.record("search", "documents.hybrid.dense_fallback", status="error", error=f"{type(exc).__name__}: {exc}")
             fused = fuse_evidence(dense_hits, sparse_hits, fetch_limit)
             return self._dedupe_hits(fused, limit) if should_dedupe else fused[:limit]
 
