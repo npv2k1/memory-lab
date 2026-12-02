@@ -1817,3 +1817,16 @@ a:hover {
     grid-template-columns: 1fr auto;
   }
 }
+
+/* Action Log */
+.action-log-table td { padding: 8px 12px; }
+.action-log-table .code-box { margin-top: 6px; max-height: 320px; }
+.log-row-error { background: var(--danger-soft); }
+.data-table tbody tr.log-row-error:hover { background: #fbe1e1; }
+.log-status { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: var(--radius-pill); }
+.log-status.is-ok { color: var(--accent); background: var(--accent-soft); }
+.log-status.is-err { color: var(--danger); background: var(--danger-soft); }
+.log-rid { font-family: var(--font-mono); font-size: 11.5px; padding: 2px 0; color: var(--info); }
+.log-kind-embedding { color: var(--info); }
+.log-kind-qdrant { color: var(--warn); }
+.log-kind-mcp { color: var(--accent); }

@@ -34,3 +34,8 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     metrics_enabled: bool = True
+
+    # --- Action log (request + outbound call trace for debugging) ---
+    action_log_enabled: bool = True
+    action_log_max_entries: int = 5000  # in-memory ring buffer size
+    action_log_file_max_mb: int = 20  # JSONL at DATA_DIR/logs/actions.jsonl, rotated to .1

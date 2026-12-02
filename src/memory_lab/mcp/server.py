@@ -1,5 +1,6 @@
 import json
 from typing import Any
+from memory_lab.observability import action_log
 from memory_lab.memory.service import MemoryService
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
@@ -102,7 +103,12 @@ class MCPServer:
         if method == "tools/list":
             return self._result(req_id, {"tools": TOOL_DEFINITIONS})
         if method == "tools/call":
-            return self._handle_tool_call(req_id, params)
+            with action_log.span("mcp", f"tools/call:{params.get('name')}", arguments=params.get("arguments") or {}) as span:
+                response = self._handle_tool_call(req_id, params)
+                result = response.get("result") or {}
+                if "error" in response or result.get("isError"):
+                    span["mcp_error"] = (response.get("error") or {}).get("message") or (result.get("content") or [{}])[0].get("text")
+                return response
 
         return self._error(req_id, -32601, f"Method not found: {method}")
 

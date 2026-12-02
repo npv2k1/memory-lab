@@ -16,6 +16,7 @@ from memory_lab.memory.strategies import (
 )
 from memory_lab.memory.temporal import TemporalHierarchy
 from memory_lab.memory.traces import TraceStore
+from memory_lab.observability import action_log
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore
 
@@ -101,15 +102,21 @@ class MemoryService:
     ) -> MemoryRecord:
         if not content.strip():
             raise ValueError("Memory content must not be empty")
-        trace = self.traces.append(
-            content=content,
-            session_id=session_id,
-            role=role,
-            timestamp=timestamp,
-            source_refs=source_refs,
-            metadata=metadata,
-        )
-        return self._resolve_strategy(strategy).store(trace, tags=tags, metadata=metadata)
+        with action_log.span(
+            "memory", "store", strategy=strategy or self.default_strategy, session_id=session_id,
+            role=role, chars=len(content), tags=tags, content=content,
+        ) as span:
+            trace = self.traces.append(
+                content=content,
+                session_id=session_id,
+                role=role,
+                timestamp=timestamp,
+                source_refs=source_refs,
+                metadata=metadata,
+            )
+            record = self._resolve_strategy(strategy).store(trace, tags=tags, metadata=metadata)
+            span["memory_id"] = record.id
+            return record
 
     def search_memory(
         self,
@@ -120,9 +127,15 @@ class MemoryService:
         session_id: str | None = None,
         temporal_bucket: str | None = None,
     ) -> list[MemorySearchHit]:
-        return self._resolve_strategy(strategy).search(
-            query, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket
-        )
+        with action_log.span(
+            "memory", "search", strategy=strategy or self.default_strategy, query=query, limit=limit,
+            session_id=session_id, temporal_bucket=temporal_bucket,
+        ) as span:
+            hits = self._resolve_strategy(strategy).search(
+                query, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket
+            )
+            span["hits"] = len(hits)
+            return hits
 
     def get_memory(self, memory_id: str) -> MemoryRecord:
         return self.records.get(memory_id)
