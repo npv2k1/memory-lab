@@ -1,5 +1,9 @@
+import json
 import logging
 import math
+import os
+import threading
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from memory_lab.core.contracts import EmbeddingProvider, GraphStore
@@ -37,20 +41,108 @@ def _build_summary(text: str, max_len: int = 180) -> str:
 
 
 class MemoryRecordStore:
-    """Filesystem source-of-truth repository for MemoryRecord artifacts."""
+    """Filesystem source-of-truth repository for MemoryRecord artifacts.
+
+    Records are cached in process memory so that search does not re-read and re-parse every
+    record file on each call. The cache stays coherent with writes from other processes
+    (API, worker) sharing the same directory: each read stats the records directory and only
+    re-parses files whose ``(mtime_ns, size)`` changed, dropping files that disappeared.
+    Cached records are shared objects; callers must treat them as read-only.
+    """
 
     def __init__(self, store: FileStore):
         self.store = store
+        self._lock = threading.RLock()
+        self._records: dict[str, MemoryRecord] = {}
+        self._stats: dict[str, tuple[int, int]] = {}
+        self._dir_signature: tuple[int, int] | None = None
+        self._sorted: list[MemoryRecord] | None = None
 
     def _key(self, memory_id: str) -> str:
         return f"memory/records/{memory_id}.json"
 
+    @property
+    def _dir(self) -> Path:
+        return self.store.path("memory/records")
+
+    def _signature(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self._dir)
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_ino)
+
+    def _refresh(self) -> None:
+        """Bring the cache in line with the directory, parsing only changed files."""
+        signature = self._signature()
+        if signature is not None and signature == self._dir_signature:
+            return
+        seen: set[str] = set()
+        changed = False
+        if signature is not None:
+            with os.scandir(self._dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".json") or name.startswith("."):
+                        continue
+                    memory_id = name[: -len(".json")]
+                    seen.add(memory_id)
+                    try:
+                        st = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    stat_key = (st.st_mtime_ns, st.st_size)
+                    if self._stats.get(memory_id) == stat_key and memory_id in self._records:
+                        continue
+                    try:
+                        record = MemoryRecord.model_validate(json.loads(Path(entry.path).read_text()))
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        continue
+                    self._records[memory_id] = record
+                    self._stats[memory_id] = stat_key
+                    changed = True
+        for memory_id in list(self._records):
+            if memory_id not in seen:
+                self._records.pop(memory_id, None)
+                self._stats.pop(memory_id, None)
+                changed = True
+        self._dir_signature = signature
+        if changed:
+            self._sorted = None
+
+    def _remember(self, record: MemoryRecord) -> None:
+        try:
+            st = self.store.path(self._key(record.id)).stat()
+            self._stats[record.id] = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            self._stats.pop(record.id, None)
+        self._records[record.id] = record
+        self._sorted = None
+
+    def invalidate(self) -> None:
+        """Drop the cache; the next read reloads from disk."""
+        with self._lock:
+            self._records.clear()
+            self._stats.clear()
+            self._dir_signature = None
+            self._sorted = None
+
     def save(self, record: MemoryRecord) -> MemoryRecord:
-        self.store.put(self._key(record.id), record.model_dump())
+        with self._lock:
+            self.store.put(self._key(record.id), record.model_dump())
+            # Leave the directory signature alone so a concurrent write from another
+            # process is still noticed on the next read; only this file's stat is trusted.
+            self._remember(record)
         return record
 
     def get(self, memory_id: str, *, include_deleted: bool = False) -> MemoryRecord:
-        record = MemoryRecord.model_validate(self.store.get(self._key(memory_id)))
+        with self._lock:
+            self._refresh()
+            record = self._records.get(memory_id)
+            if record is None:
+                # Fall back to disk for ids that appeared after the last directory scan.
+                record = MemoryRecord.model_validate(self.store.get(self._key(memory_id)))
+                self._remember(record)
         if record.deleted and not include_deleted:
             raise FileNotFoundError(f"Memory not found: {memory_id}")
         return record
@@ -62,9 +154,15 @@ class MemoryRecordStore:
         session_id: str | None = None,
         temporal_bucket: str | None = None,
     ) -> list[MemoryRecord]:
+        with self._lock:
+            self._refresh()
+            if self._sorted is None:
+                self._sorted = sorted(
+                    self._records.values(), key=lambda item: (item.timestamp, item.id), reverse=True
+                )
+            ordered = self._sorted
         records: list[MemoryRecord] = []
-        for path in self.store.root.glob("memory/records/*.json"):
-            record = MemoryRecord.model_validate(self.store.get(str(path.relative_to(self.store.root))))
+        for record in ordered:
             if record.deleted and not include_deleted:
                 continue
             if session_id and record.session_id != session_id:
@@ -72,18 +170,18 @@ class MemoryRecordStore:
             if temporal_bucket and not record_matches_bucket(record, temporal_bucket):
                 continue
             records.append(record)
-        records.sort(key=lambda item: (item.timestamp, item.id), reverse=True)
         return records
 
     def mark_deleted(self, memory_id: str) -> bool:
         key = self._key(memory_id)
-        if not self.store.path(key).exists():
-            return False
-        record = MemoryRecord.model_validate(self.store.get(key))
-        if record.deleted:
-            return False
-        record.deleted = True
-        self.save(record)
+        with self._lock:
+            if not self.store.path(key).exists():
+                return False
+            record = MemoryRecord.model_validate(self.store.get(key))
+            if record.deleted:
+                return False
+            record.deleted = True
+            self.save(record)
         return True
 
 
@@ -172,17 +270,30 @@ class VectorMemory(_BaseMemoryStrategy):
         super().__init__(file_store, records, extractor, graph, temporal, self.memory_namespace)
         self.embedding = embedding
         self.index = index
+        # Vectors are immutable per (namespace, record id), so they are safe to cache.
+        self._vector_cache: dict[str, list[float]] = {}
 
     def _vector_key(self, record_id: str) -> str:
         return f"memory/vectors/{self.memory_namespace}/{record_id}.json"
 
+    def _cached_vector(self, record_id: str) -> list[float] | None:
+        key = self._vector_key(record_id)
+        vector = self._vector_cache.get(key)
+        if vector is None:
+            try:
+                vector = self.file_store.get(key)
+            except FileNotFoundError:
+                return None
+            self._vector_cache[key] = vector
+        return vector
+
     def index_record(self, record: MemoryRecord) -> list[float]:
         key = self._vector_key(record.id)
-        if self.file_store.path(key).exists():
-            vector = self.file_store.get(key)
-        else:
+        vector = self._cached_vector(record.id)
+        if vector is None:
             vector = self.embedding.embed([record.content])[0]
             self.file_store.put(key, vector)
+            self._vector_cache[key] = vector
         if self.index is not None and hasattr(self.index, "upsert_points"):
             payload = {
                 "record_id": record.id,
@@ -224,9 +335,8 @@ class VectorMemory(_BaseMemoryStrategy):
         else:
             # Filesystem cosine fallback when no vector store with point API is attached
             for record in self.records.list(session_id=session_id, temporal_bucket=temporal_bucket):
-                key = self._vector_key(record.id)
-                if self.file_store.path(key).exists():
-                    vec = self.file_store.get(key)
+                vec = self._cached_vector(record.id)
+                if vec is not None:
                     candidates.append((record.id, _cosine(query_vector, vec)))
             candidates.sort(key=lambda item: (-item[1], item[0]))
 
@@ -269,6 +379,7 @@ class VectorMemory(_BaseMemoryStrategy):
 
     def delete(self, memory_id: str) -> bool:
         deleted = super().delete(memory_id)
+        self._vector_cache.pop(self._vector_key(memory_id), None)
         if deleted and self.index is not None and hasattr(self.index, "delete_points"):
             try:
                 self.index.delete_points([memory_id], self.memory_namespace)
