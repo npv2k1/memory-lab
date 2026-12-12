@@ -16,6 +16,22 @@ class Settings(BaseSettings):
     neo4j_password: str = "memory-lab-local"
     neo4j_database: str = "neo4j"
     default_memory_strategy: str = "hybrid"
+
+    # --- Rerank after RRF (#24) ---
+    default_reranker: Literal["none", "feature", "cross_encoder"] = "feature"
+    rerank_top_n: int = 50
+    mmr_lambda: float | None = None  # e.g. 0.7 to drop near-duplicates; None = off
+    recency_half_life_days: float = 30.0
+    rerank_low_confidence_threshold: float = 0.2
+
+    # --- OpenAI-like provider (og.vdaily.app): rerank / decisions / embeddings ---
+    # The key is read from the OG_API_KEY environment variable only; never commit it.
+    og_base_url: str = "https://og.vdaily.app"
+    og_api_key: str = ""
+    reranker_base_url: str = ""  # empty = {og_base_url}/rerank/v1
+    reranker_model: str = "decision-rerank"
+    reranker_api_key: str = ""  # empty = OG_API_KEY
+    reranker_timeout_s: float = 10.0
     cors_origins: list[str] = ["http://localhost:4321"]
     max_upload_bytes: int = 50 * 1024 * 1024
 

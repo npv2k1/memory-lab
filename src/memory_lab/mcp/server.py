@@ -36,6 +36,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5},
                 "session_id": {"type": "string"},
                 "temporal_bucket": {"type": "string", "description": "Optional YYYY, YYYY-MM, or YYYY-MM-DD filter."},
+                "rerank": {
+                    "type": "string",
+                    "enum": ["none", "feature", "cross_encoder"],
+                    "description": "Rerank after RRF; omit for the server default.",
+                },
             },
             "required": ["query"],
         },
@@ -136,6 +141,7 @@ class MCPServer:
                     limit=int(args.get("limit", 5)),
                     session_id=args.get("session_id"),
                     temporal_bucket=args.get("temporal_bucket"),
+                    rerank=args.get("rerank"),
                 )
                 return self._tool_ok(req_id, [hit.model_dump() for hit in hits])
 

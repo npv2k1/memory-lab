@@ -3,13 +3,22 @@ import logging
 import shutil
 from memory_lab.observability import action_log
 from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
-from memory_lab.core.models import Evidence, PipelineConfig, PipelineStageName, SearchMode, utc_now_iso
+from memory_lab.core.models import (
+    Evidence,
+    PipelineConfig,
+    PipelineStageName,
+    RerankCandidate,
+    RerankMode,
+    SearchMode,
+    utc_now_iso,
+)
 from memory_lab.documents.chunkers.service import ChunkingService
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.retrieval.fusion import fuse_evidence
+from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.retrieval.sparse import BM25Index
 from memory_lab.storage.filesystem.store import FileStore, digest
 
@@ -40,8 +49,10 @@ class DocumentPipeline:
         enrichment: EnrichmentService | None = None,
         indexing: IndexingService | None = None,
         sparse_index: SparseIndex | None = None,
+        rerank: RerankPipeline | None = None,
     ):
         self.store, self.embedding, self.index = store, embedding, index
+        self.rerank = rerank or RerankPipeline()
         self.embedding_identity = embedding_identity
         self.namespace = digest(embedding_identity.encode())[:16]
         self.parsing = parsing or ParsingService(store)
@@ -418,6 +429,8 @@ class DocumentPipeline:
         pipeline_run_id: str | None = None,
         mode: SearchMode = "dense",
         dedupe: bool = True,
+        rerank: RerankMode | None = None,
+        mmr_lambda: float | None = None,
     ) -> list[Evidence]:
         with action_log.span(
             "search", f"documents.{mode}", query=query, limit=limit, document_id=document_id,
@@ -426,6 +439,7 @@ class DocumentPipeline:
             hits = self._search(
                 query, limit, document_id=document_id, version=version,
                 pipeline_run_id=pipeline_run_id, mode=mode, dedupe=dedupe,
+                rerank=rerank, mmr_lambda=mmr_lambda, span=span,
             )
             span["hits"] = len(hits)
             return hits
@@ -440,6 +454,9 @@ class DocumentPipeline:
         pipeline_run_id: str | None = None,
         mode: SearchMode = "dense",
         dedupe: bool = True,
+        rerank: RerankMode | None = None,
+        mmr_lambda: float | None = None,
+        span: dict | None = None,
     ) -> list[Evidence]:
         filters = {
             k: v
@@ -473,10 +490,52 @@ class DocumentPipeline:
             except Exception as exc:
                 logger.warning("hybrid_search_dense_unavailable_falling_back_to_sparse")
                 action_log.record("search", "documents.hybrid.dense_fallback", status="error", error=f"{type(exc).__name__}: {exc}")
-            fused = fuse_evidence(dense_hits, sparse_hits, fetch_limit)
-            return self._dedupe_hits(fused, limit) if should_dedupe else fused[:limit]
+            rerank_mode = self.rerank.resolve(rerank)
+            if rerank_mode == "none" and mmr_lambda is None and self.rerank.mmr_lambda is None:
+                fused = fuse_evidence(dense_hits, sparse_hits, fetch_limit)
+                return self._dedupe_hits(fused, limit) if should_dedupe else fused[:limit]
+            pool = max(limit, self.rerank.top_n)
+            fused = fuse_evidence(dense_hits, sparse_hits, max(fetch_limit, pool))
+            fused = self._dedupe_hits(fused, pool) if should_dedupe else fused[:pool]
+            return self._rerank_evidence(query, fused, limit, rerank_mode, mmr_lambda, span)
 
         raise ValueError(f"Unsupported search mode: {mode}")
+
+    def _rerank_evidence(
+        self,
+        query: str,
+        hits: list[Evidence],
+        limit: int,
+        mode: RerankMode,
+        mmr_lambda: float | None,
+        span: dict | None,
+    ) -> list[Evidence]:
+        if not hits:
+            return hits
+        candidates = [
+            RerankCandidate(id=hit.chunk.id, text=hit.chunk.text, features=dict(hit.score_breakdown)) for hit in hits
+        ]
+        outcome = self.rerank.run(query, candidates, top_k=limit, mode=mode, mmr_lambda=mmr_lambda)
+        if span is not None:
+            span["rerank_used"] = outcome.mode
+            span["low_confidence"] = outcome.low_confidence
+            if outcome.fallback_reason:
+                span["rerank_fallback"] = outcome.fallback_reason
+        by_id = {hit.chunk.id: hit for hit in hits}
+        out: list[Evidence] = []
+        for result in outcome.results:
+            hit = by_id[result.id]
+            changed = outcome.mode in ("feature", "cross_encoder")
+            out.append(
+                hit.model_copy(
+                    update={
+                        "score": result.score if changed else hit.score,
+                        "score_breakdown": {**hit.score_breakdown, **result.breakdown} if changed else hit.score_breakdown,
+                        "low_confidence": outcome.low_confidence,
+                    }
+                )
+            )
+        return out
 
     def _dense_search(
         self, vector: list[float], limit: int, filters: dict[str, str] | None

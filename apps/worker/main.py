@@ -17,6 +17,7 @@ from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
+from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
@@ -34,7 +35,8 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     embedding = OpenAIEmbeddings(settings.embedding_base_url, settings.embedding_api_key, settings.embedding_model)
     index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
     emb_id = f"{settings.embedding_base_url}:{settings.embedding_model}"
-    pipeline = DocumentPipeline(store, embedding, index, emb_id)
+    rerank = build_rerank_pipeline(settings)
+    pipeline = DocumentPipeline(store, embedding, index, emb_id, rerank=rerank)
 
     file_graph = FileGraphStore(store)
     graph = (
@@ -45,7 +47,8 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
         else file_graph
     )
     memory = MemoryService(
-        store, embedding, index, emb_id, graph=graph, default_strategy=settings.default_memory_strategy  # type: ignore[arg-type]
+        store, embedding, index, emb_id, graph=graph, default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
+        rerank=rerank,
     )
     default_services = TenantServices(
         tenant_id=settings.default_tenant_id,
