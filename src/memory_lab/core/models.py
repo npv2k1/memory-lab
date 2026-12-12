@@ -119,6 +119,26 @@ class InteractionTrace(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+MemoryType = Literal["episodic", "semantic", "preference", "procedural", "decision", "chitchat"]
+MEMORY_TYPES: tuple[str, ...] = ("episodic", "semantic", "preference", "procedural", "decision", "chitchat")
+
+
+class MemoryDecision(BaseModel):
+    """How a memory was classified (#23). Probabilities are in [0, 1]."""
+
+    memory_type: MemoryType
+    type_scores: dict[str, float] = Field(default_factory=dict)
+    admission: dict[str, float] = Field(default_factory=dict)
+    admission_score: float | None = None
+    admitted: bool = True
+    importance: float | None = None  # expected level on the 1-5 scale
+    is_sensitive: float | None = None
+    backend: Literal["decisions", "rule", "manual"] = "rule"
+    model: str | None = None
+    questions_version: str = ""
+    fallback_reason: str | None = None
+
+
 class MemoryRecord(BaseModel):
     id: str
     strategy: MemoryStrategyName
@@ -138,6 +158,9 @@ class MemoryRecord(BaseModel):
     source_refs: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     deleted: bool = False
+    memory_type: MemoryType = "episodic"
+    decision: MemoryDecision | None = None
+    classification_status: Literal["unclassified", "done", "fallback", "manual"] = "unclassified"
 
 
 class MemorySearchHit(BaseModel):
@@ -159,6 +182,7 @@ class MemoryStoreRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    memory_type: MemoryType | None = None  # set to skip the classifier
 
 
 RerankMode = Literal["none", "feature", "cross_encoder"]
@@ -190,6 +214,7 @@ class MemorySearchRequest(BaseModel):
     rerank: RerankMode | None = None  # None = server default (DEFAULT_RERANKER)
     rerank_top_n: int | None = Field(default=None, ge=1, le=200)
     mmr_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
+    memory_types: list[MemoryType] | None = None
 
 
 class TemporalSummaryNode(BaseModel):

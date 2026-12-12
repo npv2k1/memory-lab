@@ -21,6 +21,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "source_refs": {"type": "array", "items": {"type": "string"}},
                 "metadata": {"type": "object"},
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "preference", "procedural", "decision", "chitchat"],
+                    "description": "Set the memory type yourself and skip the classifier.",
+                },
             },
             "required": ["content"],
         },
@@ -40,6 +45,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["none", "feature", "cross_encoder"],
                     "description": "Rerank after RRF; omit for the server default.",
+                },
+                "memory_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["episodic", "semantic", "preference", "procedural", "decision", "chitchat"]},
+                    "description": "Only return memories of these types.",
                 },
             },
             "required": ["query"],
@@ -131,6 +141,7 @@ class MCPServer:
                     tags=args.get("tags"),
                     source_refs=args.get("source_refs"),
                     metadata=args.get("metadata"),
+                    memory_type=args.get("memory_type"),
                 )
                 return self._tool_ok(req_id, record.model_dump())
 
@@ -142,6 +153,7 @@ class MCPServer:
                     session_id=args.get("session_id"),
                     temporal_bucket=args.get("temporal_bucket"),
                     rerank=args.get("rerank"),
+                    memory_types=args.get("memory_types"),
                 )
                 return self._tool_ok(req_id, [hit.model_dump() for hit in hits])
 

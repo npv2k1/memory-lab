@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     embedding_base_url: str = "http://localhost:1234/v1"
     embedding_api_key: str = ""
     embedding_model: str = ""
+    # Provider embeddings: EMBEDDING_BASE_URL=https://og.vdaily.app/embedding/v1, EMBEDDING_MODEL=gemini-embedding-2.
+    # When EMBEDDING_API_KEY is empty and the base URL is on OG_BASE_URL, OG_API_KEY is used.
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "documents"
     neo4j_url: str = ""
@@ -32,6 +34,15 @@ class Settings(BaseSettings):
     reranker_model: str = "decision-rerank"
     reranker_api_key: str = ""  # empty = OG_API_KEY
     reranker_timeout_s: float = 10.0
+
+    # --- Memory classification (#23): off | rule | decisions ---
+    memory_classifier: Literal["off", "rule", "decisions"] = "off"
+    decisions_base_url: str = ""  # empty = {og_base_url}/rerank/decision/v1
+    decisions_model: str = "auto-classifier"
+    decisions_api_key: str = ""  # empty = OG_API_KEY
+    decisions_timeout_s: float = 5.0
+    decisions_min_confidence: float = 0.6
+    admission_threshold: float = 0.6
     cors_origins: list[str] = ["http://localhost:4321"]
     max_upload_bytes: int = 50 * 1024 * 1024
 
@@ -55,3 +66,13 @@ class Settings(BaseSettings):
     action_log_enabled: bool = True
     action_log_max_entries: int = 5000  # in-memory ring buffer size
     action_log_file_max_mb: int = 20  # JSONL at DATA_DIR/logs/actions.jsonl, rotated to .1
+
+
+def resolve_embedding_api_key(settings: Settings) -> str:
+    """EMBEDDING_API_KEY, or OG_API_KEY when the embedding endpoint is the og provider."""
+    if settings.embedding_api_key:
+        return settings.embedding_api_key
+    og_base = settings.og_base_url.rstrip("/")
+    if og_base and settings.embedding_base_url.rstrip("/").startswith(og_base):
+        return settings.og_api_key
+    return ""

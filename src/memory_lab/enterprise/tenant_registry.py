@@ -5,6 +5,7 @@ from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import EmbeddingAtlasService
@@ -91,6 +92,7 @@ class TenantContextRegistry:
                 graph=graph,
                 default_strategy=self.settings.default_memory_strategy,  # type: ignore[arg-type]
                 rerank=rerank,
+                classifier=build_memory_classifier(self.settings),
             )
             from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 

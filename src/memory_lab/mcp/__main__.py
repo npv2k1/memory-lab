@@ -1,9 +1,10 @@
 import json
 import sys
-from memory_lab.core.config import Settings
+from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
+from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
@@ -13,7 +14,7 @@ from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
     settings = settings or Settings()
     store = FileStore(settings.data_dir)
-    embedding = OpenAIEmbeddings(settings.embedding_base_url, settings.embedding_api_key, settings.embedding_model)
+    embedding = OpenAIEmbeddings(settings.embedding_base_url, resolve_embedding_api_key(settings), settings.embedding_model)
     index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
     file_graph = FileGraphStore(store)
     graph = (
@@ -31,6 +32,7 @@ def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
         graph=graph,
         default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         rerank=build_rerank_pipeline(settings),
+        classifier=build_memory_classifier(settings),
     )
     return MCPServer(memory)
 
