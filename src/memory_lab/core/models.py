@@ -133,6 +133,7 @@ class MemoryRecord(BaseModel):
     temporal: list[TemporalAnchor] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     hierarchy_level: Literal["raw", "session", "day", "month", "year"] = "raw"
+    bank_id: str = "default"
     tags: list[str] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -143,12 +144,17 @@ class MemorySearchHit(BaseModel):
     record: MemoryRecord
     score: float
     strategy: str
+    bank_id: str = "default"
     score_breakdown: dict[str, float] = Field(default_factory=dict)
     evidence_trace_ids: list[str] = Field(default_factory=list)
 
 
+BANK_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
+
+
 class MemoryStoreRequest(BaseModel):
     content: str = Field(min_length=1, max_length=50000)
+    bank_id: str | None = Field(default=None, pattern=BANK_ID_PATTERN)
     session_id: str = Field(default="default", min_length=1, max_length=128)
     role: Literal["user", "assistant", "system", "tool"] = "user"
     strategy: MemoryStrategyName | None = None
@@ -164,6 +170,23 @@ class MemorySearchRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=50)
     session_id: str | None = None
     temporal_bucket: str | None = None
+    bank_id: str | None = Field(default=None, pattern=BANK_ID_PATTERN)
+    bank_ids: list[str] | None = Field(default=None, max_length=20)
+
+
+class MemoryBank(BaseModel):
+    id: str = Field(pattern=BANK_ID_PATTERN)
+    name: str = ""
+    description: str = ""
+    default_strategy: MemoryStrategyName | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class MemoryBankCreate(BaseModel):
+    id: str = Field(pattern=BANK_ID_PATTERN)
+    name: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=2000)
+    default_strategy: MemoryStrategyName | None = None
 
 
 class TemporalSummaryNode(BaseModel):
@@ -218,6 +241,7 @@ class ExperimentRunRequest(BaseModel):
     pipeline_run_id: str | None = None
     session_id: str | None = None
     temporal_bucket: str | None = None
+    bank_id: str | None = Field(default=None, pattern=BANK_ID_PATTERN)
     notes: str = ""
 
 

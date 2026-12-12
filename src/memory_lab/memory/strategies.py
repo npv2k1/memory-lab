@@ -40,6 +40,12 @@ def _build_summary(text: str, max_len: int = 180) -> str:
     return clean[: max_len - 1].rstrip() + "…"
 
 
+def memory_namespace(embedding_identity: str, bank_id: str = "default") -> str:
+    """Vector namespace for a bank; the default bank keeps the pre-bank namespace."""
+    base = f"mem_{digest(embedding_identity.encode())[:16]}"
+    return base if bank_id == "default" else f"{base}_b_{bank_id}"
+
+
 class MemoryRecordStore:
     """Filesystem source-of-truth repository for MemoryRecord artifacts.
 
@@ -50,8 +56,10 @@ class MemoryRecordStore:
     Cached records are shared objects; callers must treat them as read-only.
     """
 
-    def __init__(self, store: FileStore):
+    def __init__(self, store: FileStore, *, prefix: str = "memory", bank_id: str = "default"):
         self.store = store
+        self.prefix = prefix
+        self.bank_id = bank_id
         self._lock = threading.RLock()
         self._records: dict[str, MemoryRecord] = {}
         self._stats: dict[str, tuple[int, int]] = {}
@@ -59,11 +67,11 @@ class MemoryRecordStore:
         self._sorted: list[MemoryRecord] | None = None
 
     def _key(self, memory_id: str) -> str:
-        return f"memory/records/{memory_id}.json"
+        return f"{self.prefix}/records/{memory_id}.json"
 
     @property
     def _dir(self) -> Path:
-        return self.store.path("memory/records")
+        return self.store.path(f"{self.prefix}/records")
 
     def _signature(self) -> tuple[int, int] | None:
         try:
@@ -230,13 +238,14 @@ class _BaseMemoryStrategy:
             temporal=temporal,
             keywords=keywords,
             hierarchy_level="raw",
+            bank_id=self.records.bank_id,
             tags=list(tags or []),
             source_refs=list(trace.source_refs),
             metadata={**trace.metadata, **dict(metadata or {})},
         )
         self.records.save(record)
         self.graph.upsert_record(record)
-        self.temporal.rebuild(self.records.list())
+        self.temporal.refresh(self.records)
         return record
 
     def get(self, memory_id: str) -> MemoryRecord:
@@ -246,7 +255,7 @@ class _BaseMemoryStrategy:
         deleted = self.records.mark_deleted(memory_id)
         if deleted:
             self.graph.delete_record(memory_id)
-            self.temporal.rebuild(self.records.list())
+            self.temporal.refresh(self.records)
         return deleted
 
 
@@ -266,7 +275,7 @@ class VectorMemory(_BaseMemoryStrategy):
         index: Any,
         embedding_identity: str,
     ):
-        self.memory_namespace = f"mem_{digest(embedding_identity.encode())[:16]}"
+        self.memory_namespace = memory_namespace(embedding_identity, records.bank_id)
         super().__init__(file_store, records, extractor, graph, temporal, self.memory_namespace)
         self.embedding = embedding
         self.index = index
@@ -274,7 +283,7 @@ class VectorMemory(_BaseMemoryStrategy):
         self._vector_cache: dict[str, list[float]] = {}
 
     def _vector_key(self, record_id: str) -> str:
-        return f"memory/vectors/{self.memory_namespace}/{record_id}.json"
+        return f"{self.records.prefix}/vectors/{self.memory_namespace}/{record_id}.json"
 
     def _cached_vector(self, record_id: str) -> list[float] | None:
         key = self._vector_key(record_id)
@@ -297,6 +306,7 @@ class VectorMemory(_BaseMemoryStrategy):
         if self.index is not None and hasattr(self.index, "upsert_points"):
             payload = {
                 "record_id": record.id,
+                "bank_id": record.bank_id,
                 "session_id": record.session_id,
                 "strategy": record.strategy,
                 "timestamp": record.timestamp,
