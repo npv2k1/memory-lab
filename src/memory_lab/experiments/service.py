@@ -167,6 +167,7 @@ class ExperimentService:
                     limit=request.k,
                     session_id=request.session_id,
                     temporal_bucket=request.temporal_bucket,
+                    bank_id=request.bank_id,
                 )
                 retrieved_ids = [hit.record.id for hit in hits]
                 flags, matched_targets, total_rel = _score_memory_hits(hits, case)

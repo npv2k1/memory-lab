@@ -9,9 +9,17 @@ from memory_lab.storage.filesystem.store import FileStore
 class FileGraphStore:
     """Filesystem-backed property graph for entities, relations, and memory record provenance."""
 
-    def __init__(self, store: FileStore):
+    def __init__(self, store: FileStore, *, prefix: str = "memory"):
         self.store = store
-        self._key = "memory/graph/graph.json"
+        self.prefix = prefix
+        self._key = f"{prefix}/graph/graph.json"
+        self._lock_name = f"{prefix.replace('/', '_')}_graph"
+
+    def for_bank(self, bank_id: str, store: FileStore, prefix: str) -> "FileGraphStore":
+        return FileGraphStore(store, prefix=prefix)
+
+    def delete_bank(self) -> None:
+        """Nothing to do: the bank directory (holding graph.json) is removed by the caller."""
 
     def _load(self) -> dict[str, Any]:
         if not self.store.path(self._key).exists():
@@ -22,7 +30,7 @@ class FileGraphStore:
         self.store.put(self._key, data)
 
     def upsert_record(self, record: MemoryRecord) -> None:
-        with self.store.lock("memory_graph"):
+        with self.store.lock(self._lock_name):
             data = self._load()
             self._remove_record_unlocked(data, record.id)
             nodes: dict[str, dict[str, Any]] = data["nodes"]
@@ -71,7 +79,7 @@ class FileGraphStore:
             del data["nodes"][node_id]
 
     def delete_record(self, record_id: str) -> None:
-        with self.store.lock("memory_graph"):
+        with self.store.lock(self._lock_name):
             data = self._load()
             self._remove_record_unlocked(data, record_id)
             self._save(data)
@@ -219,11 +227,43 @@ class Neo4jGraphStore:
         database: str = "neo4j",
         *,
         mirror: FileGraphStore | None = None,
+        tenant_id: str = "default",
+        bank_id: str = "default",
     ):
         self.url = url.rstrip("/")
         self.auth = (user, password)
         self.database = database
         self.mirror = mirror
+        # Every node and relationship carries (tenant_id, bank_id) and every MERGE/MATCH is
+        # keyed on them, so tenants and banks never share Entity nodes or see each other's ids.
+        self.tenant_id = tenant_id
+        self.bank_id = bank_id
+        self._user = user
+        self._password = password
+
+    def _scope(self) -> dict[str, str]:
+        return {"tenant_id": self.tenant_id, "bank_id": self.bank_id}
+
+    def for_bank(self, bank_id: str, store: FileStore, prefix: str) -> "Neo4jGraphStore":
+        return Neo4jGraphStore(
+            self.url,
+            self._user,
+            self._password,
+            self.database,
+            mirror=FileGraphStore(store, prefix=prefix),
+            tenant_id=self.tenant_id,
+            bank_id=bank_id,
+        )
+
+    def delete_bank(self) -> None:
+        self._cypher(
+            [
+                {
+                    "statement": "MATCH (n {tenant_id: $tenant_id, bank_id: $bank_id}) DETACH DELETE n",
+                    "parameters": self._scope(),
+                }
+            ]
+        )
 
     def _cypher(self, statements: list[dict[str, Any]]) -> dict[str, Any]:
         endpoint = f"{self.url}/db/{self.database}/tx/commit"
@@ -240,22 +280,33 @@ class Neo4jGraphStore:
             self.mirror.upsert_record(record)
         stmts: list[dict[str, Any]] = [
             {
-                "statement": "MERGE (m:MemoryRecord {id: $id}) SET m.session_id = $session_id, m.timestamp = $ts",
-                "parameters": {"id": record.id, "session_id": record.session_id, "ts": record.timestamp},
+                "statement": (
+                    "MERGE (m:MemoryRecord {id: $id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                    "SET m.session_id = $session_id, m.timestamp = $ts"
+                ),
+                "parameters": {
+                    "id": record.id,
+                    "session_id": record.session_id,
+                    "ts": record.timestamp,
+                    **self._scope(),
+                },
             }
         ]
         for entity in record.entities:
             stmts.append(
                 {
                     "statement": (
-                        "MERGE (e:Entity {id: $eid}) SET e.name = $name, e.type = $etype "
-                        "WITH e MATCH (m:MemoryRecord {id: $mid}) MERGE (m)-[:MENTIONS]->(e)"
+                        "MERGE (e:Entity {id: $eid, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "SET e.name = $name, e.type = $etype "
+                        "WITH e MATCH (m:MemoryRecord {id: $mid, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "MERGE (m)-[:MENTIONS]->(e)"
                     ),
                     "parameters": {
                         "eid": entity.normalized_name,
                         "name": entity.name,
                         "etype": entity.type,
                         "mid": record.id,
+                        **self._scope(),
                     },
                 }
             )
@@ -263,8 +314,10 @@ class Neo4jGraphStore:
             stmts.append(
                 {
                     "statement": (
-                        "MERGE (s:Entity {id: $subj}) MERGE (o:Entity {id: $obj}) "
-                        "MERGE (s)-[r:RELATED {predicate: $pred, record_id: $mid}]->(o) "
+                        "MERGE (s:Entity {id: $subj, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "MERGE (o:Entity {id: $obj, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "MERGE (s)-[r:RELATED {predicate: $pred, record_id: $mid, "
+                        "tenant_id: $tenant_id, bank_id: $bank_id}]->(o) "
                         "SET r.confidence = $conf"
                     ),
                     "parameters": {
@@ -273,6 +326,7 @@ class Neo4jGraphStore:
                         "pred": rel.predicate,
                         "mid": record.id,
                         "conf": rel.confidence,
+                        **self._scope(),
                     },
                 }
             )
@@ -285,10 +339,13 @@ class Neo4jGraphStore:
             [
                 {
                     "statement": (
-                        "MATCH (m:MemoryRecord {id: $id}) DETACH DELETE m "
-                        "WITH $id AS rid MATCH ()-[r:RELATED {record_id: rid}]-() DELETE r"
+                        "MATCH (m:MemoryRecord {id: $id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "DETACH DELETE m "
+                        "WITH $id AS rid "
+                        "MATCH ()-[r:RELATED {record_id: rid, tenant_id: $tenant_id, bank_id: $bank_id}]-() "
+                        "DELETE r"
                     ),
-                    "parameters": {"id": record_id},
+                    "parameters": {"id": record_id, **self._scope()},
                 }
             ]
         )
@@ -308,13 +365,13 @@ class Neo4jGraphStore:
                 [
                     {
                         "statement": (
-                            "MATCH (m:MemoryRecord)-[:MENTIONS]->(e:Entity) "
+                            "MATCH (m:MemoryRecord {tenant_id: $tenant_id, bank_id: $bank_id})"
+                            "-[:MENTIONS]->(e:Entity {tenant_id: $tenant_id, bank_id: $bank_id}) "
                             "WHERE e.id IN $entities "
-                            "OPTIONAL MATCH (e)-[:RELATED]-(n:Entity)<-[:MENTIONS]-(m2:MemoryRecord) "
                             "RETURN m.id AS id, count(DISTINCT e) * 1.0 AS score "
                             "ORDER BY score DESC LIMIT $limit"
                         ),
-                        "parameters": {"entities": norms, "limit": limit},
+                        "parameters": {"entities": norms, "limit": limit, **self._scope()},
                     }
                 ]
             )
