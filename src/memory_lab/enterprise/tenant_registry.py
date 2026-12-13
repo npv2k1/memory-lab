@@ -80,6 +80,7 @@ class TenantContextRegistry:
                     self.settings.neo4j_password,
                     self.settings.neo4j_database,
                     mirror=file_graph,
+                    tenant_id=safe_id,
                 )
                 if self.settings.neo4j_url
                 else file_graph

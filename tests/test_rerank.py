@@ -211,3 +211,18 @@ def test_document_evidence_rerank(tmp_path):
     assert out[0].chunk.id == "c1" and "rerank" in out[0].score_breakdown and out[0].low_confidence is False
     kept = pipeline._rerank_evidence("Qdrant staging sizing", hits, 2, "none", None, None)
     assert [h.chunk.id for h in kept] == ["c0", "c1"] and "rerank" not in kept[0].score_breakdown
+
+
+def test_rerank_applies_inside_a_bank_and_across_banks(tmp_path):
+    memory = _memory(tmp_path)
+    for text in ("team deploys Qdrant", "team reviews Qdrant backups", "team lunch on Friday"):
+        memory.store_memory(content=text, strategy="zero_token", bank_id="agent-a")
+    hits = memory.search_memory("team Qdrant backups", strategy="zero_token", bank_id="agent-a", rerank="feature", limit=3)
+    assert hits and all(hit.bank_id == "agent-a" for hit in hits)
+    assert hits[0].record.content == "team reviews Qdrant backups"
+    assert "rerank" in hits[0].score_breakdown
+
+    merged = memory.search_memory(
+        "Qdrant backups", strategy="zero_token", bank_ids=["default", "agent-a"], rerank="feature", limit=3
+    )
+    assert merged and "bank_rrf" in merged[0].score_breakdown

@@ -172,6 +172,7 @@ class ExperimentService:
                     rerank=request.rerank,
                     rerank_top_n=request.rerank_top_n,
                     mmr_lambda=request.mmr_lambda,
+                    bank_id=request.bank_id,
                 )
                 retrieved_ids = [hit.record.id for hit in hits]
                 flags, matched_targets, total_rel = _score_memory_hits(hits, case)

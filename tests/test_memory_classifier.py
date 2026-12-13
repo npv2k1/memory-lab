@@ -182,3 +182,19 @@ def test_api_memory_type_and_stats(tmp_path):
         hits = api.get("/memory/search", params={"q": "deploy wiki", "strategy": "zero_token",
                                                  "memory_types": "procedural"}).json()
         assert len(hits) == 1 and hits[0]["record"]["memory_type"] == "procedural"
+
+
+def test_memory_types_work_inside_banks(tmp_path):
+    from memory_lab.storage.filesystem.store import FileStore
+    from memory_lab.memory.service import MemoryService
+
+    memory = MemoryService(FileStore(tmp_path), None, None, "cls-banks")
+    memory.store_memory(content="team prefers dark mode in Qdrant UI", strategy="zero_token", bank_id="agent-a",
+                        memory_type="preference")
+    memory.store_memory(content="team deployed Qdrant yesterday", strategy="zero_token", bank_id="agent-a",
+                        memory_type="episodic")
+    hits = memory.search_memory("team Qdrant", strategy="zero_token", bank_id="agent-a", memory_types=["preference"])
+    assert [h.record.memory_type for h in hits] == ["preference"]
+    assert hits[0].bank_id == "agent-a"
+    assert memory.memory_type_stats(bank_id="agent-a")["types"] == {"preference": 1, "episodic": 1}
+    assert memory.memory_type_stats()["total"] == 0

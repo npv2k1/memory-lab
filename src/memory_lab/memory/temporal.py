@@ -1,6 +1,7 @@
 from collections import Counter
 from datetime import datetime, timezone
 import math
+from typing import Any
 from memory_lab.core.models import MemoryRecord, TemporalAnchor, TemporalSummaryNode
 from memory_lab.storage.filesystem.store import FileStore
 
@@ -38,9 +39,20 @@ def record_matches_bucket(record: MemoryRecord, bucket: str) -> bool:
 class TemporalHierarchy:
     """Maintains a year -> month -> day -> session hierarchy over active MemoryRecords."""
 
-    def __init__(self, store: FileStore):
+    def __init__(self, store: FileStore, *, prefix: str = "memory"):
         self.store = store
-        self._key = "memory/temporal/hierarchy.json"
+        self._key = f"{prefix}/temporal/hierarchy.json"
+        self._lock_name = f"{prefix.replace('/', '_')}_temporal"
+
+    def refresh(self, records: Any) -> dict[str, list[dict]]:
+        """Rebuild under the bank's temporal lock, listing records inside the lock.
+
+        Listing inside the lock means two concurrent writers (API + worker) cannot
+        overwrite ``hierarchy.json`` with a snapshot that misses the other's record.
+        ``records`` is a ``MemoryRecordStore`` (anything with ``list()``).
+        """
+        with self.store.lock(self._lock_name):
+            return self.rebuild(records.list())
 
     def rebuild(self, records: list[MemoryRecord]) -> dict[str, list[dict]]:
         active = [r for r in records if not r.deleted]
