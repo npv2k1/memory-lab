@@ -10,8 +10,10 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from pydantic import BaseModel, Field
 from memory_lab.core.config import Settings
 from memory_lab.core.models import (
+    BANK_ID_PATTERN,
     BenchmarkDatasetCreate,
     ExperimentRunRequest,
+    MemoryBankCreate,
     MemorySearchRequest,
     MemoryStoreRequest,
     MemoryStrategyName,
@@ -39,7 +41,7 @@ from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
 from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
-from memory_lab.memory.service import MemoryService
+from memory_lab.memory.service import MemoryBankNotFound, MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.filesystem.store import FileStore
@@ -98,6 +100,7 @@ def create_app(
                 settings.neo4j_password,
                 settings.neo4j_database,
                 mirror=file_graph,
+                tenant_id=settings.default_tenant_id,
             )
             if settings.neo4j_url
             else file_graph
@@ -272,6 +275,10 @@ def create_app(
     @app.exception_handler(FileNotFoundError)
     async def missing(_request, _exc):
         return JSONResponse(status_code=404, content={"detail": "Artifact not found"})
+
+    @app.exception_handler(MemoryBankNotFound)
+    async def missing_bank(_request, exc):
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.exception_handler(ValueError)
     async def invalid(_request, exc):
@@ -612,9 +619,10 @@ def create_app(
     def memory_store(request: Request, payload: MemoryStoreRequest):
         ctx, svc = resolve(request, "editor")
         tenant = ent_store.get_tenant(ctx.tenant_id)
-        if tenant and len(svc.memory.list_records(limit=int(tenant["max_memories"]) + 1)) >= int(tenant["max_memories"]):
+        if tenant and svc.memory.total_record_count() >= int(tenant["max_memories"]):
             raise HTTPException(429, "Tenant max_memories quota reached")
         return svc.memory.store_memory(
+            bank_id=payload.bank_id,
             content=payload.content,
             session_id=payload.session_id,
             role=payload.role,
@@ -637,6 +645,8 @@ def create_app(
             rerank=payload.rerank,
             rerank_top_n=payload.rerank_top_n,
             mmr_lambda=payload.mmr_lambda,
+            bank_id=payload.bank_id,
+            bank_ids=payload.bank_ids,
         )
 
     @app.get("/memory/search")
@@ -650,6 +660,7 @@ def create_app(
         rerank: RerankMode | None = Query(None),
         rerank_top_n: int | None = Query(None, ge=1, le=200),
         mmr_lambda: float | None = Query(None, ge=0.0, le=1.0),
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
     ):
         _ctx, svc = resolve(request, "viewer")
         return svc.memory.search_memory(
@@ -661,6 +672,7 @@ def create_app(
             rerank=rerank,
             rerank_top_n=rerank_top_n,
             mmr_lambda=mmr_lambda,
+            bank_id=bank_id,
         )
 
     @app.get("/memory/records")
@@ -669,19 +681,22 @@ def create_app(
         session_id: str | None = Query(None),
         temporal_bucket: str | None = Query(None),
         limit: int = Query(100, ge=1, le=500),
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
     ):
         _ctx, svc = resolve(request, "viewer")
-        return svc.memory.list_records(session_id=session_id, temporal_bucket=temporal_bucket, limit=limit)
+        return svc.memory.list_records(
+            session_id=session_id, temporal_bucket=temporal_bucket, limit=limit, bank_id=bank_id
+        )
 
     @app.get("/memory/records/{memory_id}")
-    def memory_get(request: Request, memory_id: str):
+    def memory_get(request: Request, memory_id: str, bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),):
         _ctx, svc = resolve(request, "viewer")
-        return svc.memory.get_memory(memory_id)
+        return svc.memory.get_memory(memory_id, bank_id=bank_id)
 
     @app.delete("/memory/records/{memory_id}")
-    def memory_delete(request: Request, memory_id: str):
+    def memory_delete(request: Request, memory_id: str, bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),):
         _ctx, svc = resolve(request, "editor")
-        deleted = svc.memory.delete_memory(memory_id)
+        deleted = svc.memory.delete_memory(memory_id, bank_id=bank_id)
         if not deleted:
             raise HTTPException(404, "Memory record not found")
         return {"memory_id": memory_id, "deleted": True}
@@ -691,19 +706,47 @@ def create_app(
         request: Request,
         session_id: str | None = Query(None),
         limit: int = Query(100, ge=1, le=500),
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
     ):
         _ctx, svc = resolve(request, "viewer")
-        return svc.memory.list_traces(session_id=session_id, limit=limit)
+        return svc.memory.list_traces(session_id=session_id, limit=limit, bank_id=bank_id)
 
     @app.get("/memory/temporal")
-    def memory_temporal(request: Request):
+    def memory_temporal(request: Request, bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),):
         _ctx, svc = resolve(request, "viewer")
-        return svc.memory.temporal_hierarchy()
+        return svc.memory.temporal_hierarchy(bank_id=bank_id)
 
     @app.get("/memory/graph")
-    def memory_graph(request: Request, entity: str | None = Query(None)):
+    def memory_graph(request: Request, entity: str | None = Query(None), bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),):
         _ctx, svc = resolve(request, "viewer")
-        return svc.memory.graph_snapshot(entity=entity)
+        return svc.memory.graph_snapshot(entity=entity, bank_id=bank_id)
+
+    @app.get("/memory/banks")
+    def memory_banks(request: Request):
+        _ctx, svc = resolve(request, "viewer")
+        return svc.memory.list_banks()
+
+    @app.post("/memory/banks", status_code=201)
+    def memory_bank_create(request: Request, payload: MemoryBankCreate):
+        _ctx, svc = resolve(request, "editor")
+        return svc.memory.create_bank(
+            payload.id,
+            name=payload.name,
+            description=payload.description,
+            default_strategy=payload.default_strategy,
+        )
+
+    @app.get("/memory/banks/{bank_id}/stats")
+    def memory_bank_stats(request: Request, bank_id: str):
+        _ctx, svc = resolve(request, "viewer")
+        return svc.memory.bank_stats(bank_id)
+
+    @app.delete("/memory/banks/{bank_id}")
+    def memory_bank_delete(request: Request, bank_id: str):
+        _ctx, svc = resolve(request, "admin")
+        if not svc.memory.delete_bank(bank_id):
+            raise HTTPException(404, "Memory bank not found")
+        return {"bank_id": bank_id, "deleted": True}
 
     # --- Phase 2: MCP Adapter (JSON-RPC 2.0 over HTTP, tenant-scoped) ---
 
@@ -713,7 +756,7 @@ def create_app(
         tool_name = (payload.get("params") or {}).get("name") if method == "tools/call" else None
         required: Role = "editor" if tool_name in {"memory_store", "memory_delete"} else "viewer"
         _ctx, svc = resolve(request, required)
-        response = svc.mcp.handle_message(payload)
+        response = svc.mcp.handle_message(payload, default_bank=request.headers.get("X-Memory-Bank") or None)
         if response is None:
             # JSON-RPC notification (e.g. notifications/initialized): MCP Streamable HTTP
             # requires 202 Accepted with no body. JSONResponse(content=None) would emit

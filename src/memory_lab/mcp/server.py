@@ -21,6 +21,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "source_refs": {"type": "array", "items": {"type": "string"}},
                 "metadata": {"type": "object"},
+                "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
             },
             "required": ["content"],
         },
@@ -41,6 +42,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["none", "feature", "cross_encoder"],
                     "description": "Rerank after RRF; omit for the server default.",
                 },
+                "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
+                "banks": {"type": "array", "items": {"type": "string"}, "description": "Search several banks, merged by rank."},
             },
             "required": ["query"],
         },
@@ -52,6 +55,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "memory_id": {"type": "string", "description": "Unique memory record ID."},
+                "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
             },
             "required": ["memory_id"],
         },
@@ -63,9 +67,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "memory_id": {"type": "string", "description": "Unique memory record ID."},
+                "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
             },
             "required": ["memory_id"],
         },
+    },
+    {
+        "name": "memory_bank_list",
+        "description": "List memory banks (isolated memory stores) available to this tenant.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
@@ -83,7 +93,7 @@ class MCPServer:
             return requested
         return DEFAULT_PROTOCOL_VERSION
 
-    def handle_message(self, message: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_message(self, message: dict[str, Any], *, default_bank: str | None = None) -> dict[str, Any] | None:
         req_id = message.get("id")
         method = message.get("method")
         params = message.get("params") or {}
@@ -109,7 +119,7 @@ class MCPServer:
             return self._result(req_id, {"tools": TOOL_DEFINITIONS})
         if method == "tools/call":
             with action_log.span("mcp", f"tools/call:{params.get('name')}", arguments=params.get("arguments") or {}) as span:
-                response = self._handle_tool_call(req_id, params)
+                response = self._handle_tool_call(req_id, params, default_bank=default_bank)
                 result = response.get("result") or {}
                 if "error" in response or result.get("isError"):
                     span["mcp_error"] = (response.get("error") or {}).get("message") or (result.get("content") or [{}])[0].get("text")
@@ -117,9 +127,12 @@ class MCPServer:
 
         return self._error(req_id, -32601, f"Method not found: {method}")
 
-    def _handle_tool_call(self, req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+    def _handle_tool_call(
+        self, req_id: Any, params: dict[str, Any], *, default_bank: str | None = None
+    ) -> dict[str, Any]:
         tool_name = params.get("name")
         args = params.get("arguments") or {}
+        bank = args.get("bank") or default_bank
         try:
             if tool_name == "memory_store":
                 record = self.memory.store_memory(
@@ -131,6 +144,7 @@ class MCPServer:
                     tags=args.get("tags"),
                     source_refs=args.get("source_refs"),
                     metadata=args.get("metadata"),
+                    bank_id=bank,
                 )
                 return self._tool_ok(req_id, record.model_dump())
 
@@ -142,16 +156,21 @@ class MCPServer:
                     session_id=args.get("session_id"),
                     temporal_bucket=args.get("temporal_bucket"),
                     rerank=args.get("rerank"),
+                    bank_id=bank,
+                    bank_ids=args.get("banks"),
                 )
                 return self._tool_ok(req_id, [hit.model_dump() for hit in hits])
 
             if tool_name == "memory_get":
-                record = self.memory.get_memory(args["memory_id"])
+                record = self.memory.get_memory(args["memory_id"], bank_id=bank)
                 return self._tool_ok(req_id, record.model_dump())
 
             if tool_name == "memory_delete":
-                deleted = self.memory.delete_memory(args["memory_id"])
+                deleted = self.memory.delete_memory(args["memory_id"], bank_id=bank)
                 return self._tool_ok(req_id, {"memory_id": args["memory_id"], "deleted": deleted})
+
+            if tool_name == "memory_bank_list":
+                return self._tool_ok(req_id, [b.model_dump() for b in self.memory.list_banks()])
 
             return self._error(req_id, -32602, f"Unknown tool: {tool_name}")
         except KeyError as exc:

@@ -6,8 +6,9 @@ from memory_lab.storage.filesystem.store import FileStore
 class TraceStore:
     """Immutable append-only store for raw agent interaction traces."""
 
-    def __init__(self, store: FileStore):
+    def __init__(self, store: FileStore, *, prefix: str = "memory"):
         self.store = store
+        self.prefix = prefix
 
     def append(
         self,
@@ -29,17 +30,18 @@ class TraceStore:
             source_refs=list(source_refs or []),
             metadata=dict(metadata or {}),
         )
-        self.store.put(f"memory/traces/{safe_session}/{trace.id}.json", trace.model_dump())
+        self.store.put(f"{self.prefix}/traces/{safe_session}/{trace.id}.json", trace.model_dump())
         return trace
 
     def get(self, trace_id: str) -> InteractionTrace:
-        matches = list(self.store.root.glob(f"memory/traces/*/{trace_id}.json"))
+        matches = list(self.store.root.glob(f"{self.prefix}/traces/*/{trace_id}.json"))
         if not matches:
             raise FileNotFoundError(f"Trace not found: {trace_id}")
         return InteractionTrace.model_validate(self.store.get(str(matches[0].relative_to(self.store.root))))
 
     def list(self, *, session_id: str | None = None, limit: int = 100) -> list[InteractionTrace]:
-        pattern = f"memory/traces/{session_id}/*.json" if session_id else "memory/traces/*/*.json"
+        base = f"{self.prefix}/traces"
+        pattern = f"{base}/{session_id}/*.json" if session_id else f"{base}/*/*.json"
         traces = [
             InteractionTrace.model_validate(self.store.get(str(path.relative_to(self.store.root))))
             for path in self.store.root.glob(pattern)
