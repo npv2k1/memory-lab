@@ -21,6 +21,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "source_refs": {"type": "array", "items": {"type": "string"}},
                 "metadata": {"type": "object"},
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "preference", "procedural", "decision", "chitchat"],
+                    "description": "Set the memory type yourself and skip the classifier.",
+                },
                 "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
             },
             "required": ["content"],
@@ -41,6 +46,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["none", "feature", "cross_encoder"],
                     "description": "Rerank after RRF; omit for the server default.",
+                },
+                "memory_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["episodic", "semantic", "preference", "procedural", "decision", "chitchat"]},
+                    "description": "Only return memories of these types.",
                 },
                 "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
                 "banks": {"type": "array", "items": {"type": "string"}, "description": "Search several banks, merged by rank."},
@@ -144,6 +154,7 @@ class MCPServer:
                     tags=args.get("tags"),
                     source_refs=args.get("source_refs"),
                     metadata=args.get("metadata"),
+                    memory_type=args.get("memory_type"),
                     bank_id=bank,
                 )
                 return self._tool_ok(req_id, record.model_dump())
@@ -156,6 +167,7 @@ class MCPServer:
                     session_id=args.get("session_id"),
                     temporal_bucket=args.get("temporal_bucket"),
                     rerank=args.get("rerank"),
+                    memory_types=args.get("memory_types"),
                     bank_id=bank,
                     bank_ids=args.get("banks"),
                 )

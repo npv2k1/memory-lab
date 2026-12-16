@@ -1,0 +1,200 @@
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from qdrant_client import QdrantClient
+
+from apps.api.main import create_app
+from memory_lab.core.config import Settings, resolve_embedding_api_key
+from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.mcp.server import MCPServer
+from memory_lab.memory.classifier import (
+    MEMORY_QUESTIONS,
+    CascadeClassifier,
+    DecisionsBackend,
+    RuleBasedClassifier,
+    build_memory_classifier,
+    parse_decisions,
+)
+from memory_lab.memory.service import MemoryService
+from memory_lab.observability import action_log
+from memory_lab.providers.og import OGClient, OGProviderError
+from memory_lab.storage.filesystem.store import FileStore
+from memory_lab.storage.qdrant.index import QdrantIndex
+
+FAKE_KEY = "test-key-not-real"
+
+
+def _answers(**overrides):
+    base = {k: {"probability": 0.1} for k, q in MEMORY_QUESTIONS.items() if q.type == "noul"}
+    base["importance"] = {"probabilities": {"trivial": 0.05, "minor": 0.05, "moderate": 0.1, "important": 0.7, "critical": 0.1}}
+    base.update({k: ({"probability": v} if isinstance(v, float) else v) for k, v in overrides.items()})
+    return base
+
+
+def _backend(handler) -> DecisionsBackend:
+    client = OGClient("https://og.example/rerank/decision/v1", FAKE_KEY, transport=httpx.MockTransport(handler))
+    return DecisionsBackend(client, "auto-classifier")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Tôi quyết định dùng Qdrant thay cho Milvus", "decision"),
+        ("We decided to go with Postgres for billing", "decision"),
+        ("Anh Nam thích cà phê đen", "preference"),
+        ("I prefer aisle seats on long flights", "preference"),
+        ("Cách triển khai: bước 1 chạy lệnh docker compose up", "procedural"),
+        ("Hôm qua mình đã gặp chị Lan ở Đà Nẵng", "episodic"),
+        ("Linh làm việc tại VNG", "semantic"),
+        ("cảm ơn", "chitchat"),
+        ("ok", "chitchat"),
+    ],
+)
+def test_rule_classifier_vi_en(text, expected):
+    assert RuleBasedClassifier().classify(text).memory_type == expected
+
+
+def test_decisions_request_shape_parsing_and_cache():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        assert request.url.path == "/rerank/decision/v1/decisions"
+        assert request.headers["authorization"] == f"Bearer {FAKE_KEY}"
+        return httpx.Response(
+            200,
+            json={"answers": _answers(type_decision=0.92, should_store=0.95, future_utility=0.9, novelty=0.85, redundancy=0.05)},
+        )
+
+    classifier = CascadeClassifier(_backend(handler))
+    recent = [{"content": "We compared Qdrant and Milvus", "timestamp": "2026-12-11T09:00:00Z"}]
+    decision = classifier.classify("We chose Qdrant.", timestamp="2026-12-12T09:00:00Z", recent=recent)
+    body = calls[0]
+    assert set(body) == {"model", "input", "questions"} and body["model"] == "auto-classifier"
+    state = json.loads(body["input"])
+    assert state["observation"]["content"] == "We chose Qdrant." and state["recent_memories"][0]["content"].startswith("We compared")
+    assert body["questions"]["importance"] == {
+        "type": "score",
+        "instructions": MEMORY_QUESTIONS["importance"].instructions,
+        "criteria": ["trivial", "minor", "moderate", "important", "critical"],
+    }
+    assert body["questions"]["type_decision"]["type"] == "noul"
+
+    assert decision.backend == "decisions" and decision.memory_type == "decision"
+    assert decision.fallback_reason is None
+    assert decision.importance == pytest.approx(3.75)  # expected level 2.75 on 0..4 -> 1..5
+    assert decision.admitted is True and decision.admission_score > 0.6
+
+    classifier.classify("We chose Qdrant.", timestamp="2026-12-12T09:00:00Z", recent=recent)
+    assert len(calls) == 1  # cached
+
+
+def test_parse_decisions_shapes_and_validation():
+    qs = {"a": MEMORY_QUESTIONS["should_store"], "imp": MEMORY_QUESTIONS["importance"]}
+    as_list = {"results": [{"key": "a", "p_yes": 0.7}, {"key": "imp", "expected": 3, "confidence": 0.6}]}
+    parsed = parse_decisions(as_list, qs)
+    assert parsed["a"].p_yes == 0.7 and parsed["imp"].expected == 3
+    assert parse_decisions({"a": 0.2, "imp": {"probabilities": [0, 0, 1, 0, 0]}}, qs)["imp"].expected == 2
+    for bad in (
+        {"a": 0.2},  # missing answer
+        {"a": 1.4, "imp": {"expected": 1}},
+        {"a": 0.2, "imp": {"probabilities": {"trivial": 0.2, "minor": 0.2}}},  # does not sum to 1
+        {"a": "yes", "imp": {"expected": 1}},
+        {"a": 0.2, "imp": {"expected": 9}},
+    ):
+        with pytest.raises((OGProviderError, ValueError)):
+            parse_decisions(bad, qs)
+
+
+def test_fallback_to_rules_on_error_low_confidence_and_missing_key(tmp_path):
+    action_log.clear()
+
+    def boom(request):
+        return httpx.Response(503, text="down")
+
+    d = CascadeClassifier(_backend(boom)).classify("Tôi thích trà đá")
+    assert d.backend == "rule" and d.memory_type == "preference" and "HTTP 503" in d.fallback_reason
+    assert FAKE_KEY not in json.dumps(action_log.query(limit=50))
+
+    def unsure(request):
+        return httpx.Response(200, json={k: 0.5 for k in MEMORY_QUESTIONS if k != "importance"}
+                              | {"importance": {"probabilities": [0.2] * 5}})
+
+    d = CascadeClassifier(_backend(unsure)).classify("We decided to ship on Friday")
+    assert d.backend == "rule" and d.fallback_reason.startswith("low confidence")
+
+    no_key = build_memory_classifier(Settings(_env_file=None, data_dir=tmp_path, memory_classifier="decisions", og_api_key=""))
+    d = no_key.classify("I prefer tea")
+    assert d.backend == "rule" and "OG_API_KEY" in d.fallback_reason
+    assert build_memory_classifier(Settings(_env_file=None, data_dir=tmp_path)) is None
+
+
+def test_resolve_embedding_api_key(tmp_path):
+    s = Settings(_env_file=None, data_dir=tmp_path, embedding_base_url="https://og.vdaily.app/embedding/v1", og_api_key=FAKE_KEY)
+    assert resolve_embedding_api_key(s) == FAKE_KEY
+    s = Settings(_env_file=None, data_dir=tmp_path, embedding_base_url="http://localhost:1234/v1", og_api_key=FAKE_KEY)
+    assert resolve_embedding_api_key(s) == ""
+
+
+class _Emb:
+    def embed(self, texts):
+        return [[1.0, float(len(t) % 7)] for t in texts]
+
+
+def test_memory_service_classifies_filters_and_reports(tmp_path):
+    store = FileStore(tmp_path)
+    memory = MemoryService(store, _Emb(), QdrantIndex(QdrantClient(":memory:"), "cls"), "cls",
+                           classifier=CascadeClassifier(None))
+    pref = memory.store_memory(content="The team prefers Qdrant over Milvus", strategy="zero_token")
+    dec = memory.store_memory(content="The team decided to deploy Qdrant on staging", strategy="zero_token")
+    manual = memory.store_memory(content="The team Qdrant runbook lives in the wiki", strategy="zero_token",
+                                 memory_type="procedural")
+    assert memory.get_memory(pref.id).memory_type == "preference"
+    assert memory.get_memory(dec.id).classification_status == "done"
+    assert memory.get_memory(manual.id).classification_status == "manual"
+
+    only = memory.search_memory("team Qdrant", strategy="zero_token", limit=5, memory_types=["decision"])
+    assert [h.record.id for h in only] == [dec.id]
+    stats = memory.memory_type_stats()
+    assert stats["types"] == {"preference": 1, "decision": 1, "procedural": 1} and stats["total"] == 3
+    with pytest.raises(ValueError):
+        memory.search_memory("x", memory_types=["nope"])  # type: ignore[list-item]
+
+    server = MCPServer(memory)
+    resp = server.handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "memory_store", "arguments": {"content": "chào bạn", "memory_type": "chitchat"}},
+    })
+    assert json.loads(resp["result"]["content"][0]["text"])["memory_type"] == "chitchat"
+
+
+def test_api_memory_type_and_stats(tmp_path):
+    pipeline = DocumentPipeline(FileStore(tmp_path), _Emb(), QdrantIndex(QdrantClient(":memory:"), "api"), "api")
+    with TestClient(create_app(Settings(_env_file=None, data_dir=tmp_path), pipeline)) as api:
+        r = api.post("/memory/store", json={"content": "Deploy steps live in the wiki", "strategy": "zero_token",
+                                            "memory_type": "procedural"})
+        assert r.status_code == 201 and r.json()["memory_type"] == "procedural"
+        api.post("/memory/store", json={"content": "Deploy happened yesterday", "strategy": "zero_token"})
+        stats = api.get("/memory/types/stats").json()
+        assert stats["types"]["procedural"] == 1 and stats["classification_status"]["unclassified"] == 1
+        hits = api.get("/memory/search", params={"q": "deploy wiki", "strategy": "zero_token",
+                                                 "memory_types": "procedural"}).json()
+        assert len(hits) == 1 and hits[0]["record"]["memory_type"] == "procedural"
+
+
+def test_memory_types_work_inside_banks(tmp_path):
+    from memory_lab.storage.filesystem.store import FileStore
+    from memory_lab.memory.service import MemoryService
+
+    memory = MemoryService(FileStore(tmp_path), None, None, "cls-banks")
+    memory.store_memory(content="team prefers dark mode in Qdrant UI", strategy="zero_token", bank_id="agent-a",
+                        memory_type="preference")
+    memory.store_memory(content="team deployed Qdrant yesterday", strategy="zero_token", bank_id="agent-a",
+                        memory_type="episodic")
+    hits = memory.search_memory("team Qdrant", strategy="zero_token", bank_id="agent-a", memory_types=["preference"])
+    assert [h.record.memory_type for h in hits] == ["preference"]
+    assert hits[0].bank_id == "agent-a"
+    assert memory.memory_type_stats(bank_id="agent-a")["types"] == {"preference": 1, "episodic": 1}
+    assert memory.memory_type_stats()["total"] == 0

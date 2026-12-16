@@ -8,7 +8,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from memory_lab.core.config import Settings
+from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
     BenchmarkDatasetCreate,
@@ -17,6 +17,7 @@ from memory_lab.core.models import (
     MemorySearchRequest,
     MemoryStoreRequest,
     MemoryStrategyName,
+    MemoryType,
     PipelineConfig,
     RerankMode,
     SearchMode,
@@ -43,6 +44,7 @@ from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
 from memory_lab.memory.service import MemoryBankNotFound, MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
+from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
@@ -84,7 +86,9 @@ def create_app(
     store = pipeline.store if pipeline else FileStore(settings.data_dir)
     injected_pipeline = pipeline is not None
     if pipeline is None:
-        embedding = OpenAIEmbeddings(settings.embedding_base_url, settings.embedding_api_key, settings.embedding_model)
+        embedding = OpenAIEmbeddings(
+            settings.embedding_base_url, resolve_embedding_api_key(settings), settings.embedding_model
+        )
         index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
         pipeline = DocumentPipeline(
             store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}",
@@ -113,6 +117,7 @@ def create_app(
             graph=graph,
             default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
             rerank=getattr(pipeline, "rerank", None),
+            classifier=build_memory_classifier(settings),
         )
 
     embedding_settings_service = EmbeddingSettingsService()
@@ -631,7 +636,13 @@ def create_app(
             tags=payload.tags,
             source_refs=payload.source_refs,
             metadata=payload.metadata,
+            memory_type=payload.memory_type,
         )
+
+    @app.get("/memory/types/stats")
+    def memory_type_stats(request: Request, bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN)):
+        _ctx, svc = resolve(request, "viewer")
+        return svc.memory.memory_type_stats(bank_id=bank_id)
 
     @app.post("/memory/search")
     def memory_search_post(request: Request, payload: MemorySearchRequest):
@@ -645,6 +656,7 @@ def create_app(
             rerank=payload.rerank,
             rerank_top_n=payload.rerank_top_n,
             mmr_lambda=payload.mmr_lambda,
+            memory_types=payload.memory_types,
             bank_id=payload.bank_id,
             bank_ids=payload.bank_ids,
         )
@@ -660,6 +672,7 @@ def create_app(
         rerank: RerankMode | None = Query(None),
         rerank_top_n: int | None = Query(None, ge=1, le=200),
         mmr_lambda: float | None = Query(None, ge=0.0, le=1.0),
+        memory_types: list[MemoryType] | None = Query(None),
         bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
     ):
         _ctx, svc = resolve(request, "viewer")
@@ -672,6 +685,7 @@ def create_app(
             rerank=rerank,
             rerank_top_n=rerank_top_n,
             mmr_lambda=mmr_lambda,
+            memory_types=memory_types,
             bank_id=bank_id,
         )
 

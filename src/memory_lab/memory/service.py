@@ -8,11 +8,15 @@ from memory_lab.core.models import (
     MemoryBank,
     MemoryRecord,
     MemorySearchHit,
+    MEMORY_TYPES,
+    MemoryDecision,
     MemoryStrategyName,
+    MemoryType,
     RerankCandidate,
     RerankMode,
 )
 from memory_lab.documents.enrichment.extractor import NonGenerativeExtractor
+from memory_lab.memory.classifier import MemoryClassifier
 from memory_lab.memory.strategies import (
     GraphMemory,
     HybridMemory,
@@ -69,9 +73,11 @@ class MemoryService:
         extractor: NonGenerativeExtractor | None = None,
         default_strategy: MemoryStrategyName = "hybrid",
         rerank: RerankPipeline | None = None,
+        classifier: MemoryClassifier | None = None,
         bank_id: str = DEFAULT_BANK,
     ):
         self.store = store
+        self.classifier = classifier
         self.rerank = rerank or RerankPipeline()
         self.bank_id = validate_bank_id(bank_id)
         self.prefix = bank_prefix(self.bank_id)
@@ -200,6 +206,7 @@ class MemoryService:
                 extractor=self.extractor,
                 default_strategy=meta.default_strategy or self.default_strategy,
                 rerank=self.rerank,
+                classifier=self.classifier,
                 bank_id=bank_id,
             )
             self._banks[bank_id] = child
@@ -266,6 +273,7 @@ class MemoryService:
         tags: list[str] | None = None,
         source_refs: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        memory_type: MemoryType | None = None,
         bank_id: str | None = None,
     ) -> MemoryRecord:
         if not content.strip():
@@ -274,7 +282,7 @@ class MemoryService:
         if target is not self:
             return target.store_memory(
                 content=content, session_id=session_id, role=role, strategy=strategy, timestamp=timestamp,
-                tags=tags, source_refs=source_refs, metadata=metadata,
+                tags=tags, source_refs=source_refs, metadata=metadata, memory_type=memory_type,
             )
         with action_log.span(
             "memory", "store", strategy=strategy or self.default_strategy, session_id=session_id, bank_id=self.bank_id,
@@ -288,9 +296,41 @@ class MemoryService:
                 source_refs=source_refs,
                 metadata=metadata,
             )
+            decision = self._classify(content, role=role, session_id=session_id, timestamp=trace.timestamp,
+                                      memory_type=memory_type)
             record = self._resolve_strategy(strategy).store(trace, tags=tags, metadata=metadata)
+            if decision is not None:
+                status = "manual" if decision.backend == "manual" else ("fallback" if decision.fallback_reason else "done")
+                record = record.model_copy(
+                    update={"memory_type": decision.memory_type, "decision": decision, "classification_status": status}
+                )
+                self.records.save(record)
+                span["memory_type"] = decision.memory_type
+                span["classifier"] = decision.backend
+                if decision.fallback_reason:
+                    span["classifier_fallback"] = decision.fallback_reason
             span["memory_id"] = record.id
             return record
+
+    def _classify(
+        self, content: str, *, role: str, session_id: str, timestamp: str | None, memory_type: MemoryType | None
+    ) -> MemoryDecision | None:
+        if memory_type is not None:
+            return MemoryDecision(memory_type=memory_type, type_scores={memory_type: 1.0}, backend="manual")
+        if self.classifier is None:
+            return None
+        recent = [
+            {"content": r.content, "timestamp": r.timestamp} for r in self.records.list(session_id=session_id)[:5]
+        ]
+        return self.classifier.classify(content, role=role, timestamp=timestamp, recent=recent)
+
+    def memory_type_stats(self, *, bank_id: str | None = None) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        status: dict[str, int] = {}
+        for record in self.bank(bank_id).records.list():
+            counts[record.memory_type] = counts.get(record.memory_type, 0) + 1
+            status[record.classification_status] = status.get(record.classification_status, 0) + 1
+        return {"types": counts, "classification_status": status, "total": sum(counts.values())}
 
     def search_memory(
         self,
@@ -303,10 +343,13 @@ class MemoryService:
         rerank: RerankMode | None = None,
         rerank_top_n: int | None = None,
         mmr_lambda: float | None = None,
+        memory_types: list[MemoryType] | None = None,
         bank_id: str | None = None,
         bank_ids: list[str] | None = None,
     ) -> list[MemorySearchHit]:
-        rerank_kwargs = {"rerank": rerank, "rerank_top_n": rerank_top_n, "mmr_lambda": mmr_lambda}
+        rerank_kwargs = {
+            "rerank": rerank, "rerank_top_n": rerank_top_n, "mmr_lambda": mmr_lambda, "memory_types": memory_types,
+        }
         if bank_ids:
             return self._search_banks(
                 query, bank_ids, strategy=strategy, limit=limit, session_id=session_id,
@@ -323,12 +366,17 @@ class MemoryService:
             "memory", "search", strategy=strategy or self.default_strategy, query=query, limit=limit,
             session_id=session_id, temporal_bucket=temporal_bucket, bank_id=self.bank_id, rerank=mode,
         ) as span:
-            fetch = limit if mode == "none" and mmr_lambda is None and self.rerank.mmr_lambda is None else max(
-                limit, rerank_top_n or self.rerank.top_n
-            )
+            plain = mode == "none" and mmr_lambda is None and self.rerank.mmr_lambda is None and not memory_types
+            fetch = limit if plain else max(limit, rerank_top_n or self.rerank.top_n)
             hits = self._resolve_strategy(strategy).search(
                 query, limit=fetch, session_id=session_id, temporal_bucket=temporal_bucket
             )
+            if memory_types:
+                allowed = set(memory_types)
+                unknown = allowed - set(MEMORY_TYPES)
+                if unknown:
+                    raise ValueError(f"Unsupported memory type: {', '.join(sorted(unknown))}")
+                hits = [hit for hit in hits if hit.record.memory_type in allowed]
             hits = self._apply_rerank(query, hits, limit=limit, mode=mode, mmr_lambda=mmr_lambda, span=span)
             for hit in hits:
                 hit.bank_id = self.bank_id
@@ -394,13 +442,14 @@ class MemoryService:
         rerank: RerankMode | None = None,
         rerank_top_n: int | None = None,
         mmr_lambda: float | None = None,
+        memory_types: list[MemoryType] | None = None,
     ) -> list[MemorySearchHit]:
         """Search several banks and merge by rank (RRF): raw scores are not comparable across banks."""
         per_bank: dict[str, list[MemorySearchHit]] = {}
         for bid in dict.fromkeys(bank_ids):
             per_bank[bid] = self.bank(None if bid == self.bank_id else bid).search_memory(
                 query, strategy=strategy, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket,
-                rerank=rerank, rerank_top_n=rerank_top_n, mmr_lambda=mmr_lambda,
+                rerank=rerank, rerank_top_n=rerank_top_n, mmr_lambda=mmr_lambda, memory_types=memory_types,
             )
         by_key = {f"{bid}:{hit.record.id}": hit for bid, hits in per_bank.items() for hit in hits}
         fused = reciprocal_rank_fusion(
