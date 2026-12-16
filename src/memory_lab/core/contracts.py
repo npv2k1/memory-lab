@@ -9,6 +9,8 @@ from memory_lab.core.models import (
     MemorySearchHit,
     NormalizedDocument,
     ParsedDocument,
+    RerankCandidate,
+    RerankResult,
 )
 
 
@@ -75,3 +77,11 @@ class MemoryStrategy(Protocol):
 
     def get(self, memory_id: str) -> MemoryRecord: ...
     def delete(self, memory_id: str) -> bool: ...
+
+
+class Reranker(Protocol):
+    """Re-scores the fused top-N after RRF (#24)."""
+
+    name: str
+
+    def rerank(self, query: str, candidates: list[RerankCandidate], *, top_k: int) -> list[RerankResult]: ...

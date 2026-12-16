@@ -37,6 +37,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5},
                 "session_id": {"type": "string"},
                 "temporal_bucket": {"type": "string", "description": "Optional YYYY, YYYY-MM, or YYYY-MM-DD filter."},
+                "rerank": {
+                    "type": "string",
+                    "enum": ["none", "feature", "cross_encoder"],
+                    "description": "Rerank after RRF; omit for the server default.",
+                },
                 "bank": {"type": "string", "description": "Memory bank id (default: X-Memory-Bank header or 'default')."},
                 "banks": {"type": "array", "items": {"type": "string"}, "description": "Search several banks, merged by rank."},
             },
@@ -150,6 +155,7 @@ class MCPServer:
                     limit=int(args.get("limit", 5)),
                     session_id=args.get("session_id"),
                     temporal_bucket=args.get("temporal_bucket"),
+                    rerank=args.get("rerank"),
                     bank_id=bank,
                     bank_ids=args.get("banks"),
                 )

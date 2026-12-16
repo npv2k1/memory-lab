@@ -157,6 +157,8 @@ class ExperimentService:
                     version=request.version,
                     pipeline_run_id=request.pipeline_run_id,
                     mode=request.search_mode,
+                    rerank=request.rerank,
+                    mmr_lambda=request.mmr_lambda,
                 )
                 retrieved_ids = [hit.chunk.id for hit in hits]
                 flags, matched_targets, total_rel = _score_document_hits(hits, case)
@@ -167,6 +169,9 @@ class ExperimentService:
                     limit=request.k,
                     session_id=request.session_id,
                     temporal_bucket=request.temporal_bucket,
+                    rerank=request.rerank,
+                    rerank_top_n=request.rerank_top_n,
+                    mmr_lambda=request.mmr_lambda,
                     bank_id=request.bank_id,
                 )
                 retrieved_ids = [hit.record.id for hit in hits]

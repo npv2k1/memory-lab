@@ -9,6 +9,8 @@ from memory_lab.core.models import (
     MemoryRecord,
     MemorySearchHit,
     MemoryStrategyName,
+    RerankCandidate,
+    RerankMode,
 )
 from memory_lab.documents.enrichment.extractor import NonGenerativeExtractor
 from memory_lab.memory.strategies import (
@@ -23,6 +25,7 @@ from memory_lab.retrieval.fusion import reciprocal_rank_fusion
 from memory_lab.memory.temporal import TemporalHierarchy
 from memory_lab.memory.traces import TraceStore
 from memory_lab.observability import action_log
+from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore
 
@@ -65,9 +68,11 @@ class MemoryService:
         graph: GraphStore | None = None,
         extractor: NonGenerativeExtractor | None = None,
         default_strategy: MemoryStrategyName = "hybrid",
+        rerank: RerankPipeline | None = None,
         bank_id: str = DEFAULT_BANK,
     ):
         self.store = store
+        self.rerank = rerank or RerankPipeline()
         self.bank_id = validate_bank_id(bank_id)
         self.prefix = bank_prefix(self.bank_id)
         self.embedding_identity = embedding_identity
@@ -194,6 +199,7 @@ class MemoryService:
                 graph=graph,
                 extractor=self.extractor,
                 default_strategy=meta.default_strategy or self.default_strategy,
+                rerank=self.rerank,
                 bank_id=bank_id,
             )
             self._banks[bank_id] = child
@@ -294,30 +300,87 @@ class MemoryService:
         limit: int = 5,
         session_id: str | None = None,
         temporal_bucket: str | None = None,
+        rerank: RerankMode | None = None,
+        rerank_top_n: int | None = None,
+        mmr_lambda: float | None = None,
         bank_id: str | None = None,
         bank_ids: list[str] | None = None,
     ) -> list[MemorySearchHit]:
+        rerank_kwargs = {"rerank": rerank, "rerank_top_n": rerank_top_n, "mmr_lambda": mmr_lambda}
         if bank_ids:
             return self._search_banks(
                 query, bank_ids, strategy=strategy, limit=limit, session_id=session_id,
-                temporal_bucket=temporal_bucket,
+                temporal_bucket=temporal_bucket, **rerank_kwargs,
             )
         target = self.bank(bank_id)
         if target is not self:
             return target.search_memory(
-                query, strategy=strategy, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket
+                query, strategy=strategy, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket,
+                **rerank_kwargs,
             )
+        mode = self.rerank.resolve(rerank)
         with action_log.span(
             "memory", "search", strategy=strategy or self.default_strategy, query=query, limit=limit,
-            session_id=session_id, temporal_bucket=temporal_bucket, bank_id=self.bank_id,
+            session_id=session_id, temporal_bucket=temporal_bucket, bank_id=self.bank_id, rerank=mode,
         ) as span:
-            hits = self._resolve_strategy(strategy).search(
-                query, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket
+            fetch = limit if mode == "none" and mmr_lambda is None and self.rerank.mmr_lambda is None else max(
+                limit, rerank_top_n or self.rerank.top_n
             )
+            hits = self._resolve_strategy(strategy).search(
+                query, limit=fetch, session_id=session_id, temporal_bucket=temporal_bucket
+            )
+            hits = self._apply_rerank(query, hits, limit=limit, mode=mode, mmr_lambda=mmr_lambda, span=span)
             for hit in hits:
                 hit.bank_id = self.bank_id
             span["hits"] = len(hits)
             return hits
+
+    def _apply_rerank(
+        self,
+        query: str,
+        hits: list[MemorySearchHit],
+        *,
+        limit: int,
+        mode: RerankMode,
+        mmr_lambda: float | None,
+        span: dict[str, Any],
+    ) -> list[MemorySearchHit]:
+        if not hits:
+            return hits
+        candidates = [
+            RerankCandidate(
+                id=hit.record.id,
+                text=" ".join([hit.record.content, *hit.record.tags]),
+                features={**hit.score_breakdown, **({"rrf": hit.score} if "rrf" not in hit.score_breakdown else {})},
+                timestamp=hit.record.timestamp,
+                entities=[e.normalized_name for e in hit.record.entities],
+                memory_type=getattr(hit.record, "memory_type", None),
+            )
+            for hit in hits
+        ]
+        outcome = self.rerank.run(query, candidates, top_k=limit, mode=mode, mmr_lambda=mmr_lambda)
+        span["rerank_used"] = outcome.mode
+        span["low_confidence"] = outcome.low_confidence
+        if outcome.fallback_reason:
+            span["rerank_fallback"] = outcome.fallback_reason
+        by_id = {hit.record.id: hit for hit in hits}
+        reranked: list[MemorySearchHit] = []
+        for result in outcome.results:
+            hit = by_id[result.id]
+            breakdown = dict(hit.score_breakdown)
+            if outcome.mode in ("feature", "cross_encoder"):
+                breakdown.setdefault("rrf", hit.score)
+                breakdown.update(result.breakdown)
+            reranked.append(
+                hit.model_copy(
+                    update={
+                        "score": result.score if outcome.mode in ("feature", "cross_encoder") else hit.score,
+                        "score_breakdown": breakdown,
+                        "low_confidence": outcome.low_confidence,
+                    }
+                )
+            )
+        return reranked
 
     def _search_banks(
         self,
@@ -328,12 +391,16 @@ class MemoryService:
         limit: int,
         session_id: str | None,
         temporal_bucket: str | None,
+        rerank: RerankMode | None = None,
+        rerank_top_n: int | None = None,
+        mmr_lambda: float | None = None,
     ) -> list[MemorySearchHit]:
         """Search several banks and merge by rank (RRF): raw scores are not comparable across banks."""
         per_bank: dict[str, list[MemorySearchHit]] = {}
         for bid in dict.fromkeys(bank_ids):
             per_bank[bid] = self.bank(None if bid == self.bank_id else bid).search_memory(
-                query, strategy=strategy, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket
+                query, strategy=strategy, limit=limit, session_id=session_id, temporal_bucket=temporal_bucket,
+                rerank=rerank, rerank_top_n=rerank_top_n, mmr_lambda=mmr_lambda,
             )
         by_key = {f"{bid}:{hit.record.id}": hit for bid, hits in per_bank.items() for hit in hits}
         fused = reciprocal_rank_fusion(

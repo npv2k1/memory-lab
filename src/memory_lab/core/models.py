@@ -56,6 +56,7 @@ class Evidence(BaseModel):
     score: float
     source_url: str
     score_breakdown: dict[str, float] = Field(default_factory=dict)
+    low_confidence: bool = False
 
 
 # --- Phase 3: Non-generative Enrichment & Temporal Models ---
@@ -147,6 +148,8 @@ class MemorySearchHit(BaseModel):
     bank_id: str = "default"
     score_breakdown: dict[str, float] = Field(default_factory=dict)
     evidence_trace_ids: list[str] = Field(default_factory=list)
+    # True when even the best hit has weak absolute evidence for the query (see retrieval/rerank.py).
+    low_confidence: bool = False
 
 
 BANK_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -164,12 +167,35 @@ class MemoryStoreRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+RerankMode = Literal["none", "feature", "cross_encoder"]
+
+
+class RerankCandidate(BaseModel):
+    """One item handed to a reranker after RRF fusion."""
+
+    id: str
+    text: str
+    features: dict[str, float] = Field(default_factory=dict)
+    timestamp: str | None = None
+    entities: list[str] = Field(default_factory=list)
+    memory_type: str | None = None
+
+
+class RerankResult(BaseModel):
+    id: str
+    score: float
+    breakdown: dict[str, float] = Field(default_factory=dict)
+
+
 class MemorySearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=10000)
     strategy: MemoryStrategyName | None = None
     limit: int = Field(default=5, ge=1, le=50)
     session_id: str | None = None
     temporal_bucket: str | None = None
+    rerank: RerankMode | None = None  # None = server default (DEFAULT_RERANKER)
+    rerank_top_n: int | None = Field(default=None, ge=1, le=200)
+    mmr_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
     bank_id: str | None = Field(default=None, pattern=BANK_ID_PATTERN)
     bank_ids: list[str] | None = Field(default=None, max_length=20)
 
@@ -241,6 +267,9 @@ class ExperimentRunRequest(BaseModel):
     pipeline_run_id: str | None = None
     session_id: str | None = None
     temporal_bucket: str | None = None
+    rerank: RerankMode | None = None
+    rerank_top_n: int | None = Field(default=None, ge=1, le=200)
+    mmr_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
     bank_id: str | None = Field(default=None, pattern=BANK_ID_PATTERN)
     notes: str = ""
 

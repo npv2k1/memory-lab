@@ -5,6 +5,7 @@ from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService
@@ -67,7 +68,8 @@ class TenantContextRegistry:
 
             emb = self.default_services.pipeline.embedding
             emb_id = f"{safe_id}:{self.default_services.pipeline.embedding_identity}"
-            pipeline = DocumentPipeline(store, emb, tenant_index, emb_id)
+            rerank = build_rerank_pipeline(self.settings)
+            pipeline = DocumentPipeline(store, emb, tenant_index, emb_id, rerank=rerank)
 
             file_graph = FileGraphStore(store)
             graph = (
@@ -89,6 +91,7 @@ class TenantContextRegistry:
                 emb_id,
                 graph=graph,
                 default_strategy=self.settings.default_memory_strategy,  # type: ignore[arg-type]
+                rerank=rerank,
             )
             from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 

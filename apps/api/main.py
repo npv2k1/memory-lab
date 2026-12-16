@@ -18,6 +18,7 @@ from memory_lab.core.models import (
     MemoryStoreRequest,
     MemoryStrategyName,
     PipelineConfig,
+    RerankMode,
     SearchMode,
     StageInvalidationRequest,
 )
@@ -42,6 +43,7 @@ from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
 from memory_lab.memory.service import MemoryBankNotFound, MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
+from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
@@ -84,7 +86,10 @@ def create_app(
     if pipeline is None:
         embedding = OpenAIEmbeddings(settings.embedding_base_url, settings.embedding_api_key, settings.embedding_model)
         index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
-        pipeline = DocumentPipeline(store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}")
+        pipeline = DocumentPipeline(
+            store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}",
+            rerank=build_rerank_pipeline(settings),
+        )
 
     if memory is None:
         file_graph = FileGraphStore(store)
@@ -107,6 +112,7 @@ def create_app(
             pipeline.embedding_identity,
             graph=graph,
             default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
+            rerank=getattr(pipeline, "rerank", None),
         )
 
     embedding_settings_service = EmbeddingSettingsService()
@@ -591,6 +597,8 @@ def create_app(
         version: str | None = Query(None),
         pipeline_run_id: str | None = Query(None),
         dedupe: bool = Query(True),
+        rerank: RerankMode | None = Query(None),
+        mmr_lambda: float | None = Query(None, ge=0.0, le=1.0),
     ):
         _ctx, svc = resolve(request, "viewer")
         return svc.pipeline.search(
@@ -601,6 +609,8 @@ def create_app(
             pipeline_run_id=pipeline_run_id,
             mode=mode,
             dedupe=dedupe,
+            rerank=rerank,
+            mmr_lambda=mmr_lambda,
         )
 
     # --- Phase 2 & 3: Agent Memory Foundation, Graph, Temporal Hierarchy & Advanced Strategies ---
@@ -632,6 +642,9 @@ def create_app(
             limit=payload.limit,
             session_id=payload.session_id,
             temporal_bucket=payload.temporal_bucket,
+            rerank=payload.rerank,
+            rerank_top_n=payload.rerank_top_n,
+            mmr_lambda=payload.mmr_lambda,
             bank_id=payload.bank_id,
             bank_ids=payload.bank_ids,
         )
@@ -644,6 +657,9 @@ def create_app(
         limit: int = Query(5, ge=1, le=50),
         session_id: str | None = Query(None),
         temporal_bucket: str | None = Query(None),
+        rerank: RerankMode | None = Query(None),
+        rerank_top_n: int | None = Query(None, ge=1, le=200),
+        mmr_lambda: float | None = Query(None, ge=0.0, le=1.0),
         bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
     ):
         _ctx, svc = resolve(request, "viewer")
@@ -653,6 +669,9 @@ def create_app(
             limit=limit,
             session_id=session_id,
             temporal_bucket=temporal_bucket,
+            rerank=rerank,
+            rerank_top_n=rerank_top_n,
+            mmr_lambda=mmr_lambda,
             bank_id=bank_id,
         )
 
