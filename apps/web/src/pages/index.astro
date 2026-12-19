@@ -2295,17 +2295,19 @@ async function loadDevAtlas() {
       devAtlasEngine = new EmbeddingAtlasCanvas(
         $('dev-atlas-canvas') as HTMLCanvasElement,
         $('dev-atlas-tooltip'),
-        (pt) => {
-          const box = $('dev-atlas-selected');
-          if (!pt) {
-            box.hidden = true;
-            return;
-          }
-          box.hidden = false;
-          box.innerHTML = `<strong>${esc(pt.title)}</strong> <span class="tag-pill">${esc(pt.cluster_label)}</span><p style="margin:8px 0 0;font-size:13.5px;">${esc(pt.text)}</p>`;
-        },
-        () => {},
-        () => {}
+        {
+          onSelectPoint: (pt) => {
+            const box = $('dev-atlas-selected');
+            if (!pt) {
+              box.hidden = true;
+              return;
+            }
+            box.hidden = false;
+            box.innerHTML = `<strong>${esc(pt.title)}</strong> <span class="tag-pill">${esc(pt.cluster_label)}</span><p style="margin:8px 0 0;font-size:13.5px;">${esc(pt.text)}</p>`;
+          },
+          onBrushChange: () => {},
+          onClusterClick: () => {},
+        }
       );
     }
     devAtlasEngine.setData(payload);
