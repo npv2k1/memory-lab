@@ -27,6 +27,7 @@ from typing import Any, Literal, Protocol
 
 from memory_lab.core.models import MEMORY_TYPES, MemoryDecision
 from memory_lab.documents.enrichment.extractor import fold_ascii
+from memory_lab.providers.fallback import FallbackTracker, warn_once
 from memory_lab.providers.og import OGClient, OGProviderError
 
 QUESTIONS_VERSION = "2026-12-12.1"
@@ -345,6 +346,7 @@ class CascadeClassifier:
         self.min_confidence = min_confidence
         self.admission_threshold = admission_threshold
         self.questions = questions or MEMORY_QUESTIONS
+        self.fallbacks = FallbackTracker("memory classifier")
 
     @staticmethod
     def build_input(content: str, role: str, timestamp: str | None, recent: list[dict[str, str]] | None) -> str:
@@ -356,7 +358,17 @@ class CascadeClassifier:
         }
         return json.dumps(state, ensure_ascii=False)
 
-    def _fallback(self, content: str, role: str, timestamp: str | None, recent: list[dict[str, str]] | None, reason: str) -> MemoryDecision:
+    def _fallback(
+        self,
+        content: str,
+        role: str,
+        timestamp: str | None,
+        recent: list[dict[str, str]] | None,
+        reason: str,
+        *,
+        error: bool = True,
+    ) -> MemoryDecision:
+        self.fallbacks.record(reason, error=error)
         decision = self.rules.classify(content, role=role, timestamp=timestamp, recent=recent)
         return decision.model_copy(update={"fallback_reason": reason})
 
@@ -373,7 +385,9 @@ class CascadeClassifier:
         type_scores = {t: round(answers[f"type_{t}"].p_yes or 0.0, 6) for t in TYPE_KEYS}
         confidence = sum(a.confidence for a in answers.values()) / len(answers)
         if confidence < self.min_confidence:
-            return self._fallback(content, role, timestamp, recent, f"low confidence {confidence:.2f}")
+            # The provider answered; low confidence is an expected fallback, not misconfiguration.
+            return self._fallback(content, role, timestamp, recent, f"low confidence {confidence:.2f}", error=False)
+        self.fallbacks.mark_ok()
 
         should = answers["should_store"].p_yes or 0.0
         best = max(type_scores, key=type_scores.__getitem__)
@@ -392,6 +406,19 @@ class CascadeClassifier:
             questions_version=QUESTIONS_VERSION,
         )
 
+    def status(self) -> dict[str, Any]:
+        client = getattr(self.backend, "client", None)
+        key_configured = bool(getattr(client, "configured", False)) if client is not None else None
+        out = {
+            "backend": getattr(self.backend, "name", None) or "rule",
+            "model": getattr(self.backend, "model", None),
+            "base_url": getattr(client, "base_url", None),
+            "key_configured": key_configured,
+            **self.fallbacks.snapshot(),
+        }
+        out["degraded"] = out["degraded"] or key_configured is False  # known before the first call
+        return out
+
 
 def build_memory_classifier(settings: Any) -> CascadeClassifier | None:
     mode = getattr(settings, "memory_classifier", "off")
@@ -407,7 +434,9 @@ def build_memory_classifier(settings: Any) -> CascadeClassifier | None:
         # (e.g. copied from the provider's curl example) instead of calling .../decisions/decisions.
         base = base.removesuffix("/decisions")
         # Without a key the backend still exists, fails fast, and every record falls back to rules
-        # with fallback_reason saying so.
+        # with fallback_reason saying so. Say it once at startup too.
+        if not key:
+            warn_once("memory classifier", "MEMORY_CLASSIFIER=decisions but DECISIONS_API_KEY and OG_API_KEY are empty")
         backend = DecisionsBackend(
             OGClient(base, key, timeout=float(getattr(settings, "decisions_timeout_s", 5.0))),
             getattr(settings, "decisions_model", "auto-classifier"),

@@ -52,6 +52,16 @@ from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
 
 # Polled by the UI / probes: logging them would drown out real actions.
+def provider_status(services) -> dict:
+    """Backend in use and fallback stats per provider-backed component; None when not built."""
+    classifier = getattr(services.memory, "classifier", None)
+    rerank = getattr(services.pipeline, "rerank", None)
+    return {
+        "classifier": classifier.status() if hasattr(classifier, "status") else None,
+        "reranker": rerank.status() if hasattr(rerank, "status") else None,
+    }
+
+
 ACTION_LOG_SKIP_PATHS = {"/health", "/ready", "/metrics", "/logs/actions"}
 
 
@@ -306,6 +316,10 @@ def create_app(
             "redis_configured": bool(settings.redis_url),
             "neo4j_configured": bool(settings.neo4j_url),
             "tenant_count": len(tenants),
+            # Components whose last provider call failed and fell back (details: GET /settings/providers).
+            "provider_degraded": [
+                name for name, st in provider_status(default_services).items() if st and st.get("degraded")
+            ],
         }
 
     @app.get("/metrics")
@@ -407,6 +421,13 @@ def create_app(
     def clear_action_logs(request: Request):
         ctx, _svc = resolve(request, "editor")
         return {"cleared": action_log.clear(tenant_id=ctx.tenant_id)}
+
+    # --- Provider backends and fallbacks (classifier, cross-encoder reranker) ---
+
+    @app.get("/settings/providers")
+    def get_provider_settings(request: Request):
+        _ctx, svc = resolve(request, "viewer")
+        return {"memory_classifier_mode": settings.memory_classifier, **provider_status(svc)}
 
     # --- Runtime Embedding Provider Settings ---
 

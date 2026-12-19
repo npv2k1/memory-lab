@@ -259,3 +259,60 @@ def test_memory_types_work_inside_banks(tmp_path):
     assert hits[0].bank_id == "agent-a"
     assert memory.memory_type_stats(bank_id="agent-a")["types"] == {"preference": 1, "episodic": 1}
     assert memory.memory_type_stats()["total"] == 0
+
+
+# --- fallback visibility (item 3) ---------------------------------------------------------------
+
+
+def test_fallback_warns_once_and_status_reports_reason(caplog):
+    from memory_lab.providers.fallback import reset_fallback_warnings
+
+    reset_fallback_warnings()
+
+    def rejected(request):
+        return httpx.Response(401, text="bad key")
+
+    classifier = CascadeClassifier(_backend(rejected))
+    with caplog.at_level("WARNING", logger="memory_lab.providers"):
+        for text in ("Tôi thích trà đá", "We decided to ship on Friday", "I prefer tea"):
+            assert classifier.classify(text).backend == "rule"
+    warnings = [r for r in caplog.records if "memory classifier" in r.getMessage()]
+    assert len(warnings) == 1 and "HTTP 401" in warnings[0].getMessage()
+    assert FAKE_KEY not in caplog.text
+    st = classifier.status()
+    assert st["backend"] == "decisions" and st["key_configured"] is True
+    assert st["fallback_count"] == 3 and st["degraded"] is True and "HTTP 401" in st["last_fallback_reason"]
+
+
+def test_low_confidence_fallback_is_counted_but_not_degraded(caplog):
+    from memory_lab.providers.fallback import reset_fallback_warnings
+
+    reset_fallback_warnings()
+
+    def unsure(request):
+        return httpx.Response(200, json=_provider_response(**{k: 0.5 for k, q in MEMORY_QUESTIONS.items() if q.type == "noul"}))
+
+    classifier = CascadeClassifier(_backend(unsure))
+    with caplog.at_level("WARNING", logger="memory_lab.providers"):
+        assert classifier.classify("We decided to ship on Friday").fallback_reason.startswith("low confidence")
+    assert not caplog.records
+    st = classifier.status()
+    assert st["fallback_count"] == 1 and st["degraded"] is False
+
+
+def test_missing_key_warns_at_startup_and_shows_in_api(tmp_path, caplog):
+    from memory_lab.providers.fallback import reset_fallback_warnings
+
+    reset_fallback_warnings()
+    settings = Settings(_env_file=None, data_dir=tmp_path, memory_classifier="decisions", og_api_key="")
+    pipeline = DocumentPipeline(FileStore(tmp_path), _Emb(), QdrantIndex(QdrantClient(":memory:"), "api"), "api")
+    with caplog.at_level("WARNING", logger="memory_lab.providers"), TestClient(create_app(settings, pipeline)) as api:
+        assert any("OG_API_KEY are empty" in r.getMessage() for r in caplog.records)
+        assert api.get("/ready").json()["provider_degraded"] == ["classifier"]  # no key: known at startup
+        api.post("/memory/store", json={"content": "I prefer tea", "strategy": "zero_token"})
+        providers = api.get("/settings/providers").json()
+        assert providers["memory_classifier_mode"] == "decisions"
+        cls = providers["classifier"]
+        assert cls["backend"] == "decisions" and cls["key_configured"] is False and cls["degraded"] is True
+        assert "OG_API_KEY" in cls["last_fallback_reason"]
+        assert api.get("/ready").json()["provider_degraded"] == ["classifier"]
