@@ -6,10 +6,14 @@ probabilities back. ``RuleBasedClassifier`` is the offline fallback. ``CascadeCl
 tries the backend and falls back to rules on any error, missing key, invalid response or low
 confidence, so storing a memory never fails because of the classifier.
 
-Question kinds follow the provider request body:
-* ``noul``: yes/no, answer is P(yes).
-* ``choice``: one of the ``criteria`` labels, answer is a distribution.
-* ``score``: ordered levels (``criteria`` list), answer is a distribution / expected level.
+Question kinds follow the provider request body (Gemini Decisions protocol, which the gateway
+proxies at ``{OG_BASE_URL}/decision/v1/decisions``). Answers come back under ``answers`` keyed by
+question name:
+* ``noul``: yes/no, ``{"type": "noul", "noul": p, "confidence": max(p, 1 - p)}`` where ``noul``
+  is P(yes). Example for a "no": ``{"confidence": 0.87, "noul": 0.13, "type": "noul"}``.
+* ``choice``: one of the ``criteria`` labels, ``probabilities`` is a distribution over labels.
+* ``score``: ordered levels, ``score`` is the expected level and ``probabilities`` is keyed by
+  level index (``"0"``, ``"1"``, ...); indexes are mapped back to our level labels.
 """
 
 from __future__ import annotations
@@ -118,7 +122,8 @@ class MemoryClassifier(Protocol):
 
 # --- response parsing -------------------------------------------------------------------------
 
-_PROB_KEYS = ("probability", "p_yes", "yes", "prob", "p", "score", "value")
+# "noul" is the Gemini Decisions field for P(yes); the others cover earlier/alternative shapes.
+_PROB_KEYS = ("noul", "probability", "p_yes", "yes", "prob", "p", "score", "value")
 _CONTAINER_KEYS = ("answers", "results", "decisions", "outputs", "questions", "data")
 
 
@@ -137,6 +142,11 @@ def _distribution(raw: Any, labels: list[str] | None) -> dict[str, float]:
                for item in raw if isinstance(item, dict)}
     if not isinstance(raw, dict) or not raw:
         raise OGProviderError("decisions: missing probabilities")
+    if labels and all(str(k).isdigit() for k in raw) and not set(map(str, raw)) & set(labels):
+        # score answers key levels by index ("0".."n-1"); map them to our labels.
+        if any(int(k) >= len(labels) for k in raw):
+            raise OGProviderError("decisions: level index out of range")
+        raw = {labels[int(k)]: v for k, v in raw.items()}
     dist = {str(k): _prob(v) for k, v in raw.items()}
     if abs(sum(dist.values()) - 1.0) > 0.05:
         raise OGProviderError("decisions: probabilities do not sum to 1")
@@ -390,9 +400,12 @@ def build_memory_classifier(settings: Any) -> CascadeClassifier | None:
     backend = None
     if mode == "decisions":
         key = getattr(settings, "decisions_api_key", "") or getattr(settings, "og_api_key", "")
-        base = getattr(settings, "decisions_base_url", "") or (
-            f"{getattr(settings, 'og_base_url', '').rstrip('/')}/rerank/decision/v1"
-        )
+        base = (getattr(settings, "decisions_base_url", "") or (
+            f"{getattr(settings, 'og_base_url', '').rstrip('/')}/decision/v1"
+        )).rstrip("/")
+        # The backend POSTs to "{base}/decisions"; accept a base that already ends with it
+        # (e.g. copied from the provider's curl example) instead of calling .../decisions/decisions.
+        base = base.removesuffix("/decisions")
         # Without a key the backend still exists, fails fast, and every record falls back to rules
         # with fallback_reason saying so.
         backend = DecisionsBackend(
