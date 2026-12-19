@@ -32,6 +32,7 @@ from memory_lab.documents.enrichment.extractor import (
     tokenize,
 )
 from memory_lab.observability import action_log
+from memory_lab.providers.fallback import FallbackTracker, warn_once
 from memory_lab.providers.og import OGClient, OGProviderError
 
 # Channel scores produced by the strategies / RRF. Raw scales differ, so they are min-max
@@ -314,6 +315,7 @@ class RerankPipeline:
         self.feature = feature or FeatureReranker()
         self.cross_encoder = cross_encoder
         self.noop = NoopReranker()
+        self.fallbacks = FallbackTracker("cross_encoder reranker")
 
     def resolve(self, mode: RerankMode | str | None) -> RerankMode:
         resolved = mode or self.default_mode
@@ -360,8 +362,10 @@ class RerankPipeline:
                 if self.cross_encoder is None:
                     raise OGProviderError("cross_encoder reranker is not configured")
                 results = self.cross_encoder.rerank(query, candidates, top_k=pool)
+                self.fallbacks.mark_ok()
             except Exception as exc:  # noqa: BLE001  network, schema, missing key: never fail the search
                 fallback_reason = f"{type(exc).__name__}: {exc}"
+                self.fallbacks.record(fallback_reason)
                 action_log.record("rerank", "cross_encoder.fallback", status="error", error=fallback_reason)
                 used = "feature"
                 results = self.feature.rerank(query, candidates, top_k=pool)
@@ -379,6 +383,20 @@ class RerankPipeline:
         )
 
 
+    def status(self) -> dict[str, Any]:
+        client = getattr(self.cross_encoder, "client", None)
+        out = {
+            "default_mode": self.default_mode,
+            "cross_encoder_configured": self.cross_encoder is not None,
+            "model": getattr(self.cross_encoder, "model", None),
+            "base_url": getattr(client, "base_url", None),
+            **self.fallbacks.snapshot(),
+        }
+        # cross_encoder asked for by default but not built (no key): every search uses feature.
+        out["degraded"] = out["degraded"] or (self.default_mode == "cross_encoder" and self.cross_encoder is None)
+        return out
+
+
 def build_rerank_pipeline(settings: Any) -> RerankPipeline:
     """Build the pipeline from Settings; the provider reranker is created only when a key is set."""
     api_key = getattr(settings, "reranker_api_key", "") or getattr(settings, "og_api_key", "")
@@ -387,6 +405,8 @@ def build_rerank_pipeline(settings: Any) -> RerankPipeline:
     if api_key:
         client = OGClient(base, api_key, timeout=float(getattr(settings, "reranker_timeout_s", 10.0)))
         cross = CrossEncoderReranker(client, getattr(settings, "reranker_model", "decision-rerank"))
+    elif getattr(settings, "default_reranker", "feature") == "cross_encoder":
+        warn_once("cross_encoder reranker", "DEFAULT_RERANKER=cross_encoder but RERANKER_API_KEY and OG_API_KEY are empty")
     return RerankPipeline(
         default_mode=getattr(settings, "default_reranker", "feature"),
         top_n=int(getattr(settings, "rerank_top_n", 50)),

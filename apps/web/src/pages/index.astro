@@ -2103,7 +2103,11 @@ async function loadEmbeddingSettings() {
     $input('emb-base-url').value = cfg.base_url || '';
     $input('emb-model').value = cfg.model || '';
     $input('emb-api-key').value = '';
-    $('emb-active-summary').textContent = `Đang dùng: ${cfg.model} (${cfg.provider || 'custom'} · ${cfg.base_url})`;
+    // Settings saved here override EMBEDDING_* in .env until the saved file is removed.
+    const source = cfg.source === 'persisted'
+      ? `đã lưu từ UI${cfg.updated_at ? ` lúc ${new Date(cfg.updated_at).toLocaleString()}` : ''}, ghi đè EMBEDDING_* trong .env`
+      : 'từ .env (EMBEDDING_*)';
+    $('emb-active-summary').textContent = `Đang dùng: ${cfg.model} (${cfg.provider || 'custom'} · ${cfg.base_url}) · Nguồn: ${source}`;
   } catch (err: any) {
     $('emb-active-summary').textContent = `Không thể đọc cấu hình embedding: ${err.message}`;
   }
