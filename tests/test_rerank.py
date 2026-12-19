@@ -134,6 +134,9 @@ def test_cross_encoder_errors_fall_back_to_feature_and_never_log_the_key():
 def test_build_rerank_pipeline_from_settings(tmp_path):
     no_key = build_rerank_pipeline(Settings(_env_file=None, data_dir=tmp_path, og_api_key=""))
     assert no_key.cross_encoder is None and no_key.default_mode == "feature" and no_key.top_n == 50
+    assert no_key.status()["degraded"] is False
+    wants_cross = build_rerank_pipeline(Settings(_env_file=None, data_dir=tmp_path, og_api_key="", default_reranker="cross_encoder"))
+    assert wants_cross.cross_encoder is None and wants_cross.status()["degraded"] is True
     with_key = build_rerank_pipeline(
         Settings(_env_file=None, data_dir=tmp_path, og_api_key=FAKE_KEY, default_reranker="cross_encoder")
     )
@@ -226,3 +229,96 @@ def test_rerank_applies_inside_a_bank_and_across_banks(tmp_path):
         "Qdrant backups", strategy="zero_token", bank_ids=["default", "agent-a"], rerank="feature", limit=3
     )
     assert merged and "bank_rrf" in merged[0].score_breakdown
+
+
+# --- provider failure during a real search (#24 follow-up) -------------------------------------
+
+
+def _failing_pipeline(handler) -> RerankPipeline:
+    return RerankPipeline(
+        default_mode="cross_encoder",
+        cross_encoder=CrossEncoderReranker(_mock_client(handler), "decision-rerank"),
+    )
+
+
+def _http_500(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(500, text="boom")
+
+
+def _slow(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("provider too slow", request=request)
+
+
+def _seed(memory: MemoryService) -> None:
+    contents = [
+        "The team planned lunch for Friday and the team booked a table",
+        "The team deployed Qdrant on the staging server last week",
+        "The team said the weather was rainy in Hanoi",
+        "The team grocery list: rice, eggs, fish sauce",
+    ]
+    for i, text in enumerate(contents):
+        memory.store_memory(content=text, session_id="s", strategy="zero_token", timestamp=f"2026-12-0{i + 1}T09:00:00Z")
+
+
+@pytest.mark.parametrize("handler", [_http_500, _slow], ids=["http_500", "timeout"])
+def test_memory_search_returns_via_feature_when_provider_fails(tmp_path, handler, caplog):
+    from memory_lab.providers.fallback import reset_fallback_warnings
+
+    reset_fallback_warnings()
+    action_log.clear()
+    rerank = _failing_pipeline(handler)
+    memory = MemoryService(FileStore(tmp_path), _Emb(), QdrantIndex(QdrantClient(":memory:"), "rr"), "rr-embed", rerank=rerank)
+    _seed(memory)
+
+    with caplog.at_level("WARNING", logger="memory_lab.providers"):
+        hits = memory.search_memory("where did the team deploy Qdrant", strategy="zero_token", limit=2)
+        memory.search_memory("where did the team deploy Qdrant", strategy="zero_token", limit=2)
+
+    assert len(hits) == 2 and "Qdrant" in hits[0].record.content
+    assert "rerank" in hits[0].score_breakdown and "cross_encoder" not in hits[0].score_breakdown
+    status = rerank.status()
+    assert status["fallback_count"] == 2 and status["degraded"] is True
+    assert status["last_fallback_reason"].startswith("OGProviderError")
+    warnings = [r for r in caplog.records if "cross_encoder reranker" in r.getMessage()]
+    assert len(warnings) == 1  # once per process, not once per search
+    assert FAKE_KEY not in caplog.text and FAKE_KEY not in json.dumps(action_log.query(limit=50))
+
+
+def test_document_search_rerank_falls_back_to_feature_when_provider_fails(tmp_path):
+    from memory_lab.core.models import Chunk, Evidence
+    from memory_lab.documents.pipeline.service import DocumentPipeline
+
+    pipeline = DocumentPipeline(
+        FileStore(tmp_path), _Emb(), QdrantIndex(QdrantClient(":memory:"), "docs"), "rr", rerank=_failing_pipeline(_slow)
+    )
+    texts = ["Office lunch menu", "Qdrant collection sizing guide for staging", "Holiday calendar", "Parking rules"]
+    hits = [
+        Evidence(
+            chunk=Chunk(id=f"c{i}", document_id="d", version="v1", text=t, block_ids=[], pipeline_run_id="r"),
+            score=0.05 - i * 0.01,
+            source_url="file://d",
+            score_breakdown={"rrf": 0.05 - i * 0.01, "sparse": float(i == 1) * 2.0},
+        )
+        for i, t in enumerate(texts)
+    ]
+    span: dict = {}
+    out = pipeline._rerank_evidence("Qdrant staging sizing", hits, 2, "cross_encoder", None, span)
+    assert out[0].chunk.id == "c1" and "cross_encoder" not in out[0].score_breakdown
+    assert span["rerank_used"] == "feature" and "ReadTimeout" in span["rerank_fallback"]
+
+
+def test_rerank_status_clears_degraded_after_success():
+    calls = {"n": 0}
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(401, text="no")
+        return httpx.Response(200, json={"scores": [0.1, 0.9, 0.2, 0.3]})
+
+    pipe = _failing_pipeline(flaky)
+    pipe.run("Qdrant", _cands(), top_k=2)
+    assert pipe.status()["degraded"] is True and "HTTP 401" in pipe.status()["last_fallback_reason"]
+    assert pipe.run("Qdrant", _cands(), top_k=2).mode == "cross_encoder"
+    st = pipe.status()
+    assert st["degraded"] is False and st["fallback_count"] == 1

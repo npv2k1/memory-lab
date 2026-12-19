@@ -37,7 +37,7 @@ class Settings(BaseSettings):
 
     # --- Memory classification (#23): off | rule | decisions ---
     memory_classifier: Literal["off", "rule", "decisions"] = "off"
-    decisions_base_url: str = ""  # empty = {og_base_url}/rerank/decision/v1
+    decisions_base_url: str = ""  # empty = {og_base_url}/decision/v1 (POST .../decisions)
     decisions_model: str = "auto-classifier"
     decisions_api_key: str = ""  # empty = OG_API_KEY
     decisions_timeout_s: float = 5.0

@@ -6,10 +6,14 @@ probabilities back. ``RuleBasedClassifier`` is the offline fallback. ``CascadeCl
 tries the backend and falls back to rules on any error, missing key, invalid response or low
 confidence, so storing a memory never fails because of the classifier.
 
-Question kinds follow the provider request body:
-* ``noul``: yes/no, answer is P(yes).
-* ``choice``: one of the ``criteria`` labels, answer is a distribution.
-* ``score``: ordered levels (``criteria`` list), answer is a distribution / expected level.
+Question kinds follow the provider request body (Gemini Decisions protocol, which the gateway
+proxies at ``{OG_BASE_URL}/decision/v1/decisions``). Answers come back under ``answers`` keyed by
+question name:
+* ``noul``: yes/no, ``{"type": "noul", "noul": p, "confidence": max(p, 1 - p)}`` where ``noul``
+  is P(yes). Example for a "no": ``{"confidence": 0.87, "noul": 0.13, "type": "noul"}``.
+* ``choice``: one of the ``criteria`` labels, ``probabilities`` is a distribution over labels.
+* ``score``: ordered levels, ``score`` is the expected level and ``probabilities`` is keyed by
+  level index (``"0"``, ``"1"``, ...); indexes are mapped back to our level labels.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from typing import Any, Literal, Protocol
 
 from memory_lab.core.models import MEMORY_TYPES, MemoryDecision
 from memory_lab.documents.enrichment.extractor import fold_ascii
+from memory_lab.providers.fallback import FallbackTracker, warn_once
 from memory_lab.providers.og import OGClient, OGProviderError
 
 QUESTIONS_VERSION = "2026-12-12.1"
@@ -118,7 +123,8 @@ class MemoryClassifier(Protocol):
 
 # --- response parsing -------------------------------------------------------------------------
 
-_PROB_KEYS = ("probability", "p_yes", "yes", "prob", "p", "score", "value")
+# "noul" is the Gemini Decisions field for P(yes); the others cover earlier/alternative shapes.
+_PROB_KEYS = ("noul", "probability", "p_yes", "yes", "prob", "p", "score", "value")
 _CONTAINER_KEYS = ("answers", "results", "decisions", "outputs", "questions", "data")
 
 
@@ -137,6 +143,11 @@ def _distribution(raw: Any, labels: list[str] | None) -> dict[str, float]:
                for item in raw if isinstance(item, dict)}
     if not isinstance(raw, dict) or not raw:
         raise OGProviderError("decisions: missing probabilities")
+    if labels and all(str(k).isdigit() for k in raw) and not set(map(str, raw)) & set(labels):
+        # score answers key levels by index ("0".."n-1"); map them to our labels.
+        if any(int(k) >= len(labels) for k in raw):
+            raise OGProviderError("decisions: level index out of range")
+        raw = {labels[int(k)]: v for k, v in raw.items()}
     dist = {str(k): _prob(v) for k, v in raw.items()}
     if abs(sum(dist.values()) - 1.0) > 0.05:
         raise OGProviderError("decisions: probabilities do not sum to 1")
@@ -335,6 +346,7 @@ class CascadeClassifier:
         self.min_confidence = min_confidence
         self.admission_threshold = admission_threshold
         self.questions = questions or MEMORY_QUESTIONS
+        self.fallbacks = FallbackTracker("memory classifier")
 
     @staticmethod
     def build_input(content: str, role: str, timestamp: str | None, recent: list[dict[str, str]] | None) -> str:
@@ -346,7 +358,17 @@ class CascadeClassifier:
         }
         return json.dumps(state, ensure_ascii=False)
 
-    def _fallback(self, content: str, role: str, timestamp: str | None, recent: list[dict[str, str]] | None, reason: str) -> MemoryDecision:
+    def _fallback(
+        self,
+        content: str,
+        role: str,
+        timestamp: str | None,
+        recent: list[dict[str, str]] | None,
+        reason: str,
+        *,
+        error: bool = True,
+    ) -> MemoryDecision:
+        self.fallbacks.record(reason, error=error)
         decision = self.rules.classify(content, role=role, timestamp=timestamp, recent=recent)
         return decision.model_copy(update={"fallback_reason": reason})
 
@@ -363,7 +385,9 @@ class CascadeClassifier:
         type_scores = {t: round(answers[f"type_{t}"].p_yes or 0.0, 6) for t in TYPE_KEYS}
         confidence = sum(a.confidence for a in answers.values()) / len(answers)
         if confidence < self.min_confidence:
-            return self._fallback(content, role, timestamp, recent, f"low confidence {confidence:.2f}")
+            # The provider answered; low confidence is an expected fallback, not misconfiguration.
+            return self._fallback(content, role, timestamp, recent, f"low confidence {confidence:.2f}", error=False)
+        self.fallbacks.mark_ok()
 
         should = answers["should_store"].p_yes or 0.0
         best = max(type_scores, key=type_scores.__getitem__)
@@ -382,6 +406,19 @@ class CascadeClassifier:
             questions_version=QUESTIONS_VERSION,
         )
 
+    def status(self) -> dict[str, Any]:
+        client = getattr(self.backend, "client", None)
+        key_configured = bool(getattr(client, "configured", False)) if client is not None else None
+        out = {
+            "backend": getattr(self.backend, "name", None) or "rule",
+            "model": getattr(self.backend, "model", None),
+            "base_url": getattr(client, "base_url", None),
+            "key_configured": key_configured,
+            **self.fallbacks.snapshot(),
+        }
+        out["degraded"] = out["degraded"] or key_configured is False  # known before the first call
+        return out
+
 
 def build_memory_classifier(settings: Any) -> CascadeClassifier | None:
     mode = getattr(settings, "memory_classifier", "off")
@@ -390,11 +427,16 @@ def build_memory_classifier(settings: Any) -> CascadeClassifier | None:
     backend = None
     if mode == "decisions":
         key = getattr(settings, "decisions_api_key", "") or getattr(settings, "og_api_key", "")
-        base = getattr(settings, "decisions_base_url", "") or (
-            f"{getattr(settings, 'og_base_url', '').rstrip('/')}/rerank/decision/v1"
-        )
+        base = (getattr(settings, "decisions_base_url", "") or (
+            f"{getattr(settings, 'og_base_url', '').rstrip('/')}/decision/v1"
+        )).rstrip("/")
+        # The backend POSTs to "{base}/decisions"; accept a base that already ends with it
+        # (e.g. copied from the provider's curl example) instead of calling .../decisions/decisions.
+        base = base.removesuffix("/decisions")
         # Without a key the backend still exists, fails fast, and every record falls back to rules
-        # with fallback_reason saying so.
+        # with fallback_reason saying so. Say it once at startup too.
+        if not key:
+            warn_once("memory classifier", "MEMORY_CLASSIFIER=decisions but DECISIONS_API_KEY and OG_API_KEY are empty")
         backend = DecisionsBackend(
             OGClient(base, key, timeout=float(getattr(settings, "decisions_timeout_s", 5.0))),
             getattr(settings, "decisions_model", "auto-classifier"),

@@ -115,6 +115,18 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `PUT /settings/embedding` lưu & hot-swap provider/base_url/model/api_key theo từng tenant ngay tại runtime (không cần restart).
 - `POST /settings/embedding/test` kiểm tra kết nối endpoint embedding, trả về `dimension` và `latency_ms`.
 
+#### Thứ tự ưu tiên cấu hình
+
+- **Embedding:** cấu hình lưu từ UI (`PUT /settings/embedding`) nằm ở `{DATA_DIR}/settings/embedding.json` (trong Docker là `/data/settings/embedding.json`) và **ghi đè toàn bộ** `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY` trong `.env`, kể cả sau khi restart. Sửa `.env` sẽ không có tác dụng khi file này còn tồn tại. Muốn quay về `.env`: xoá file đó rồi restart. `GET /settings/embedding` trả `source` là `persisted` hoặc `env`; UI Cài đặt hiện nguồn này cạnh cấu hình đang dùng.
+- **Classifier, reranker, provider (`MEMORY_CLASSIFIER`, `DECISIONS_*`, `DEFAULT_RERANKER`, `RERANKER_*`, `OG_*`):** chỉ đọc từ biến môi trường / `.env`, không có bản lưu từ UI. `DECISIONS_API_KEY` và `RERANKER_API_KEY` để trống thì dùng `OG_API_KEY`; `DECISIONS_BASE_URL` để trống thì dùng `{OG_BASE_URL}/decision/v1`, `RERANKER_BASE_URL` để trống thì dùng `{OG_BASE_URL}/rerank/v1`.
+- Biến môi trường của tiến trình thắng giá trị trong file `.env` (mặc định của pydantic-settings).
+
+### Provider fallback
+
+- Khi provider lỗi (thiếu key, key bị từ chối, sai URL, timeout), classifier dùng rules và reranker `cross_encoder` dùng `feature`, store/search vẫn chạy. Mỗi tiến trình ghi **một** warning cho mỗi thành phần (logger `memory_lab.providers`), lần sau chỉ đếm.
+- `GET /settings/providers` (role `viewer`): backend đang dùng, `key_configured`, `fallback_count`, `last_fallback_reason`, `last_fallback_at`, `degraded`.
+- `GET /ready` có thêm `provider_degraded`: danh sách thành phần đang chạy fallback vì lỗi (không chứa lý do chi tiết).
+
 ### Agent Memory & MCP (Phase 2, 3)
 
 - `POST /memory/store` lưu raw trace và index memory record.
