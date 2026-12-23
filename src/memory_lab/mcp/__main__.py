@@ -1,6 +1,7 @@
 import json
 import sys
 from memory_lab.core.config import Settings, resolve_embedding_api_key
+from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
@@ -33,7 +34,11 @@ def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
         default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         rerank=build_rerank_pipeline(settings),
         classifier=build_memory_classifier(settings),
+        classifier_mode=settings.memory_classifier,
     )
+    # Settings saved from the UI; a later change needs a restart of this stdio server.
+    features = FeatureSettingsService(settings)
+    features.apply(features.current(store), memory)
     return MCPServer(memory)
 
 

@@ -7,6 +7,9 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+DocumentSource = Literal["upload", "mcp", "connector", "generated"]
+
+
 class Block(BaseModel):
     id: str
     text: str
@@ -14,6 +17,7 @@ class Block(BaseModel):
     heading_hierarchy: list[str] = Field(default_factory=list)
     page: int | None = None
     bbox: dict[str, Any] | None = None
+    language: str | None = None
 
 
 class ParsedDocument(BaseModel):
@@ -32,6 +36,15 @@ class Document(BaseModel):
     version: str
     filename: str
     content_hash: str
+    # Fields below are absent from metadata written before #34, so all have defaults.
+    bank_id: str = "default"
+    mime_type: str = ""
+    size_bytes: int | None = None
+    storage_key: str | None = None  # object key of the original; None = stored in DATA_DIR
+    source: DocumentSource = "upload"
+    tags: list[str] = Field(default_factory=list)
+    created_by: str | None = None
+    created_at: str | None = None
 
 
 class Chunk(BaseModel):
@@ -41,14 +54,53 @@ class Chunk(BaseModel):
     text: str
     block_ids: list[str]
     pipeline_run_id: str
+    # Metadata (#34), also the Qdrant/BM25 payload. Chunks indexed earlier only have the fields above.
+    tenant_id: str = "default"
+    bank_id: str = "default"
+    chunk_index: int | None = None
+    chunk_count: int | None = None
+    text_sha256: str | None = None
+    token_count: int | None = None  # estimate: characters / 4
+    char_start: int | None = None  # offsets into the normalized text (blocks joined by a blank line)
+    char_end: int | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    heading_path: list[str] = Field(default_factory=list)
+    element_type: Literal["text", "table", "code", "list", "caption"] = "text"
+    language: str | None = None  # programming language of code chunks
+    symbol: str | None = None
+    line_start: int | None = None
+    line_end: int | None = None
+    filename: str = ""
+    title: str = ""
+    mime_type: str = ""
+    tags: list[str] = Field(default_factory=list)
+    source: DocumentSource = "upload"
+    created_at: str | None = None
+    parser: str = ""
+    parser_version: str = ""
+    chunker: str = ""
+    embedding_model: str = ""
+
+    @property
+    def source_url(self) -> str:
+        url = f"/documents/{self.document_id}/versions/{self.version}/source"
+        return f"{url}#page={self.page_start}" if self.page_start else url
+
+
+ParserName = Literal["auto", "docling", "text"]
+ChunkerName = Literal["auto", "fixed", "hybrid", "heading", "code"]
 
 
 class PipelineConfig(BaseModel):
-    parser: Literal["docling", "text"] = "docling"
-    chunker: Literal["fixed", "hybrid"] = "fixed"
+    """``auto`` is resolved from the file type before the run id is computed."""
+
+    parser: ParserName = "docling"
+    chunker: ChunkerName = "fixed"
     chunk_size: int = Field(default=1200, ge=100, le=10000)
     overlap: int = Field(default=150, ge=0)
     enrich: bool = True
+    contextual_header: bool = False
 
 
 class Evidence(BaseModel):

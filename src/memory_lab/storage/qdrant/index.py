@@ -1,5 +1,6 @@
 from typing import Any
 from qdrant_client import QdrantClient, models
+from qdrant_client.qdrant_remote import QdrantRemote
 from memory_lab.core.models import Chunk, Evidence
 from memory_lab.observability import action_log
 
@@ -13,9 +14,22 @@ def create_qdrant_client(qdrant_url: str) -> QdrantClient:
     return QdrantClient(url=qdrant_url)
 
 
+CHUNK_PAYLOAD_INDEXES = ("bank_id", "document_id", "pipeline_run_id", "mime_type", "tags")
+
+
 class QdrantIndex:
     def __init__(self, client: QdrantClient, collection: str):
         self.client, self.collection = client, collection
+        self._payload_indexed: set[str] = set()
+
+    def _ensure_payload_indexes(self, name: str) -> None:
+        """Idempotent, so collections created before #34 get their indexes on the next upsert."""
+        if name in self._payload_indexed:
+            return
+        if isinstance(getattr(self.client, "_client", None), QdrantRemote):  # embedded Qdrant has none
+            for field in CHUNK_PAYLOAD_INDEXES:
+                self.client.create_payload_index(name, field, models.PayloadSchemaType.KEYWORD, wait=True)
+        self._payload_indexed.add(name)
 
     def name(self, namespace: str) -> str:
         return f"{self.collection}_{namespace}"
@@ -23,11 +37,16 @@ class QdrantIndex:
     def _build_filter(self, filters: dict[str, str] | None) -> models.Filter | None:
         if not filters:
             return None
-        conditions = [
-            models.FieldCondition(key=field, match=models.MatchValue(value=value))
-            for field, value in filters.items()
-            if value
-        ]
+        conditions: list[models.Condition] = []
+        for field, value in filters.items():
+            if not value:
+                continue
+            match = models.FieldCondition(key=field, match=models.MatchValue(value=value))
+            if field == "bank_id" and value == "default":  # chunks indexed before #34 have no bank_id
+                empty = models.IsEmptyCondition(is_empty=models.PayloadField(key=field))
+                conditions.append(models.Filter(should=[match, empty]))
+            else:
+                conditions.append(match)
         return models.Filter(must=conditions) if conditions else None
 
     def upsert(self, chunks: list[Chunk], vectors: list[list[float]], namespace: str) -> None:
@@ -39,6 +58,7 @@ class QdrantIndex:
                 name,
                 vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE),
             )
+        self._ensure_payload_indexes(name)
         for offset in range(0, len(chunks), 64):
             points = [
                 models.PointStruct(id=chunk.id, vector=vector, payload=chunk.model_dump())
@@ -66,7 +86,7 @@ class QdrantIndex:
                 Evidence(
                     chunk=chunk,
                     score=hit.score,
-                    source_url=f"/documents/{chunk.document_id}/versions/{chunk.version}/source",
+                    source_url=chunk.source_url,
                     score_breakdown={"dense": round(float(hit.score), 6)},
                 )
             )

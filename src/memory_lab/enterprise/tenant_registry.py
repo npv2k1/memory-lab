@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import threading
 from typing import Any
 from memory_lab.core.config import Settings
+from memory_lab.core.contracts import BlobStore
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.memory.classifier import build_memory_classifier
@@ -12,9 +13,18 @@ from memory_lab.knowledge.atlas import EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
+from memory_lab.storage.blob import DocumentBlobs
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex
+
+
+def tenant_blobs(settings: Settings, blob_store: BlobStore | None, tenant_id: str) -> DocumentBlobs | None:
+    if blob_store is None:
+        return None
+    return DocumentBlobs(
+        blob_store, tenant_id, prefix=settings.s3_prefix, cache_max_bytes=settings.blob_cache_max_bytes
+    )
 
 
 @dataclass
@@ -28,6 +38,7 @@ class TenantServices:
     knowledge: KnowledgeService
     atlas: EmbeddingAtlasService
     mcp: MCPServer
+    features_stamp: int = 0  # mtime of the feature settings applied; 0 = environment defaults
 
 
 class TenantContextRegistry:
@@ -58,7 +69,10 @@ class TenantContextRegistry:
                 return existing
 
             tenant_root = self.default_services.store.root / "tenants" / safe_id
-            store = FileStore(tenant_root)
+            base_blobs = self.default_services.store.blobs
+            store = FileStore(
+                tenant_root, tenant_blobs(self.settings, base_blobs.store, safe_id) if base_blobs else None
+            )
             ingestion = IngestionService(store)
 
             base_index: Any = self.default_services.pipeline.index
@@ -70,7 +84,7 @@ class TenantContextRegistry:
             emb = self.default_services.pipeline.embedding
             emb_id = f"{safe_id}:{self.default_services.pipeline.embedding_identity}"
             rerank = build_rerank_pipeline(self.settings)
-            pipeline = DocumentPipeline(store, emb, tenant_index, emb_id, rerank=rerank)
+            pipeline = DocumentPipeline(store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id)
 
             file_graph = FileGraphStore(store)
             graph = (
@@ -94,6 +108,7 @@ class TenantContextRegistry:
                 default_strategy=self.settings.default_memory_strategy,  # type: ignore[arg-type]
                 rerank=rerank,
                 classifier=build_memory_classifier(self.settings),
+                classifier_mode=self.settings.memory_classifier,
             )
             from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 

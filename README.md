@@ -20,6 +20,9 @@ docker compose -f docker-compose.prod.yml up -d --wait
 # Tùy chọn bật thêm Neo4j Graph Store:
 # docker compose -f docker-compose.prod.yml --profile graph up -d --wait
 
+# Tùy chọn lưu file gốc vào kho S3 Garage đi kèm (xem mục "Kho S3" bên dưới):
+# docker compose --env-file .env.prod -f docker-compose.prod.yml --profile s3 up -d --wait
+
 # Tùy chọn bật thêm HTTPS tự động với Caddy (điền DOMAIN=... trong .env.prod):
 # docker compose -f docker-compose.prod.yml --profile tls up -d --wait
 ```
@@ -91,14 +94,51 @@ uv run --no-sync pytest
 
 ### Documents, Pipeline & Retrieval (Phase 1, 3, 4)
 
-- `POST /documents` multipart `file`; optional `document_id` UUID.
+- `POST /documents` multipart `file` (PDF, DOCX, MD, TXT, HTML, mã nguồn py/js/jsx/ts/tsx/go/rs/java); optional `document_id` UUID, `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên.
 - `GET /documents` danh sách các document version.
 - `DELETE /documents/{id}?version=...` xóa tài liệu (hoặc 1 version cụ thể), các run liên quan và dọn sạch Qdrant + BM25.
-- `GET /documents/{id}/versions/{version}/source` tải file gốc.
-- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"docling","chunker":"fixed","chunk_size":1200,"overlap":150,"enrich":true}`; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
+- `GET /documents/{id}/versions/{version}/source` tải file gốc; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
+- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","chunk_size":1200,"overlap":150,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
-- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`.
+- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank.
+
+### Cài đặt bật/tắt chiến lược
+
+UI: **Cài đặt → Tìm kiếm, ký ức & xử lý tài liệu**. API:
+
+- `GET /settings/features` giá trị đang dùng, mặc định từ `.env`, và các mục đã ghi đè.
+- `PUT /settings/features` chỉ đổi các trường được gửi, có hiệu lực ngay, lưu ở `{DATA_DIR}/settings/features.json` theo từng tenant.
+- `DELETE /settings/features` về lại mặc định của `.env`.
+
+| Trường | Giá trị | Mặc định (`.env`) |
+|---|---|---|
+| `reranker` | `none` (tắt), `feature`, `cross_encoder` | `DEFAULT_RERANKER` |
+| `memory_classifier` | `off` (tắt), `rule`, `decisions` | `MEMORY_CLASSIFIER` |
+| `search_mode` | `hybrid`, `dense`, `sparse` | `DEFAULT_SEARCH_MODE` |
+| `memory_strategy` | `hybrid`, `zero_token`, `graph`, `vector` | `DEFAULT_MEMORY_STRATEGY` |
+| `rerank_top_n`, `mmr_lambda` | số; `mmr_lambda=null` là tắt | `RERANK_TOP_N`, `MMR_LAMBDA` |
+| `parser`, `chunker`, `chunk_size`, `overlap` | dùng cho lần xử lý tài liệu tiếp theo | `DEFAULT_PARSER`, `DEFAULT_CHUNKER`, `DEFAULT_CHUNK_SIZE`, `DEFAULT_CHUNK_OVERLAP` |
+| `contextual_header`, `enrich` | `true`, `false` | `CONTEXTUAL_HEADER`, `ENRICH_DOCUMENTS` |
+
+Tham số gửi thẳng trong một request luôn thắng cài đặt đã lưu. MCP server chạy qua stdio chỉ đọc cài đặt đã lưu lúc khởi động.
+
+### Kho S3 cho file gốc
+
+File gốc, metadata và kết quả xử lý (manifest, parsed, chunks) lưu vào S3; ổ đĩa máy chủ chỉ giữ cache file gốc (`BLOB_CACHE_MAX_BYTES`) và dữ liệu làm việc. Dùng được với mọi dịch vụ nói giao thức S3, chỉ cần đổi `.env`:
+
+| Kho | `S3_ENDPOINT_URL` | `S3_REGION` |
+|---|---|---|
+| Garage đi kèm (`--profile s3`) | `http://garage:3900` | `garage` |
+| Cloudflare R2 | `https://<account_id>.r2.cloudflarestorage.com` | `auto` |
+| MinIO | `http://minio:9000` | `us-east-1` |
+
+1. Điền `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION`. Với Garage đi kèm, tạo key theo lệnh ghi trong `.env.prod.example` và điền thêm `GARAGE_RPC_SECRET`; bucket được tạo tự động.
+2. Khởi động lại rồi kiểm tra: `GET /settings/storage` (hoặc thẻ **Kho tệp gốc** trong Cài đặt) trả `ok: true`.
+3. Đưa tài liệu cũ trên ổ đĩa lên S3: `docker compose --env-file .env.prod -f docker-compose.prod.yml exec api memory-lab migrate-blobs`. Chạy lại nhiều lần vẫn an toàn. Thêm `--delete-local` để xoá bản trên ổ đĩa sau khi đã tải lên.
+4. Mất danh mục tài liệu trên ổ đĩa: `memory-lab reindex-catalog` dựng lại từ S3, sau đó xử lý lại tài liệu để tìm kiếm được.
+
+`BLOB_BACKEND=auto` dùng S3 khi đủ 4 biến ở bước 1; `local` hoặc `s3` để ép. Link có chữ ký dùng `S3_PUBLIC_ENDPOINT_URL` nếu trình duyệt không truy cập được endpoint nội bộ. S3 lỗi thì `/ready` báo `degraded` và upload trả `503`. Xoá tài liệu là xoá hẳn, chưa có thùng rác.
 
 ### Action Log (debug)
 
@@ -118,7 +158,8 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 #### Thứ tự ưu tiên cấu hình
 
 - **Embedding:** cấu hình lưu từ UI (`PUT /settings/embedding`) nằm ở `{DATA_DIR}/settings/embedding.json` (trong Docker là `/data/settings/embedding.json`) và **ghi đè toàn bộ** `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `EMBEDDING_API_KEY` trong `.env`, kể cả sau khi restart. Sửa `.env` sẽ không có tác dụng khi file này còn tồn tại. Muốn quay về `.env`: xoá file đó rồi restart. `GET /settings/embedding` trả `source` là `persisted` hoặc `env`; UI Cài đặt hiện nguồn này cạnh cấu hình đang dùng.
-- **Classifier, reranker, provider (`MEMORY_CLASSIFIER`, `DECISIONS_*`, `DEFAULT_RERANKER`, `RERANKER_*`, `OG_*`):** chỉ đọc từ biến môi trường / `.env`, không có bản lưu từ UI. `DECISIONS_API_KEY` và `RERANKER_API_KEY` để trống thì dùng `OG_API_KEY`; `DECISIONS_BASE_URL` để trống thì dùng `{OG_BASE_URL}/decision/v1`, `RERANKER_BASE_URL` để trống thì dùng `{OG_BASE_URL}/rerank/v1`.
+- **Bật/tắt classifier, reranker và chiến lược:** cài đặt lưu từ UI ghi đè `.env` theo từng trường (xem bảng ở trên).
+- **Kết nối provider (`DECISIONS_*`, `RERANKER_*`, `OG_*`) và kho S3 (`BLOB_BACKEND`, `S3_*`):** chỉ đọc từ biến môi trường / `.env`, không có bản lưu từ UI. `DECISIONS_API_KEY` và `RERANKER_API_KEY` để trống thì dùng `OG_API_KEY`; `DECISIONS_BASE_URL` để trống thì dùng `{OG_BASE_URL}/decision/v1`, `RERANKER_BASE_URL` để trống thì dùng `{OG_BASE_URL}/rerank/v1`.
 - Biến môi trường của tiến trình thắng giá trị trong file `.env` (mặc định của pydantic-settings).
 
 ### Provider fallback
@@ -164,7 +205,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `documents/ingestion` | Nhận bytes, kiểm tra dữ liệu đầu vào và gọi raw storage |
 | `documents/parsers` | Docling/text adapter → `ParsedDocument`; giữ page, bbox, heading và source refs |
 | `documents/normalization` | Gắn identity/version và kiểm tra block IDs |
-| `documents/chunkers` | Fixed character windows hoặc Docling HybridChunker |
+| `documents/chunkers` | Chia đoạn theo heading, code, cửa sổ ký tự hoặc Docling HybridChunker; gắn metadata cho từng chunk |
 | `documents/enrichment` | Non-generative entity, relation, temporal và keyword extraction (không gọi LLM) |
 | `documents/indexing` | Cache embeddings và upsert qua `VectorIndex` protocol |
 | `documents/pipeline` | Điều phối các stage, manifest, retry, stage invalidation và filtered/hybrid search |
@@ -173,6 +214,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `experiments` | Datasets với `dataset_hash`, `Recall@K`/`MRR`/`nDCG@K`, config snapshots và comparison |
 | `retrieval` | Embedding provider, Okapi BM25 sparse index và Reciprocal Rank Fusion (RRF) |
 | `storage/filesystem` | Source of truth: raw data, metadata, atomic artifacts, traces, records và locks |
+| `storage/blob` | `BlobStore` S3 (SigV4, multipart, presign) và cách đặt khoá cho file gốc, kết quả xử lý |
 | `storage/qdrant` | Rebuildable dense index có metadata payload filtering |
 | `storage/graph` | `FileGraphStore` mặc định và `Neo4jGraphStore` HTTP adapter tùy chọn |
 

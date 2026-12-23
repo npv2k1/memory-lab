@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Literal
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,15 @@ class Settings(BaseSettings):
     neo4j_password: str = "memory-lab-local"
     neo4j_database: str = "neo4j"
     default_memory_strategy: str = "hybrid"
+
+    # Defaults for GET/PUT /settings/features; values saved there override these per tenant.
+    default_search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid"  # documents in /knowledge/search
+    default_parser: Literal["auto", "docling", "text"] = "auto"
+    default_chunker: Literal["auto", "fixed", "hybrid", "heading", "code"] = "auto"
+    default_chunk_size: int = 1200
+    default_chunk_overlap: int = 150
+    contextual_header: bool = True  # embed "title > heading path" with each chunk
+    enrich_documents: bool = True
 
     # --- Rerank after RRF (#24) ---
     default_reranker: Literal["none", "feature", "cross_encoder"] = "feature"
@@ -55,11 +65,20 @@ class Settings(BaseSettings):
     database_url: str = ""
     redis_url: str = ""
     rate_limit_rpm: int = 0  # 0 = disabled by default; set e.g. 600 in enterprise prod
+    # Original files: "s3" makes the bucket the source of truth, "local" keeps them in DATA_DIR,
+    # "auto" picks s3 when S3_ENDPOINT_URL, S3_BUCKET and both keys are set.
+    blob_backend: Literal["auto", "local", "s3"] = "auto"
     s3_endpoint_url: str = ""
+    s3_public_endpoint_url: str = ""  # host browsers can reach, for presigned links; empty = s3_endpoint_url
     s3_bucket: str = ""
     s3_access_key: str = ""
     s3_secret_key: str = ""
-    s3_region: str = "us-east-1"
+    s3_region: str = "us-east-1"  # Garage: "garage"; Cloudflare R2: "auto"
+    s3_force_path_style: bool = True
+    s3_prefix: str = ""
+    s3_timeout_s: float = 60.0
+    s3_presign_ttl_s: int = Field(default=300, ge=1, le=604800)
+    blob_cache_max_bytes: int = Field(default=2 * 1024**3, ge=0)  # local read cache for S3 originals
     metrics_enabled: bool = True
 
     # --- Action log (request + outbound call trace for debugging) ---

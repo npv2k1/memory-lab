@@ -3,6 +3,8 @@ from pathlib import Path
 import threading
 from typing import Any
 from memory_lab.core.models import Block, ParsedDocument
+from memory_lab.documents.parsers.text import HeadingStack, code_blocks, element_type, markdown_blocks, plain_blocks
+from memory_lab.storage.filesystem.mime import CODE_LANGUAGES
 
 _CONVERTER_LOCK = threading.Lock()
 _CACHED_CONVERTER: Any = None
@@ -47,7 +49,7 @@ def _collect_children_text(parsed: Any, item: Any, visited: set[str]) -> tuple[s
             continue
         child_kind = str(getattr(child, "label", "text")).lower()
         # Only fold inline/text/code child nodes into parent container; keep nested tables/headings separate
-        if "table" in child_kind or "heading" in child_kind or "title" in child_kind:
+        if "table" in child_kind or element_type(child_kind) == "heading":
             continue
         child_text = (getattr(child, "text", "") or "").strip()
         if child_text:
@@ -62,17 +64,18 @@ def _collect_children_text(parsed: Any, item: Any, visited: set[str]) -> tuple[s
 
 
 class TextParser:
-    version = "1"
+    version = "2"
 
     def parse(self, path: Path) -> ParsedDocument:
-        if path.suffix not in {".txt", ".md"}:
-            raise ValueError("Text parser only supports UTF-8 TXT/Markdown")
-        blocks = [
-            Block(id=f"text:{i}", text=text)
-            for i, text in enumerate(path.read_text(encoding="utf-8").split("\n\n"))
-            if text.strip()
-        ]
-        return ParsedDocument(blocks=blocks)
+        suffix = path.suffix.lower()
+        if suffix not in {".txt", ".md", *CODE_LANGUAGES}:
+            raise ValueError("Text parser only supports UTF-8 TXT, Markdown and source code")
+        text = path.read_text(encoding="utf-8")
+        if suffix == ".md":
+            return ParsedDocument(blocks=markdown_blocks(text))
+        if suffix in CODE_LANGUAGES:
+            return ParsedDocument(blocks=code_blocks(text, CODE_LANGUAGES[suffix]))
+        return ParsedDocument(blocks=plain_blocks(text))
 
 
 class DoclingParser:
@@ -83,7 +86,7 @@ class DoclingParser:
     def parse(self, path: Path) -> ParsedDocument:
         parsed = _get_docling_converter().convert(path).document
         blocks: list[Block] = []
-        headings: list[str] = []
+        headings = HeadingStack()
         consumed_inline_refs: set[str] = set()
 
         for item, level in parsed.iterate_items():
@@ -95,7 +98,7 @@ class DoclingParser:
             text = (getattr(item, "text", "") or "").strip()
             if "table" in kind.lower():
                 text = item.export_to_markdown(doc=parsed)
-            else:
+            elif not (text and element_type(kind) == "heading"):  # Docling's HTML backend nests a section under its heading
                 # Merge inline children (e.g., inline code inside Markdown list_item/paragraph)
                 # so parent blocks are never dropped and inline tokens are not fragmented into separate blocks.
                 child_text, child_refs = _collect_children_text(parsed, item, {ref} if ref else set())
@@ -105,15 +108,16 @@ class DoclingParser:
 
             if not text:
                 continue
-            if "heading" in kind.lower() or "title" in kind.lower():
-                headings = headings[: max(level - 1, 0)] + [text]
+            if element_type(kind) == "heading":
+                # Section headers carry their own level; `level` is only the depth in the item tree.
+                headings.push(0 if "title" in kind.lower() else getattr(item, "level", level), text)
             provenance = item.prov[0] if getattr(item, "prov", []) else None
             blocks.append(
                 Block(
                     id=ref,
                     text=text,
                     type=kind,
-                    heading_hierarchy=headings.copy(),
+                    heading_hierarchy=headings.path,
                     page=provenance.page_no if provenance else None,
                     bbox=provenance.bbox.model_dump(mode="json") if provenance else None,
                 )

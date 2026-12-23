@@ -154,9 +154,7 @@ class KnowledgeService:
         enriched: list[dict[str, Any]] = []
         for raw in self.store.documents():
             doc = Document.model_validate(raw)
-            raw_path = self.store.raw_path(doc)
-            size_bytes = raw_path.stat().st_size if raw_path.exists() else 0
-            mtime = raw_path.stat().st_mtime if raw_path.exists() else 0.0
+            size_bytes, mtime = self.store.raw_info(doc)
             ext = Path(doc.filename).suffix.lstrip(".").lower() or "txt"
             run = latest_runs.get((doc.id, doc.version))
             latest_summary = None
@@ -272,6 +270,10 @@ class KnowledgeService:
                         "heading": heading,
                         "page": page,
                         "block_ids": chunk.block_ids,
+                        "element_type": chunk.element_type,
+                        "symbol": chunk.symbol,
+                        "line_start": chunk.line_start,
+                        "token_count": chunk.token_count,
                         "entities": chunk_entities[:8],
                     }
                 )
@@ -290,12 +292,11 @@ class KnowledgeService:
                     if len(topics) >= 6:
                         break
 
-        raw_path = self.store.raw_path(doc)
         return {
             "document": {
                 **doc.model_dump(),
                 "extension": Path(doc.filename).suffix.lstrip(".").lower() or "txt",
-                "size_bytes": raw_path.stat().st_size if raw_path.exists() else 0,
+                "size_bytes": self.store.raw_info(doc)[0],
                 "source_url": f"/documents/{doc.id}/versions/{doc.version}/source",
             },
             "latest_run": run,
@@ -995,7 +996,7 @@ class KnowledgeService:
         *,
         scope: KnowledgeSourceFilter = "all",
         doc_mode: SearchMode = "hybrid",
-        memory_strategy: MemoryStrategyName = "hybrid",
+        memory_strategy: MemoryStrategyName | None = None,
         document_id: str | None = None,
         temporal_bucket: str | None = None,
         limit: int = 10,
@@ -1134,7 +1135,7 @@ class KnowledgeService:
             "query": query,
             "scope": scope,
             "doc_mode": doc_mode,
-            "memory_strategy": memory_strategy,
+            "memory_strategy": memory_strategy or self.memory.default_strategy,
             "latency_ms": elapsed_ms,
             "total_hits": len(document_hits) + len(memory_hits),
             "documents": document_hits,

@@ -4,6 +4,7 @@ import shutil
 from memory_lab.observability import action_log
 from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import (
+    Document,
     Evidence,
     PipelineConfig,
     PipelineStageName,
@@ -12,7 +13,8 @@ from memory_lab.core.models import (
     SearchMode,
     utc_now_iso,
 )
-from memory_lab.documents.chunkers.service import ChunkingService
+from memory_lab.documents.chunkers.metadata import annotate_chunks
+from memory_lab.documents.chunkers.service import ChunkingService, resolve_auto
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
@@ -34,7 +36,7 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
 
 
 class DocumentPipeline:
-    revision = "3"
+    revision = "4"
 
     def __init__(
         self,
@@ -50,7 +52,9 @@ class DocumentPipeline:
         indexing: IndexingService | None = None,
         sparse_index: SparseIndex | None = None,
         rerank: RerankPipeline | None = None,
+        tenant_id: str = "default",
     ):
+        self.tenant_id = tenant_id
         self.store, self.embedding, self.index = store, embedding, index
         self.rerank = rerank or RerankPipeline()
         self.embedding_identity = embedding_identity
@@ -72,9 +76,10 @@ class DocumentPipeline:
     def _validate_and_spec(self, identity: str, document_version: str, config: PipelineConfig):
         if config.overlap >= config.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
+        doc = self.store.document(identity, document_version)
+        config = resolve_auto(config, doc.filename)
         if config.chunker == "hybrid" and config.parser != "docling":
             raise ValueError("Hybrid chunking requires Docling")
-        doc = self.store.document(identity, document_version)
         parser_version = self.parsing.version(config.parser)
         spec = {
             **config.model_dump(),
@@ -83,11 +88,11 @@ class DocumentPipeline:
             "parser_version": parser_version,
         }
         run_id = digest(json.dumps([identity, doc.version, spec], sort_keys=True).encode())
-        return doc, spec, run_id
+        return doc, config, spec, run_id
 
     def prepare_run(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
         """Validate config and write initial manifest for background processing."""
-        doc, spec, run_id = self._validate_and_spec(identity, document_version, config)
+        doc, config, spec, run_id = self._validate_and_spec(identity, document_version, config)
         prefix = f"runs/{run_id}"
         now = utc_now_iso()
         manifest = {
@@ -142,7 +147,7 @@ class DocumentPipeline:
             return manifest
 
     def _process(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
-        doc, spec, run_id = self._validate_and_spec(identity, document_version, config)
+        doc, config, spec, run_id = self._validate_and_spec(identity, document_version, config)
         prefix = f"runs/{run_id}"
         now = utc_now_iso()
         with self.store.lock(run_id):
@@ -169,7 +174,9 @@ class DocumentPipeline:
             try:
                 chunks, enrichment_summary = self._artifacts(doc, config, prefix, run_id, manifest)
                 self._persist_progress(prefix, manifest, stage="index", progress=88, stage_status="running")
-                self.indexing.index(chunks, prefix, self.namespace, self.index)
+                self.indexing.index(
+                    chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header
+                )
                 self.sparse_index.upsert(chunks, self.namespace)
                 completed_at = utc_now_iso()
                 manifest.update(
@@ -201,8 +208,37 @@ class DocumentPipeline:
                 self.store.put(f"{prefix}/manifest.json", manifest)
                 logger.exception("pipeline_failed", extra={"pipeline_run_id": run_id})
                 raise
+            self._store_run(doc, prefix, manifest)
             self.store.put(f"{prefix}/manifest.json", manifest)
             return manifest
+
+    def _store_run(self, doc: Document, prefix: str, manifest: dict) -> None:
+        """Copy a finished run next to the original in S3, so indexes can be rebuilt without re-parsing.
+
+        The run already works locally, so an S3 error is recorded in the manifest instead of failing
+        it; processing the document again retries the copy.
+        """
+        if self.store.blobs is None or doc.storage_key is None:
+            return
+        run_id = manifest["pipeline_run_id"]
+        try:
+            self.store.blobs.put_run(
+                doc, run_id, manifest, self.store.get(f"{prefix}/parsed_blocks.json"), self.store.get(f"{prefix}/chunks.json")
+            )
+            manifest["stored_in_s3"] = True
+        except Exception as exc:
+            manifest.update(stored_in_s3=False, storage_error=f"{type(exc).__name__}: {exc}")
+            logger.warning("run_copy_to_s3_failed", extra={"pipeline_run_id": run_id})
+
+    def _delete_stored_run(self, manifest: dict, run_id: str) -> None:
+        if self.store.blobs is None:
+            return
+        try:
+            doc = self.store.document(manifest["document_id"], manifest["version"])
+        except (FileNotFoundError, KeyError):
+            return
+        if doc.storage_key:
+            self.store.blobs.delete_run(doc, run_id)
 
     def _artifacts(self, doc, config: PipelineConfig, prefix: str, run_id: str, manifest: dict | None = None):
         parsed = self.parsing.parse(doc, config.parser, prefix)
@@ -221,7 +257,17 @@ class DocumentPipeline:
             )
             self._persist_progress(prefix, manifest, stage="chunk", progress=55, stage_status="running")
 
-        chunks = self.chunking.chunk(normalized, parsed.artifact, config, prefix, run_id)
+        chunks = self.chunking.chunk(
+            normalized, parsed.artifact, config, prefix, run_id,
+            annotate=lambda raw: annotate_chunks(
+                raw, doc, normalized.blocks,
+                tenant_id=self.tenant_id,
+                parser=config.parser,
+                parser_version=self.parsing.version(config.parser),
+                chunker=config.chunker,
+                embedding_model=str(getattr(self.embedding, "model", "") or ""),
+            ),
+        )
         if manifest is not None:
             self._persist_progress(
                 prefix, manifest, stage="chunk", progress=68, stage_status="completed",
@@ -281,6 +327,7 @@ class DocumentPipeline:
         if not run_dir.exists():
             raise FileNotFoundError(f"Pipeline run not found: {run_id}")
         namespaces = {self.namespace}
+        manifest: dict = {}
         manifest_path = run_dir / "manifest.json"
         if manifest_path.exists():
             try:
@@ -290,6 +337,7 @@ class DocumentPipeline:
                     namespaces.add(ns)
             except Exception:
                 pass
+        self._delete_stored_run(manifest, run_id)
         with self.store.lock(run_id):
             for ns in namespaces:
                 if hasattr(self.index, "delete_by_filter"):
@@ -358,7 +406,10 @@ class DocumentPipeline:
                     logger.warning("bm25_delete_document_failed", extra={"document_id": identity})
 
         for ver in versions_to_delete:
-            shutil.rmtree(doc_root / ver, ignore_errors=True)
+            try:
+                self.store.delete_version(self.store.document(identity, ver))
+            except FileNotFoundError:  # directory without metadata
+                shutil.rmtree(doc_root / ver, ignore_errors=True)
         # Clean up empty parent document folder
         if doc_root.exists() and not any(doc_root.iterdir()):
             shutil.rmtree(doc_root, ignore_errors=True)
@@ -431,7 +482,9 @@ class DocumentPipeline:
         dedupe: bool = True,
         rerank: RerankMode | None = None,
         mmr_lambda: float | None = None,
+        filters: dict[str, str] | None = None,
     ) -> list[Evidence]:
+        """``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language."""
         with action_log.span(
             "search", f"documents.{mode}", query=query, limit=limit, document_id=document_id,
             version=version, pipeline_run_id=pipeline_run_id, dedupe=dedupe,
@@ -439,7 +492,7 @@ class DocumentPipeline:
             hits = self._search(
                 query, limit, document_id=document_id, version=version,
                 pipeline_run_id=pipeline_run_id, mode=mode, dedupe=dedupe,
-                rerank=rerank, mmr_lambda=mmr_lambda, span=span,
+                rerank=rerank, mmr_lambda=mmr_lambda, span=span, filters=filters,
             )
             span["hits"] = len(hits)
             return hits
@@ -457,10 +510,12 @@ class DocumentPipeline:
         rerank: RerankMode | None = None,
         mmr_lambda: float | None = None,
         span: dict | None = None,
+        filters: dict[str, str] | None = None,
     ) -> list[Evidence]:
         filters = {
             k: v
             for k, v in {
+                **(filters or {}),
                 "document_id": document_id,
                 "version": version,
                 "pipeline_run_id": pipeline_run_id,

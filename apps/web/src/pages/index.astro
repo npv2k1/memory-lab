@@ -180,12 +180,12 @@ import '../styles/app.css';
         </div>
 
         <div id="doc-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả tài liệu vào đây hoặc bấm để chọn tệp">
-          <input id="doc-file-input" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.markdown,.html,.htm,.pptx,.xlsx,.csv" />
+          <input id="doc-file-input" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.html,.py,.js,.jsx,.ts,.tsx,.go,.rs,.java" />
           <div class="dropzone-icon" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           </div>
           <div class="dropzone-title">Kéo thả tài liệu vào đây, hoặc bấm để chọn tệp</div>
-          <div class="dropzone-sub">Hỗ trợ PDF, DOCX, Markdown, TXT, HTML. Tài liệu sẽ tự động được xử lý ngay sau khi tải lên.</div>
+          <div class="dropzone-sub">Hỗ trợ PDF, DOCX, Markdown, TXT, HTML và mã nguồn (py, js, ts, go, rs, java). Tài liệu sẽ tự động được xử lý ngay sau khi tải lên.</div>
         </div>
 
         <div id="docs-list" class="doc-list"></div>
@@ -424,7 +424,7 @@ import '../styles/app.css';
       <div class="page-header">
         <div>
           <h1 class="page-title">Cài đặt</h1>
-          <p class="page-subtitle">Cấu hình nhà cung cấp embedding, kết nối máy chủ và chế độ nhà phát triển.</p>
+          <p class="page-subtitle">Bật tắt rerank, decision và các chiến lược; cấu hình embedding, kết nối máy chủ và chế độ nhà phát triển.</p>
         </div>
       </div>
 
@@ -494,6 +494,122 @@ import '../styles/app.css';
               <span id="emb-test-result" style="font-size:13px;color:var(--ink-secondary);"></span>
             </div>
           </form>
+        </div>
+
+        <!-- Feature switches: rerank, classifier, strategies, chunking -->
+        <div class="card card-pad">
+          <div style="font-weight:700;font-size:15px;">Tìm kiếm, ký ức &amp; xử lý tài liệu</div>
+          <div id="feat-summary" class="page-subtitle" style="margin:2px 0 14px;">Đang tải…</div>
+          <form id="feat-form" style="display:flex;flex-direction:column;gap:14px;">
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label" for="feat-reranker">Rerank kết quả tìm kiếm Hybrid</label>
+                <select id="feat-reranker" class="select" data-feature="reranker">
+                  <option value="none">Tắt</option>
+                  <option value="feature">Theo đặc trưng (chạy nội bộ)</option>
+                  <option value="cross_encoder">Cross-encoder (gọi provider)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-classifier">Decision: phân loại ký ức khi lưu</label>
+                <select id="feat-classifier" class="select" data-feature="memory_classifier">
+                  <option value="off">Tắt</option>
+                  <option value="rule">Luật từ khoá (chạy nội bộ)</option>
+                  <option value="decisions">Decisions API (gọi provider)</option>
+                </select>
+              </div>
+            </div>
+            <p id="feat-key-warning" class="page-subtitle" role="status" hidden></p>
+            <div class="form-grid-2">
+              <div>
+                <label class="field-label" for="feat-search-mode">Cách tìm tài liệu</label>
+                <select id="feat-search-mode" class="select" data-feature="search_mode">
+                  <option value="hybrid">Hybrid (vector + từ khoá)</option>
+                  <option value="dense">Chỉ vector</option>
+                  <option value="sparse">Chỉ từ khoá (BM25)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-memory-strategy">Chiến lược ký ức</label>
+                <select id="feat-memory-strategy" class="select" data-feature="memory_strategy">
+                  <option value="hybrid">Hybrid</option>
+                  <option value="vector">Vector</option>
+                  <option value="graph">Graph</option>
+                  <option value="zero_token">Zero-token</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-top-n">Số kết quả đưa vào rerank</label>
+                <input id="feat-top-n" class="input" type="number" min="1" max="200" required data-feature="rerank_top_n" />
+              </div>
+              <div>
+                <label class="field-label" for="feat-mmr">Giảm trùng lặp MMR (0–1, để trống = tắt)</label>
+                <input id="feat-mmr" class="input" type="number" min="0" max="1" step="0.05" placeholder="Tắt" data-feature="mmr_lambda" />
+              </div>
+              <div>
+                <label class="field-label" for="feat-parser">Trình đọc tài liệu</label>
+                <select id="feat-parser" class="select" data-feature="parser">
+                  <option value="auto">Tự chọn theo loại tệp</option>
+                  <option value="docling">Docling</option>
+                  <option value="text">Văn bản thuần</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-chunker">Cách chia đoạn</label>
+                <select id="feat-chunker" class="select" data-feature="chunker">
+                  <option value="auto">Tự chọn theo loại tệp</option>
+                  <option value="heading">Theo tiêu đề</option>
+                  <option value="hybrid">Theo cấu trúc Docling</option>
+                  <option value="code">Theo hàm / class</option>
+                  <option value="fixed">Độ dài cố định</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-size">Kích thước đoạn (ký tự)</label>
+                <input id="feat-size" class="input" type="number" min="100" max="10000" required data-feature="chunk_size" />
+              </div>
+              <div>
+                <label class="field-label" for="feat-overlap">Phần chồng lấp (ký tự)</label>
+                <input id="feat-overlap" class="input" type="number" min="0" max="9999" required data-feature="overlap" />
+              </div>
+            </div>
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">Thêm tiêu đề vào embedding</div>
+                <p class="page-subtitle">Embed mỗi đoạn kèm tên tài liệu và mục chứa nó. Nội dung hiển thị không đổi.</p>
+              </div>
+              <label class="toggle-switch" aria-label="Thêm tiêu đề vào embedding">
+                <input type="checkbox" id="feat-contextual" data-feature="contextual_header" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <div class="switch-row">
+              <div>
+                <div style="font-weight:600;">Trích thực thể từ tài liệu</div>
+                <p class="page-subtitle">Lấy thực thể, quan hệ và mốc thời gian cho màn hình Khám phá.</p>
+              </div>
+              <label class="toggle-switch" aria-label="Trích thực thể từ tài liệu">
+                <input type="checkbox" id="feat-enrich" data-feature="enrich" />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
+            <p class="page-subtitle">Tìm kiếm và ký ức đổi ngay. Cách đọc và chia đoạn áp dụng cho lần xử lý tài liệu tiếp theo.</p>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <button type="submit" class="btn btn-primary" id="btn-feat-save" disabled>Lưu &amp; Áp dụng</button>
+              <button type="button" class="btn" id="btn-feat-reset" disabled>Về mặc định của máy chủ</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Original file storage (read-only: configured with BLOB_BACKEND and S3_*) -->
+        <div class="card card-pad">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:700;font-size:15px;">Kho tệp gốc</div>
+              <div id="storage-summary" class="page-subtitle" role="status" style="margin-top:2px;">Đang tải…</div>
+            </div>
+            <button type="button" class="btn" id="btn-storage-check">Kiểm tra lại</button>
+          </div>
         </div>
 
         <!-- API & Workspace Connection -->
@@ -692,13 +808,17 @@ import '../styles/app.css';
       <div>
         <label class="field-label" for="rp-parser">Trình đọc tài liệu</label>
         <select id="rp-parser" class="select">
+          <option value="auto">Tự chọn theo loại tệp</option>
           <option value="docling">Docling (PDF, DOCX, cấu trúc bảng &amp; mục lục)</option>
-          <option value="text">Văn bản thuần (TXT, Markdown nhanh)</option>
+          <option value="text">Văn bản thuần (TXT, Markdown, mã nguồn)</option>
         </select>
       </div>
       <div>
         <label class="field-label" for="rp-chunker">Cách chia đoạn</label>
         <select id="rp-chunker" class="select">
+          <option value="auto">Tự chọn theo loại tệp</option>
+          <option value="heading">Theo tiêu đề (Markdown, HTML)</option>
+          <option value="code">Theo hàm / class (mã nguồn)</option>
           <option value="fixed">Độ dài cố định theo ranh giới câu</option>
           <option value="hybrid">Theo cấu trúc tài liệu (yêu cầu Docling)</option>
         </select>
@@ -894,18 +1014,6 @@ function relevanceBarsHtml(score: number, maxScore: number): string {
   `;
 }
 
-function defaultPipelineConfigFor(filename: string) {
-  const ext = (filename.split('.').pop() || '').toLowerCase();
-  const isPlain = ext === 'txt' || ext === 'md' || ext === 'markdown' || ext === 'csv';
-  return {
-    parser: isPlain ? 'text' : 'docling',
-    chunker: 'fixed',
-    chunk_size: 1200,
-    overlap: 150,
-    enrich: true,
-  };
-}
-
 // ==================== Navigation & Developer Mode ====================
 
 function applyDevModeUI() {
@@ -945,6 +1053,8 @@ function switchScreen(screen: string) {
     loadExploreActiveView();
   } else if (screen === 'settings') {
     loadEmbeddingSettings();
+    loadFeatureSettings();
+    loadStorageStatus();
   } else if (screen === 'dev-pipeline') {
     loadDevPipelineRuns();
   } else if (screen === 'dev-atlas') {
@@ -1088,8 +1198,11 @@ async function runAskSearch() {
   const params = new URLSearchParams({
     q,
     scope: askScope,
-    doc_mode: devMode ? $select('ask-dev-doc-mode').value : 'hybrid',
-    memory_strategy: devMode ? $select('ask-dev-mem-strategy').value : 'hybrid',
+    // Outside developer mode the server uses /settings/features.
+    ...(devMode && {
+      doc_mode: $select('ask-dev-doc-mode').value,
+      memory_strategy: $select('ask-dev-mem-strategy').value,
+    }),
     limit: '15',
   });
   const docId = $select('ask-doc-filter').value;
@@ -1423,7 +1536,7 @@ function renderDocumentsList() {
   wrap.querySelectorAll<HTMLButtonElement>('[data-doc-reprocess]').forEach((btn) => {
     btn.addEventListener('click', () => {
       closeAllDocMenus();
-      triggerBackgroundProcess(btn.dataset.docReprocess!, btn.dataset.docVer!, btn.dataset.docName!, defaultPipelineConfigFor(btn.dataset.docName!));
+      triggerBackgroundProcess(btn.dataset.docReprocess!, btn.dataset.docVer!, btn.dataset.docName!, {});
     });
   });
 
@@ -1464,7 +1577,7 @@ async function uploadAndAutoProcessFiles(files: FileList | File[]) {
       toast(`Đang tải lên “${file.name}”…`);
       const doc = await apiFetch('/documents', { method: 'POST', body: form });
       await loadDocuments();
-      await triggerBackgroundProcess(doc.id, doc.version, doc.filename, defaultPipelineConfigFor(doc.filename));
+      await triggerBackgroundProcess(doc.id, doc.version, doc.filename, {}); // server fills in /settings/features
     } catch (err: any) {
       toast(`Lỗi tải lên “${file.name}”: ${err.message}`, 'err');
     }
@@ -1649,10 +1762,16 @@ async function openDocumentDetail(docId: string, version: string) {
   }
 }
 
-function openReprocessModal(docId: string, version: string, filename: string) {
+async function openReprocessModal(docId: string, version: string, filename: string) {
+  let def: any;
+  try {
+    def = (await apiFetch('/settings/features')).settings;
+  } catch (err: any) {
+    toast(`Không thể đọc cài đặt xử lý: ${err.message}`, 'err');
+    return;
+  }
   reprocessTarget = { id: docId, version, filename };
   $('reprocess-doc-name').textContent = `Tài liệu: ${filename}`;
-  const def = defaultPipelineConfigFor(filename);
   $select('rp-parser').value = def.parser;
   $select('rp-chunker').value = def.chunker;
   $input('rp-size').value = String(def.chunk_size);
@@ -2113,6 +2232,61 @@ async function loadEmbeddingSettings() {
   }
 }
 
+const featureFields = () => Array.from(document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-feature]'));
+let featureKeys: Record<string, boolean> = {};
+let savedFeatures: Record<string, unknown> = {};
+
+function readFeatureField(el: HTMLInputElement | HTMLSelectElement) {
+  if (el instanceof HTMLInputElement && el.type === 'checkbox') return el.checked;
+  if (el.type === 'number') return el.value === '' ? null : Number(el.value);
+  return el.value;
+}
+
+function updateFeatureKeyWarning() {
+  const missing = [
+    $select('feat-reranker').value === 'cross_encoder' && !featureKeys.cross_encoder && 'Cross-encoder sẽ dùng rerank nội bộ',
+    $select('feat-classifier').value === 'decisions' && !featureKeys.decisions && 'Decisions API sẽ dùng luật từ khoá',
+  ].filter(Boolean);
+  $('feat-key-warning').hidden = !missing.length;
+  $('feat-key-warning').textContent = missing.length ? `⚠ Máy chủ chưa có OG_API_KEY: ${missing.join('; ')}.` : '';
+}
+
+function showFeatureSettings(data: any) {
+  featureKeys = data.provider_keys;
+  savedFeatures = data.settings;
+  featureFields().forEach((el) => {
+    const value = data.settings[el.dataset.feature!];
+    if (el instanceof HTMLInputElement && el.type === 'checkbox') el.checked = value;
+    else el.value = value ?? '';
+  });
+  $('feat-summary').textContent = data.overridden.length
+    ? `Đã lưu lúc ${new Date(data.updated_at).toLocaleString('vi-VN')}, ghi đè mặc định trong .env`
+    : 'Đang dùng mặc định trong .env';
+  updateFeatureKeyWarning();
+  ($('btn-feat-save') as HTMLButtonElement).disabled = false;
+  ($('btn-feat-reset') as HTMLButtonElement).disabled = !data.overridden.length;
+}
+
+async function loadFeatureSettings() {
+  try {
+    showFeatureSettings(await apiFetch('/settings/features'));
+  } catch (err: any) {
+    $('feat-summary').textContent = `Không thể đọc cài đặt: ${err.message}`;
+  }
+}
+
+async function loadStorageStatus() {
+  const el = $('storage-summary');
+  el.textContent = 'Đang kiểm tra…';
+  try {
+    const st = await apiFetch('/settings/storage');
+    if (st.backend === 'local') el.textContent = 'Lưu trên ổ đĩa máy chủ. Đặt các biến S3_* trong .env để dùng kho S3.';
+    else el.textContent = `${st.ok ? '✓ Đã kết nối' : `⚠ Không kết nối được (${st.error})`} · S3 ${st.endpoint_url} · bucket ${st.bucket}`;
+  } catch (err: any) {
+    el.textContent = `Không thể đọc trạng thái kho: ${err.message}`;
+  }
+}
+
 // ==================== DEV MODE SCREENS ====================
 
 // ==================== Action Log ====================
@@ -2474,7 +2648,6 @@ $('reprocess-form').addEventListener('submit', async (ev) => {
     chunker: $select('rp-chunker').value,
     chunk_size: Number($input('rp-size').value || 1200),
     overlap: Number($input('rp-overlap').value || 150),
-    enrich: true,
   };
   const target = reprocessTarget;
   closeReprocessModal();
@@ -2626,6 +2799,41 @@ $('emb-settings-form').addEventListener('submit', async (ev) => {
     loadEmbeddingSettings();
   } catch (err: any) {
     toast(`Lỗi lưu Embedding: ${err.message}`, 'err');
+  }
+});
+
+$select('feat-reranker').addEventListener('change', updateFeatureKeyWarning);
+$select('feat-classifier').addEventListener('change', updateFeatureKeyWarning);
+$('btn-storage-check').addEventListener('click', loadStorageStatus);
+
+$('feat-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  try {
+    // Send changed fields only, so the untouched ones keep following .env.
+    const body = Object.fromEntries(
+      featureFields()
+        .map((el) => [el.dataset.feature!, readFeatureField(el)] as const)
+        .filter(([name, value]) => value !== savedFeatures[name])
+    );
+    showFeatureSettings(
+      await apiFetch('/settings/features', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    );
+    toast('Đã lưu và áp dụng cài đặt', 'ok');
+  } catch (err: any) {
+    toast(`Lỗi lưu cài đặt: ${err.message}`, 'err');
+  }
+});
+
+$('btn-feat-reset').addEventListener('click', async () => {
+  try {
+    showFeatureSettings(await apiFetch('/settings/features', { method: 'DELETE' }));
+    toast('Đã về mặc định của máy chủ', 'ok');
+  } catch (err: any) {
+    toast(`Lỗi đặt lại cài đặt: ${err.message}`, 'err');
   }
 });
 
