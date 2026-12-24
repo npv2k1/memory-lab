@@ -174,10 +174,53 @@ import '../styles/app.css';
             <h1 class="page-title">Tài liệu</h1>
             <p class="page-subtitle">Thả tài liệu vào để hệ thống tự động đọc, chia đoạn và lập chỉ mục trong nền.</p>
           </div>
-          <button type="button" class="btn btn-primary" id="btn-pick-files">
-            + Tải tài liệu lên
-          </button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btn-toggle-web-form" aria-expanded="false" aria-controls="web-source-form">Thêm từ URL</button>
+            <button type="button" class="btn btn-primary" id="btn-pick-files">
+              + Tải tài liệu lên
+            </button>
+          </div>
         </div>
+
+        <form id="web-source-form" class="card card-pad" style="margin-bottom:16px;" hidden>
+          <label class="field-label" for="web-url">Địa chỉ trang web</label>
+          <div style="display:flex;gap:8px;">
+            <input id="web-url" class="input" type="url" required maxlength="2048" placeholder="https://example.com/docs" />
+            <button type="submit" class="btn btn-primary" style="flex-shrink:0;">Nạp trang</button>
+          </div>
+          <div class="composer-options">
+            <div>
+              <label class="field-label" for="web-depth">Đi theo liên kết cùng trang web</label>
+              <select id="web-depth" class="select">
+                <option value="0">Chỉ trang này</option>
+                <option value="1">Sâu 1 cấp</option>
+                <option value="2">Sâu 2 cấp</option>
+                <option value="3">Sâu 3 cấp</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="web-max-pages">Số trang tối đa</label>
+              <input id="web-max-pages" class="input" type="number" min="1" max="200" value="20" required />
+            </div>
+            <div>
+              <label class="field-label" for="web-interval">Tự cập nhật</label>
+              <select id="web-interval" class="select">
+                <option value="">Chỉ khi bấm cập nhật</option>
+                <option value="1">Mỗi giờ</option>
+                <option value="24">Mỗi ngày</option>
+                <option value="168">Mỗi tuần</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="web-bank">Ngân hàng (bank)</label>
+              <input id="web-bank" class="input" placeholder="default" autocomplete="off" />
+            </div>
+            <div>
+              <label class="field-label" for="web-tags">Nhãn, cách nhau bằng dấu phẩy</label>
+              <input id="web-tags" class="input" placeholder="hướng dẫn, api" autocomplete="off" />
+            </div>
+          </div>
+        </form>
 
         <div id="doc-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả tài liệu vào đây hoặc bấm để chọn tệp">
           <input id="doc-file-input" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.html,.py,.js,.jsx,.ts,.tsx,.go,.rs,.java" />
@@ -186,6 +229,11 @@ import '../styles/app.css';
           </div>
           <div class="dropzone-title">Kéo thả tài liệu vào đây, hoặc bấm để chọn tệp</div>
           <div class="dropzone-sub">Hỗ trợ PDF, DOCX, Markdown, TXT, HTML và mã nguồn (py, js, ts, go, rs, java). Tài liệu sẽ tự động được xử lý ngay sau khi tải lên.</div>
+        </div>
+
+        <div id="web-sources" hidden>
+          <h2 class="aside-title" style="margin-bottom:8px;">Nguồn web</h2>
+          <div id="web-sources-list" class="doc-list" style="margin-bottom:20px;"></div>
         </div>
 
         <div id="docs-list" class="doc-list"></div>
@@ -1047,6 +1095,7 @@ function switchScreen(screen: string) {
     $('docs-detail-view').hidden = true;
     currentDetailDoc = null;
     loadDocuments();
+    loadWebSources();
   } else if (screen === 'memory') {
     loadMemories();
   } else if (screen === 'explore') {
@@ -1408,6 +1457,142 @@ function closeDrawer() {
 }
 
 // ==================== SCREEN 2: TÀI LIỆU ====================
+
+let sourcesTimer: number | undefined;
+
+async function loadWebSources() {
+  window.clearTimeout(sourcesTimer);
+  try {
+    const sources: any[] = await apiFetch('/sources');
+    renderWebSources(sources);
+    const busy = sources.some((s) => s.status === 'queued' || s.status === 'crawling');
+    if (busy && activeScreen === 'docs') {
+      sourcesTimer = window.setTimeout(async () => {
+        await loadDocuments(); // pages appear one by one while the crawl runs
+        await loadWebSources();
+      }, 3000);
+    }
+  } catch (err: any) {
+    $('web-sources').hidden = false;
+    $('web-sources-list').innerHTML = `<p class="empty-sub">Không thể tải nguồn web: ${esc(err.message)}</p>`;
+  }
+}
+
+const SOURCE_STATUS: Record<string, [string, string]> = {
+  queued: ['status-pending', 'Đang chờ'],
+  crawling: ['status-processing', '⟳ Đang tải'],
+  ready: ['status-ready', '✓ Đã nạp'],
+  failed: ['status-error', '⚠ Lỗi'],
+};
+
+function renderWebSources(sources: any[]) {
+  $('web-sources').hidden = !sources.length;
+  const wrap = $('web-sources-list');
+  wrap.innerHTML = sources
+    .map((s) => {
+      const [cls, label] = SOURCE_STATUS[s.status] || SOURCE_STATUS.queued;
+      const meta = [
+        `${s.page_count} trang`,
+        s.last_crawled_at && `Cập nhật ${formatRelativeTime(s.last_crawled_at)}`,
+        s.refresh_interval_hours && `Tự cập nhật mỗi ${s.refresh_interval_hours} giờ`,
+        s.bank_id !== 'default' && `Bank ${s.bank_id}`,
+        ...s.tags.map((t: string) => `#${t}`),
+      ].filter(Boolean);
+      return `
+        <div class="doc-row">
+          <div>
+            <div class="doc-name-line">
+              <span class="doc-ext">web</span>
+              <a class="doc-filename" href="${esc(s.root_url)}" target="_blank" rel="noopener noreferrer">${esc(s.root_url)}</a>
+            </div>
+            <div class="doc-meta-line">${esc(meta.join(' · '))}</div>
+            ${s.error ? `<div style="font-size:12px;color:var(--danger);margin-top:4px;">Lý do: ${esc(s.error)}</div>` : ''}
+          </div>
+          <span class="status-pill ${cls}">${label}</span>
+          <div class="doc-menu-wrap">
+            <button type="button" class="btn btn-ghost btn-icon" data-source-menu aria-label="Thao tác nguồn web">⋯</button>
+            <div class="doc-menu" hidden>
+              <button type="button" data-source-refresh="${esc(s.id)}">Cập nhật ngay</button>
+              <button type="button" data-source-delete="${esc(s.id)}">Xoá nguồn, giữ tài liệu</button>
+              <button type="button" class="is-danger" data-source-delete="${esc(s.id)}" data-with-documents>Xoá nguồn và tài liệu</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  wrap.querySelectorAll<HTMLButtonElement>('[data-source-menu]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const menu = btn.nextElementSibling as HTMLElement;
+      const open = menu.hidden;
+      closeAllDocMenus();
+      menu.hidden = !open;
+    });
+  });
+
+  wrap.querySelectorAll<HTMLButtonElement>('[data-source-refresh]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      closeAllDocMenus();
+      try {
+        await apiFetch(`/sources/${btn.dataset.sourceRefresh}/refresh`, { method: 'POST' });
+        toast('Đang cập nhật nguồn web…');
+        await loadWebSources();
+      } catch (err: any) {
+        toast(`Không thể cập nhật: ${err.message}`, 'err');
+      }
+    });
+  });
+
+  wrap.querySelectorAll<HTMLButtonElement>('[data-source-delete]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      closeAllDocMenus();
+      const withDocuments = 'withDocuments' in btn.dataset;
+      const question = withDocuments
+        ? 'Xoá nguồn web này cùng mọi tài liệu đã nạp từ nó?'
+        : 'Xoá nguồn web này? Tài liệu đã nạp vẫn được giữ.';
+      if (!confirm(question)) return;
+      try {
+        await apiFetch(`/sources/${btn.dataset.sourceDelete}?delete_documents=${withDocuments}`, { method: 'DELETE' });
+        toast('Đã xoá nguồn web', 'ok');
+        await Promise.all([loadWebSources(), loadDocuments()]);
+      } catch (err: any) {
+        toast(`Không thể xoá: ${err.message}`, 'err');
+      }
+    });
+  });
+}
+
+async function addWebSource() {
+  const value = (id: string) => ($(id) as HTMLInputElement).value.trim();
+  try {
+    await apiFetch('/sources/web', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: value('web-url'),
+        max_depth: Number(value('web-depth')),
+        max_pages: Number(value('web-max-pages')),
+        refresh_interval_hours: value('web-interval') ? Number(value('web-interval')) : null,
+        bank_id: value('web-bank') || null,
+        tags: value('web-tags').split(',').map((t) => t.trim()).filter(Boolean),
+      }),
+    });
+    ($('web-url') as HTMLInputElement).value = '';
+    toggleWebForm(false);
+    toast('Đang nạp trang web trong nền…');
+    await loadWebSources();
+  } catch (err: any) {
+    toast(`Không thể nạp trang: ${err.message}`, 'err');
+  }
+}
+
+function toggleWebForm(open: boolean) {
+  $('web-source-form').hidden = !open;
+  $('btn-toggle-web-form').setAttribute('aria-expanded', String(open));
+  if (open) $('web-url').focus();
+}
 
 async function loadDocuments() {
   try {
@@ -2593,6 +2778,11 @@ const dropzone = $('doc-dropzone');
 const fileInput = $input('doc-file-input');
 
 $('btn-pick-files').addEventListener('click', () => fileInput.click());
+$('btn-toggle-web-form').addEventListener('click', () => toggleWebForm($('web-source-form').hidden));
+$('web-source-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  addWebSource();
+});
 dropzone.addEventListener('click', () => fileInput.click());
 dropzone.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' || ev.key === ' ') {

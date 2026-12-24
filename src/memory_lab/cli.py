@@ -53,17 +53,21 @@ def migrate_blobs(settings: Settings, blob_store: BlobStore, *, delete_local: bo
 
 
 def reindex_catalog(settings: Settings, blob_store: BlobStore) -> dict[str, int]:
-    """Rebuild document metadata and finished runs in DATA_DIR from the bucket.
+    """Rebuild document metadata, web sources and finished runs in DATA_DIR from the bucket.
 
     Restored runs are marked ``invalidated``: processing the document again with the same config
     reuses the stored parse and chunks, and only embeds and indexes.
     """
     prefix = "/".join(p for p in (settings.s3_prefix.strip("/"), "t") if p) + "/"
     tenants = sorted({key.removeprefix(prefix).split("/", 1)[0] for key in blob_store.list(prefix)})
-    counts = {"documents": 0, "runs": 0}
+    counts = {"documents": 0, "runs": 0, "sources": 0}
     for tenant_id in tenants:
         store = _open_store(settings, blob_store, tenant_id)
         assert store.blobs is not None
+        for source_id, source in store.blobs.sources().items():
+            if not store.path(f"sources/{source_id}.json").exists():
+                store.put(f"sources/{source_id}.json", source)
+                counts["sources"] += 1
         for doc in store.blobs.documents():
             key = f"documents/{doc.id}/{doc.version}/metadata.json"
             if not store.path(key).exists():

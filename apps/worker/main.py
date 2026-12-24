@@ -4,13 +4,14 @@ import logging
 import os
 import signal
 import socket
-import time
+import threading
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
+from memory_lab.enterprise.web_sources import WebSourceService
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService
@@ -71,6 +72,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     registry = TenantContextRegistry(settings, default_services)
     ent_store = EnterpriseStore(settings.data_dir, settings.database_url)
     queue = JobQueue(ent_store, redis_url=settings.redis_url)
+    WebSourceService(queue)  # registers the refresh schedule
     return queue, registry
 
 
@@ -82,27 +84,21 @@ def main() -> None:
 
     worker_id = f"{socket.gethostname()}-{os.getpid()}"
     queue, registry = build_worker_runtime()
-    running = True
+    if args.once:
+        queue.pop_and_execute(registry, worker_id=worker_id)
+        return
+
+    stop = threading.Event()
 
     def _stop(_signum, _frame):
-        nonlocal running
         logger.info("worker_shutting_down")
-        running = False
+        stop.set()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
     logger.info("worker_started worker_id=%s backend=%s", worker_id, queue.store.backend_name)
-    while running:
-        job = queue.pop_and_execute(registry, worker_id=worker_id, block_seconds=2)
-        if job:
-            logger.info("worker_finished_job job_id=%s status=%s", job["id"], job["status"])
-            if args.once:
-                break
-        else:
-            if args.once:
-                break
-            time.sleep(args.poll_interval)
+    queue.work(registry, stop, worker_id=worker_id, poll_interval=args.poll_interval)
 
 
 if __name__ == "__main__":

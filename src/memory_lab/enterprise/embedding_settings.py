@@ -205,6 +205,8 @@ class EmbeddingSettingsService:
         model = str(persisted["model"])
         api_key = str(persisted.get("api_key") or "")
         identity = f"{base_url}:{model}" if tenant_id == default_tenant_id else f"{tenant_id}:{base_url}:{model}"
+        if pipeline.embedding_identity == identity and getattr(pipeline.embedding, "api_key", None) == api_key:
+            return True
         provider = OpenAIEmbeddings(base_url, api_key, model)
         pipeline.configure_embedding(provider, identity)
         memory.configure_embedding(provider, identity)

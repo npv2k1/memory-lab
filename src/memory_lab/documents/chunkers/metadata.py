@@ -26,6 +26,7 @@ def annotate_chunks(
         "mime_type": document.mime_type,
         "tags": document.tags,
         "source": document.source,
+        "source_uri": document.source_uri,
         "created_at": document.created_at,
         **run_metadata,
     }

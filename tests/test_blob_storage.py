@@ -107,8 +107,8 @@ def test_run_is_copied_to_s3_and_catalog_can_be_rebuilt_without_reparsing(app, s
 
     fresh = tmp_path_factory.mktemp("restored")
     settings = Settings(data_dir=fresh, _env_file=None)
-    assert reindex_catalog(settings, s3.store()) == {"documents": 1, "runs": 1}
-    assert reindex_catalog(settings, s3.store()) == {"documents": 0, "runs": 0}
+    assert reindex_catalog(settings, s3.store()) == {"documents": 1, "runs": 1, "sources": 0}
+    assert reindex_catalog(settings, s3.store()) == {"documents": 0, "runs": 0, "sources": 0}
 
     class NoParsing:
         version = "2"

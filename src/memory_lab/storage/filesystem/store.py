@@ -6,6 +6,7 @@ import shutil
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 from memory_lab.core.models import Document, DocumentSource, utc_now_iso
 from memory_lab.storage.blob.documents import DocumentBlobs
@@ -70,7 +71,9 @@ class FileStore:
         tags: list[str] | None = None,
         source: DocumentSource = "upload",
         created_by: str | None = None,
+        origin: dict[str, Any] | None = None,
     ) -> Document:
+        """``origin`` holds the web fields of ``Document``; they are refreshed when the content is already stored."""
         content_hash = digest(content)
         # Exact upload retries share identity; explicit ID adds a content-addressed version.
         # Other banks get their own identity so the same file can live in two banks.
@@ -86,7 +89,8 @@ class FileStore:
                     raise ValueError("document_id already belongs to another bank")
             key = f"documents/{identity}/{content_hash}"
             if self.path(f"{key}/metadata.json").exists():
-                return self.document(identity, content_hash)
+                doc = self.document(identity, content_hash)
+                return self.save_document(doc.model_copy(update=origin)) if origin else doc
             doc = Document(
                 id=identity,
                 version=content_hash,
@@ -99,6 +103,7 @@ class FileStore:
                 tags=list(dict.fromkeys(t.strip() for t in tags or [] if t.strip())),
                 created_by=created_by,
                 created_at=utc_now_iso(),
+                **(origin or {}),
             )
             if self.blobs:
                 return self.store_original(doc, content)
@@ -115,6 +120,13 @@ class FileStore:
             self.blobs.put_original(doc.content_hash, content, doc.mime_type)
             self.blobs.put_metadata(doc)
             self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
+        return doc
+
+    def save_document(self, doc: Document) -> Document:
+        """Rewrite the metadata of a stored version."""
+        if self.blobs and doc.storage_key:
+            self.blobs.put_metadata(doc)
+        self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
         return doc
 
     def document(self, identity: str, version: str) -> Document:
