@@ -84,6 +84,10 @@ class BM25Index:
                 entries[chunk.id] = chunk.model_dump()
             self.store.put(self._key(namespace), entries)
 
+    def get(self, chunk_id: str, namespace: str) -> Chunk | None:
+        payload = self._load(namespace).get(chunk_id)
+        return Chunk.model_validate(payload) if payload else None
+
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
     ) -> list[Evidence]:

@@ -176,7 +176,11 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `GET /memory/traces` danh sách raw interaction traces bất biến.
 - `GET /memory/temporal` phân cấp thời gian `year → month → day → session`.
 - `GET /memory/graph?entity=...` snapshot đồ thị thực thể/quan hệ.
-- `POST /mcp` JSON-RPC 2.0 MCP endpoint (`initialize` với protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`, `tools/list`, `tools/call` với `memory_store`, `memory_search`, `memory_get`, `memory_delete`).
+- `POST /mcp` JSON-RPC 2.0 MCP endpoint (`initialize` với protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`, `tools/list`, `tools/call`). Tool ký ức: `memory_store`, `memory_search`, `memory_get`, `memory_delete`, `memory_bank_list`. Tool tài liệu (role `viewer`):
+  - `document_search` `{query, limit=8, mode=hybrid, bank, mime_type, tag, element_type, document_id, versions}` trả đoạn văn kèm tên file, tiêu đề, trang, điểm và `source_url` để trích dẫn.
+  - `document_chunk` `{chunk_id}` trả một đoạn kèm đoạn trước và sau.
+  - `document_list` `{bank, mime_type, tag, limit, offset}`; `document_get` `{document_id, version, limit, offset}` đọc mục lục, chủ đề và nội dung theo từng trang.
+  - `bank` bỏ trống thì lấy từ header `X-Memory-Bank`; không có cả hai thì dùng mọi bank.
 
 ### Knowledge Visualization & Unified Search (Bảng, Đồ thị & Tìm kiếm)
 
@@ -210,7 +214,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `documents/indexing` | Cache embeddings và upsert qua `VectorIndex` protocol |
 | `documents/pipeline` | Điều phối các stage, manifest, retry, stage invalidation và filtered/hybrid search |
 | `memory` | `TraceStore`, `TemporalHierarchy`, `VectorMemory`, `GraphMemory`, `ZeroTokenMemory`, `HybridMemory`, `MemoryService` |
-| `mcp` | MCP JSON-RPC 2.0 adapter (stdio + HTTP) cho `memory_store/search/get/delete` |
+| `mcp` | MCP JSON-RPC 2.0 adapter (stdio + HTTP) cho `memory_*` và `document_*` |
 | `experiments` | Datasets với `dataset_hash`, `Recall@K`/`MRR`/`nDCG@K`, config snapshots và comparison |
 | `retrieval` | Embedding provider, Okapi BM25 sparse index và Reciprocal Rank Fusion (RRF) |
 | `storage/filesystem` | Source of truth: raw data, metadata, atomic artifacts, traces, records và locks |

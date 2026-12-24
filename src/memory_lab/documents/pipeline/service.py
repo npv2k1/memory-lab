@@ -5,6 +5,7 @@ from typing import NamedTuple
 from memory_lab.observability import action_log
 from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import (
+    Chunk,
     Document,
     Evidence,
     PipelineConfig,
@@ -464,6 +465,22 @@ class DocumentPipeline:
             versions[doc_id] = max(uploaded, versions.get(doc_id, uploaded))
         return LatestRuns({k: v[2] for k, v in newest.items()}, {k: v[2] for k, v in versions.items()})
 
+    def chunk_with_neighbors(self, chunk_id: str) -> tuple[Chunk, Chunk | None, Chunk | None]:
+        """An indexed chunk with the chunks before and after it in the same run."""
+        found = self.sparse_index.get(chunk_id, self.namespace)
+        if found is None:
+            raise FileNotFoundError(f"Chunk not found: {chunk_id}")
+        try:
+            rows = self.store.get(f"runs/{found.pipeline_run_id}/chunks.json")
+        except FileNotFoundError:
+            return found, None, None
+        at = next((i for i, row in enumerate(rows) if row["id"] == chunk_id), None)
+        if at is None:
+            return found, None, None
+        before = Chunk.model_validate(rows[at - 1]) if at else None
+        after = Chunk.model_validate(rows[at + 1]) if at + 1 < len(rows) else None
+        return found, before, after
+
     def _select_hits(self, hits: list[Evidence], limit: int, *, dedupe: bool, latest_only: bool) -> list[Evidence]:
         """Drop hits from older versions (``latest_only``), and from older runs or with repeated text (``dedupe``)."""
         if not hits or not (dedupe or latest_only):
@@ -533,6 +550,8 @@ class DocumentPipeline:
         filters: dict[str, str] | None = None,
         versions: VersionScope = "latest",
     ) -> list[Evidence]:
+        if versions not in ("latest", "all"):
+            raise ValueError(f"Unsupported versions: {versions}")
         filters = {
             k: v
             for k, v in {

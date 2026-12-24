@@ -164,7 +164,7 @@ def test_mcp_jsonrpc_lifecycle(tmp_path):
 
         tools = api.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         tool_names = {t["name"] for t in tools["result"]["tools"]}
-        assert tool_names == {"memory_store", "memory_search", "memory_get", "memory_delete", "memory_bank_list"}
+        assert {n for n in tool_names if n.startswith("memory_")} == {"memory_store", "memory_search", "memory_get", "memory_delete", "memory_bank_list"}
 
         stored = api.post(
             "/mcp",
