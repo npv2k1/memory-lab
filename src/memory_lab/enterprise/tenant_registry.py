@@ -118,7 +118,7 @@ class TenantContextRegistry:
             experiments = ExperimentService(store, pipeline, memory)
             knowledge = KnowledgeService(store, pipeline, memory)
             atlas = EmbeddingAtlasService(store, memory)
-            mcp = MCPServer(memory)
+            mcp = MCPServer(memory, pipeline, knowledge)
 
             services = TenantServices(
                 tenant_id=safe_id,

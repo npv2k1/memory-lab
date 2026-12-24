@@ -56,6 +56,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
         classifier=build_memory_classifier(settings),
         classifier_mode=settings.memory_classifier,
     )
+    knowledge = KnowledgeService(store, pipeline, memory)
     default_services = TenantServices(
         tenant_id=settings.default_tenant_id,
         store=store,
@@ -63,9 +64,9 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
         pipeline=pipeline,
         memory=memory,
         experiments=ExperimentService(store, pipeline, memory),
-        knowledge=KnowledgeService(store, pipeline, memory),
+        knowledge=knowledge,
         atlas=EmbeddingAtlasService(store, memory),
-        mcp=MCPServer(memory),
+        mcp=MCPServer(memory, pipeline, knowledge),
     )
     registry = TenantContextRegistry(settings, default_services)
     ent_store = EnterpriseStore(settings.data_dir, settings.database_url)

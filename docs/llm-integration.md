@@ -12,12 +12,13 @@ Memory Lab không khóa chặt vào bất kỳ nhà cung cấp LLM nào. Bạn c
 
 ## Cách 1: Tích hợp qua MCP (Khuyên dùng cho Agent & IDE)
 
-Memory Lab triển khai sẵn MCP server chuẩn JSON-RPC 2.0 với 4 tool:
+Memory Lab triển khai sẵn MCP server chuẩn JSON-RPC 2.0 với các tool:
 
 - `memory_store`: lưu raw interaction trace và index theo chiến lược (`hybrid`, `zero_token`, `graph`, `vector`).
 - `memory_search`: tìm kiếm ký ức (hỗ trợ lọc `strategy`, `session_id`, `temporal_bucket`).
 - `memory_get`: đọc chi tiết một ký ức theo `memory_id`.
 - `memory_delete`: xóa ký ức khỏi các chỉ mục hoạt động.
+- `document_search`, `document_chunk`, `document_list`, `document_get`: tìm và đọc tài liệu đã tải lên, có nguồn để trích dẫn.
 
 ### 1A. Chạy qua `stdio` (Claude Desktop, Cursor, Windsurf)
 
@@ -185,7 +186,7 @@ def chat_with_memory(user_message: str, session_id: str = "default") -> str:
 
 ### 2B. Cho phép LLM chủ động gọi Tool (Function Calling)
 
-Thay vì tự động lưu mọi tin nhắn, bạn đưa thẳng schema từ `TOOL_DEFINITIONS` (trong `memory_lab.mcp.server`) cho LLM dưới dạng tools để model **tự quyết định** khi nào cần gọi `memory_search` hoặc `memory_store`:
+Thay vì tự động lưu mọi tin nhắn, bạn đưa thẳng schema từ `TOOL_DEFINITIONS` (thêm `DOCUMENT_TOOL_DEFINITIONS` nếu cần tài liệu, cùng trong `memory_lab.mcp.server`) cho LLM dưới dạng tools để model **tự quyết định** khi nào cần gọi `memory_search` hoặc `memory_store`:
 
 ```python
 import json

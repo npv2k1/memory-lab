@@ -150,7 +150,7 @@ def create_app(
     experiments = experiments or ExperimentService(store, pipeline, memory)
     knowledge = KnowledgeService(store, pipeline, memory)
     atlas = EmbeddingAtlasService(store, memory)
-    mcp_server = MCPServer(memory)
+    mcp_server = MCPServer(memory, pipeline, knowledge)
     ingestion = IngestionService(store)
 
     default_services = TenantServices(

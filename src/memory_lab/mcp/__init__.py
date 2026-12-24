@@ -1,3 +1,3 @@
-from memory_lab.mcp.server import MCPServer, TOOL_DEFINITIONS
+from memory_lab.mcp.server import DOCUMENT_TOOL_DEFINITIONS, MCPServer, TOOL_DEFINITIONS
 
-__all__ = ["MCPServer", "TOOL_DEFINITIONS"]
+__all__ = ["DOCUMENT_TOOL_DEFINITIONS", "MCPServer", "TOOL_DEFINITIONS"]

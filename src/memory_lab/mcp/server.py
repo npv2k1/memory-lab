@@ -1,5 +1,8 @@
 import json
 from typing import Any
+from memory_lab.core.models import Chunk
+from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.observability import action_log
 from memory_lab.memory.service import MemoryService
 
@@ -89,12 +92,118 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+_DOCUMENT_BANK = {
+    "type": "string",
+    "description": "Bank id. Default: X-Memory-Bank header; without either, every bank is used.",
+}
+_DOCUMENT_FILTERS: dict[str, Any] = {
+    "bank": _DOCUMENT_BANK,
+    "mime_type": {"type": "string", "description": "For example application/pdf or text/markdown."},
+    "tag": {"type": "string"},
+}
+
+# Listed only when the server has a document pipeline.
+DOCUMENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "document_search",
+        "description": (
+            "Search uploaded documents. Returns passages with file name, heading, page and source_url to cite; "
+            "use document_chunk for the text around a passage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                "mode": {"type": "string", "enum": ["hybrid", "dense", "sparse"], "default": "hybrid"},
+                **_DOCUMENT_FILTERS,
+                "element_type": {"type": "string", "enum": ["text", "table", "code", "list", "caption"]},
+                "document_id": {"type": "string", "description": "Search one document only."},
+                "versions": {
+                    "type": "string",
+                    "enum": ["latest", "all"],
+                    "default": "latest",
+                    "description": "all also searches older versions of each document.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "document_list",
+        "description": "List documents, newest first, each with its latest version and processing status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **_DOCUMENT_FILTERS,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+        },
+    },
+    {
+        "name": "document_get",
+        "description": "Read one document: metadata, table of contents, main topics and its text, a page of chunks at a time.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {"type": "string"},
+                "version": {"type": "string", "description": "Default: the latest version."},
+                "bank": _DOCUMENT_BANK,
+                "limit": {"type": "integer", "minimum": 0, "maximum": 100, "default": 20, "description": "Chunks to return."},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+            },
+            "required": ["document_id"],
+        },
+    },
+    {
+        "name": "document_chunk",
+        "description": "Get one passage by chunk_id together with the passages before and after it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"chunk_id": {"type": "string"}, "bank": _DOCUMENT_BANK},
+            "required": ["chunk_id"],
+        },
+    },
+]
+
+
+def _int_arg(args: dict[str, Any], name: str, default: int, low: int, high: int) -> int:
+    value = args.get(name)
+    return max(low, min(int(default if value is None else value), high))
+
+
+def _chunk_payload(chunk: Chunk) -> dict[str, Any]:
+    return {
+        "chunk_id": chunk.id,
+        "document_id": chunk.document_id,
+        "version": chunk.version,
+        "filename": chunk.filename,
+        "title": chunk.title,
+        "heading_path": chunk.heading_path,
+        "page_start": chunk.page_start,
+        "page_end": chunk.page_end,
+        "text": chunk.text,
+        "source_url": chunk.source_url,
+    }
+
 
 class MCPServer:
-    """JSON-RPC 2.0 Model Context Protocol adapter for MemoryService."""
+    """JSON-RPC 2.0 Model Context Protocol adapter for memories and, with a pipeline, documents."""
 
-    def __init__(self, memory: MemoryService, *, server_name: str = "memory-lab", server_version: str = "0.3.0"):
+    def __init__(
+        self,
+        memory: MemoryService,
+        documents: DocumentPipeline | None = None,
+        knowledge: KnowledgeService | None = None,
+        *,
+        server_name: str = "memory-lab",
+        server_version: str = "0.3.0",
+    ):
         self.memory = memory
+        self.documents = documents
+        self.knowledge = knowledge or (KnowledgeService(documents.store, documents, memory) if documents else None)
+        self.tools = [*TOOL_DEFINITIONS, *(DOCUMENT_TOOL_DEFINITIONS if documents else [])]
         self.server_name = server_name
         self.server_version = server_version
 
@@ -126,7 +235,7 @@ class MCPServer:
                 },
             )
         if method == "tools/list":
-            return self._result(req_id, {"tools": TOOL_DEFINITIONS})
+            return self._result(req_id, {"tools": self.tools})
         if method == "tools/call":
             with action_log.span("mcp", f"tools/call:{params.get('name')}", arguments=params.get("arguments") or {}) as span:
                 response = self._handle_tool_call(req_id, params, default_bank=default_bank)
@@ -184,6 +293,9 @@ class MCPServer:
             if tool_name == "memory_bank_list":
                 return self._tool_ok(req_id, [b.model_dump() for b in self.memory.list_banks()])
 
+            if self.documents and tool_name in self._DOCUMENT_TOOLS:
+                return self._tool_ok(req_id, self._DOCUMENT_TOOLS[tool_name](self, args, bank))
+
             return self._error(req_id, -32602, f"Unknown tool: {tool_name}")
         except KeyError as exc:
             return self._tool_error(req_id, f"Missing required argument: {exc}")
@@ -191,6 +303,105 @@ class MCPServer:
             return self._tool_error(req_id, str(exc))
         except Exception as exc:
             return self._tool_error(req_id, str(exc))
+
+    # --- Documents ---
+
+    def _document_search(self, args: dict[str, Any], bank: str | None) -> list[dict[str, Any]]:
+        hits = self.documents.search(
+            args["query"],
+            _int_arg(args, "limit", 8, 1, 50),
+            mode=args.get("mode") or "hybrid",
+            document_id=args.get("document_id"),
+            versions=args.get("versions") or "latest",
+            filters={
+                "bank_id": bank,
+                "mime_type": args.get("mime_type"),
+                "tags": args.get("tag"),
+                "element_type": args.get("element_type"),
+            },
+        )
+        return [{**_chunk_payload(hit.chunk), "score": hit.score} for hit in hits]
+
+    def _documents_in(self, bank: str | None) -> list[dict[str, Any]]:
+        """Latest upload of every document, newest first."""
+        latest: dict[str, dict[str, Any]] = {}
+        versions = [d for d in self.knowledge.documents_with_status() if not bank or d["bank_id"] == bank]
+        for doc in sorted(versions, key=lambda d: (d["created_at"] or "", d["updated_ts"]), reverse=True):
+            latest.setdefault(doc["id"], {**doc, "version_count": 0})["version_count"] += 1
+        return list(latest.values())
+
+    def _document_list(self, args: dict[str, Any], bank: str | None) -> dict[str, Any]:
+        mime_type, tag = args.get("mime_type"), args.get("tag")
+        docs = [
+            d
+            for d in self._documents_in(bank)
+            if (not mime_type or d["mime_type"] == mime_type) and (not tag or tag in d["tags"])
+        ]
+        offset = _int_arg(args, "offset", 0, 0, len(docs))
+        page = docs[offset:offset + _int_arg(args, "limit", 50, 1, 200)]
+        fields = ("filename", "bank_id", "mime_type", "size_bytes", "tags", "source", "created_at", "version_count")
+        return {
+            "total": len(docs),
+            "documents": [
+                {
+                    "document_id": d["id"],
+                    "version": d["version"],
+                    **{name: d[name] for name in fields},
+                    "status": (d["latest_run"] or {}).get("status", "not_processed"),
+                }
+                for d in page
+            ],
+        }
+
+    def _document_get(self, args: dict[str, Any], bank: str | None) -> dict[str, Any]:
+        document_id = args["document_id"]
+        missing = f"Document not found: {document_id}"
+        version = args.get("version") or self.documents.latest_runs().versions.get(document_id)
+        if not version:  # nothing processed yet
+            version = next((d["version"] for d in self._documents_in(bank) if d["id"] == document_id), None)
+        if not version:
+            raise FileNotFoundError(missing)
+        try:
+            detail = self.knowledge.document_detail(document_id, version)
+        except FileNotFoundError:
+            raise FileNotFoundError(missing) from None
+        doc, run, chunks = detail["document"], detail["latest_run"] or {}, detail["chunks"]
+        if bank and doc["bank_id"] != bank:
+            raise FileNotFoundError(missing)
+        offset = _int_arg(args, "offset", 0, 0, len(chunks))
+        shown = chunks[offset:offset + _int_arg(args, "limit", 20, 0, 100)]
+        return {
+            "document_id": doc["id"],
+            **{k: v for k, v in doc.items() if k not in {"id", "storage_key", "content_hash"}},
+            "status": run.get("status", "not_processed"),
+            "toc": detail["toc"],
+            "topics": detail["topics"],
+            "top_entities": detail["top_entities"],
+            "chunk_count": len(chunks),
+            "offset": offset,
+            "chunks": [
+                {"chunk_id": c["id"], **{k: c[k] for k in ("index", "heading", "page", "text")}} for c in shown
+            ],
+        }
+
+    def _document_chunk(self, args: dict[str, Any], bank: str | None) -> dict[str, Any]:
+        chunk, before, after = self.documents.chunk_with_neighbors(args["chunk_id"])
+        if bank and chunk.bank_id != bank:
+            raise FileNotFoundError(f"Chunk not found: {chunk.id}")
+        return {
+            **_chunk_payload(chunk),
+            "chunk_index": chunk.chunk_index,
+            "chunk_count": chunk.chunk_count,
+            "previous": _chunk_payload(before) if before else None,
+            "next": _chunk_payload(after) if after else None,
+        }
+
+    _DOCUMENT_TOOLS = {
+        "document_search": _document_search,
+        "document_list": _document_list,
+        "document_get": _document_get,
+        "document_chunk": _document_chunk,
+    }
 
     def _result(self, req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
