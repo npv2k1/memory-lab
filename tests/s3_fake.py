@@ -1,5 +1,6 @@
 """In-memory S3 server for httpx.MockTransport. Signatures are checked in test_s3_integration.py."""
 
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, unquote
 from xml.sax.saxutils import escape
 
@@ -8,9 +9,13 @@ import httpx
 from memory_lab.storage.blob import DocumentBlobs, S3BlobStore
 
 
+NOW = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 class FakeS3:
     def __init__(self, page_size: int = 2):
         self.objects: dict[str, bytes] = {}
+        self.modified: dict[str, str] = {}  # upload times other than now
         self.uploads: dict[str, dict[int, bytes]] = {}
         self.requests: list[tuple[str, str]] = []
         self.page_size = page_size
@@ -42,7 +47,7 @@ class FakeS3:
             case "GET" if "list-type" in query:
                 keys = sorted(k for k in self.objects if k.startswith(query["prefix"]))
                 start = int(query.get("continuation-token", 0))
-                page = "".join(f"<Contents><Key>{escape(k)}</Key></Contents>" for k in keys[start:start + self.page_size])
+                page = "".join(f"<Contents><Key>{escape(k)}</Key><LastModified>{self.modified.get(k, NOW)}</LastModified></Contents>" for k in keys[start:start + self.page_size])
                 more = start + self.page_size
                 token = f"<NextContinuationToken>{more}</NextContinuationToken>" if more < len(keys) else ""
                 return httpx.Response(200, text=f"<R xmlns='urn:s3'>{page}{token}</R>")

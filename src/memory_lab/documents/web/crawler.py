@@ -89,7 +89,10 @@ class WebCrawler:
         return {"source_id": source.id, "visited": visited, **counts, "errors": errors[:20]}
 
     def _stored(self, page: WebPage) -> bool:
-        return self.store.path(f"documents/{page.document_id}/{page.version}/metadata.json").exists()
+        try:
+            return self.store.document(page.document_id, page.version).status == "active"
+        except FileNotFoundError:
+            return False
 
     def _record_failure(
         self, pages: dict[str, WebPage], url: str, exc: FetchError, counts: dict[str, int], errors: list[str]
@@ -112,7 +115,7 @@ class WebCrawler:
 
     def _delete_document(self, document_id: str) -> None:
         try:
-            self.pipeline.delete_document(document_id)
+            self.pipeline.trash_document(document_id)
         except FileNotFoundError:  # already deleted by hand
             pass
 
@@ -146,6 +149,8 @@ class WebCrawler:
                     "last_modified": result.last_modified,
                 },
             )
+            if doc.status == "trashed":
+                self.pipeline.restore_document(doc.id, doc.version)
             page = WebPage(
                 document_id=doc.id,
                 version=doc.version,

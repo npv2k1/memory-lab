@@ -265,6 +265,7 @@ import '../styles/app.css';
           <button type="button" class="chip is-active" data-docs-source="">Tất cả</button>
           <button type="button" class="chip" data-docs-source="upload">Tải lên</button>
           <button type="button" class="chip" data-docs-source="web">Từ web</button>
+          <button type="button" class="chip" data-docs-source="trash">Thùng rác</button>
         </div>
 
         <div id="docs-list" class="doc-list"></div>
@@ -646,11 +647,18 @@ import '../styles/app.css';
                 </select>
               </div>
               <div>
-                <label class="field-label" for="feat-size">Kích thước đoạn (ký tự)</label>
+                <label class="field-label" for="feat-size-unit">Đơn vị kích thước đoạn</label>
+                <select id="feat-size-unit" class="select" data-feature="size_unit">
+                  <option value="tokens">Token</option>
+                  <option value="chars">Ký tự</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="feat-size">Kích thước đoạn</label>
                 <input id="feat-size" class="input" type="number" min="100" max="10000" required data-feature="chunk_size" />
               </div>
               <div>
-                <label class="field-label" for="feat-overlap">Phần chồng lấp (ký tự)</label>
+                <label class="field-label" for="feat-overlap">Phần chồng lấp</label>
                 <input id="feat-overlap" class="input" type="number" min="0" max="9999" required data-feature="overlap" />
               </div>
             </div>
@@ -688,6 +696,7 @@ import '../styles/app.css';
             <div>
               <div style="font-weight:700;font-size:15px;">Kho tệp gốc</div>
               <div id="storage-summary" class="page-subtitle" role="status" style="margin-top:2px;">Đang tải…</div>
+              <div id="storage-usage" class="page-subtitle" style="margin-top:6px;"></div>
             </div>
             <button type="button" class="btn" id="btn-storage-check">Kiểm tra lại</button>
           </div>
@@ -905,14 +914,21 @@ import '../styles/app.css';
           <option value="hybrid">Theo cấu trúc tài liệu (yêu cầu Docling)</option>
         </select>
       </div>
+      <div>
+        <label class="field-label" for="rp-size-unit">Đơn vị kích thước đoạn</label>
+        <select id="rp-size-unit" class="select">
+          <option value="tokens">Token</option>
+          <option value="chars">Ký tự</option>
+        </select>
+      </div>
       <div class="form-grid-2">
         <div>
-          <label class="field-label" for="rp-size">Kích thước đoạn (ký tự)</label>
-          <input id="rp-size" class="input" type="number" min="100" max="10000" value="1200" />
+          <label class="field-label" for="rp-size">Kích thước đoạn</label>
+          <input id="rp-size" class="input" type="number" min="100" max="10000" value="512" />
         </div>
         <div>
           <label class="field-label" for="rp-overlap">Phần chồng lấp</label>
-          <input id="rp-overlap" class="input" type="number" min="0" max="2000" value="150" />
+          <input id="rp-overlap" class="input" type="number" min="0" max="9999" value="64" />
         </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
@@ -970,6 +986,7 @@ let activeScreen = 'ask';
 let devMode = localStorage.getItem(STORAGE_KEYS.devMode) === '1';
 
 let docsCache: any[] = [];
+let trashCache: any[] = [];
 let docsSource = '';
 let memoriesCache: any[] = [];
 let topEntitiesCache: { id: string; name: string; type: string; mentions: number }[] = [];
@@ -1113,7 +1130,8 @@ function formatBytes(bytes: number): string {
   if (!bytes) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 }
 
 function formatRelativeTime(isoOrTs: string | number | null | undefined): string {
@@ -1722,7 +1740,7 @@ function toggleWebForm(open: boolean) {
 
 async function loadDocuments() {
   try {
-    docsCache = await apiFetch('/documents');
+    [docsCache, trashCache] = await Promise.all([apiFetch('/documents'), apiFetch('/documents?status=trashed')]);
     $('nav-badge-docs').textContent = String(docsCache.length);
     renderDocumentsList();
     // Auto-watch any currently processing runs
@@ -1775,14 +1793,65 @@ function renderFiveStepBar(run: any): string {
   `;
 }
 
+function renderTrash(wrap: HTMLElement) {
+  if (!trashCache.length) {
+    wrap.innerHTML = `<div class="card empty-state"><div class="empty-title">Thùng rác trống</div></div>`;
+    return;
+  }
+  wrap.innerHTML = trashCache
+    .map(
+      (d) => `
+        <div class="doc-row">
+          <div class="doc-main" style="cursor:default;">
+            <div class="doc-name-line">
+              <span class="doc-ext">${esc(d.extension || 'txt')}</span>
+              <span class="doc-filename">${esc(d.filename)}</span>
+            </div>
+            <div class="doc-meta-line">${esc(formatBytes(d.size_bytes))} · Xoá hẳn vào ${esc(new Date(d.purge_after).toLocaleDateString('vi-VN'))}</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm" data-trash-restore="${esc(d.id)}" data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}">Khôi phục</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-trash-purge="${esc(d.id)}" data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}">Xoá hẳn</button>
+          </div>
+        </div>
+      `
+    )
+    .join('');
+  const act = async (btn: HTMLButtonElement, path: string, method: string, done: string) => {
+    btn.disabled = true;
+    try {
+      await apiFetch(path, { method });
+      toast(`${done} “${btn.dataset.docName}”`, 'ok');
+      await loadDocuments();
+    } catch (err: any) {
+      btn.disabled = false;
+      toast(`Không thực hiện được: ${err.message}`, 'err');
+    }
+  };
+  wrap.querySelectorAll<HTMLButtonElement>('[data-trash-restore]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      act(btn, `/documents/${encodeURIComponent(btn.dataset.trashRestore!)}/restore?version=${btn.dataset.docVer}`, 'POST', 'Đã khôi phục'));
+  });
+  wrap.querySelectorAll<HTMLButtonElement>('[data-trash-purge]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!confirm(`Xoá hẳn “${btn.dataset.docName}”? Không khôi phục lại được.`)) return;
+      act(btn, `/documents/${encodeURIComponent(btn.dataset.trashPurge!)}?purge=true&version=${btn.dataset.docVer}`, 'DELETE', 'Đã xoá hẳn');
+    });
+  });
+}
+
 function renderDocumentsList() {
   const wrap = $('docs-list');
   $('known-banks').innerHTML = Array.from(new Set(docsCache.map((d) => d.bank_id))).map((b) => `<option value="${esc(b)}"></option>`).join('');
-  $('docs-source-filter').hidden = !docsCache.some((d) => d.source === 'web');
+  $('docs-source-filter').hidden = !trashCache.length && !docsCache.some((d) => d.source === 'web');
   if ($('docs-source-filter').hidden) docsSource = '';
   document.querySelectorAll<HTMLElement>('[data-docs-source]').forEach((chip) => {
     chip.classList.toggle('is-active', chip.dataset.docsSource === docsSource);
   });
+  if (docsSource === 'trash') {
+    renderTrash(wrap);
+    return;
+  }
   const shown = docsCache.filter((d) => !docsSource || (d.source === 'web') === (docsSource === 'web'));
   if (!docsCache.length) {
     wrap.innerHTML = `
@@ -1876,10 +1945,10 @@ function renderDocumentsList() {
     btn.addEventListener('click', async () => {
       closeAllDocMenus();
       const name = btn.dataset.docName!;
-      if (!confirm(`Xoá tài liệu “${name}” cùng toàn bộ dữ liệu chỉ mục?`)) return;
+      if (!confirm(`Chuyển tài liệu “${name}” vào thùng rác?`)) return;
       try {
         await apiFetch(`/documents/${encodeURIComponent(btn.dataset.docDelete!)}`, { method: 'DELETE' });
-        toast(`Đã xoá “${name}”`, 'ok');
+        toast(`Đã chuyển “${name}” vào thùng rác`, 'ok');
         await loadDocuments();
       } catch (err: any) {
         toast(`Không thể xoá: ${err.message}`, 'err');
@@ -2108,6 +2177,7 @@ async function openReprocessModal(docId: string, version: string, filename: stri
   $('reprocess-doc-name').textContent = `Tài liệu: ${filename}`;
   $select('rp-parser').value = def.parser;
   $select('rp-chunker').value = def.chunker;
+  $select('rp-size-unit').value = def.size_unit;
   $input('rp-size').value = String(def.chunk_size);
   $input('rp-overlap').value = String(def.overlap);
   $('reprocess-modal').hidden = false;
@@ -2619,6 +2689,22 @@ async function loadStorageStatus() {
   } catch (err: any) {
     el.textContent = `Không thể đọc trạng thái kho: ${err.message}`;
   }
+  try {
+    const u = await apiFetch('/storage/usage');
+    const line = (g: any) => `${formatBytes(g.bytes)} · ${g.documents} tài liệu · ${g.chunks} đoạn`;
+    const limit = u.limits.max_storage_bytes;
+    const sources: Record<string, string> = { upload: 'Tải lên', web: 'Từ web' };
+    const rows = [
+      `<strong>Đang dùng ${esc(line(u))}</strong>${limit ? ` (hạn mức ${esc(formatBytes(limit))})` : ''}`,
+      u.trash.documents ? `Thùng rác: ${esc(formatBytes(u.trash.bytes))} · ${u.trash.documents} tài liệu` : '',
+      ...(u.banks.length > 1 ? u.banks.map((g: any) => `Bank ${esc(g.bank_id)}: ${esc(line(g))}`) : []),
+      ...(u.sources.length > 1 ? u.sources.map((g: any) => `${esc(sources[g.source] || g.source)}: ${esc(line(g))}`) : []),
+      ...(u.types.length > 1 ? u.types.map((g: any) => `${esc(g.mime_type)}: ${esc(line(g))}`) : []),
+    ];
+    $('storage-usage').innerHTML = rows.filter(Boolean).join('<br />');
+  } catch (err: any) {
+    $('storage-usage').textContent = `Không thể đọc dung lượng: ${err.message}`;
+  }
 }
 
 // ==================== DEV MODE SCREENS ====================
@@ -2993,8 +3079,9 @@ $('reprocess-form').addEventListener('submit', async (ev) => {
   const cfg = {
     parser: $select('rp-parser').value,
     chunker: $select('rp-chunker').value,
-    chunk_size: Number($input('rp-size').value || 1200),
-    overlap: Number($input('rp-overlap').value || 150),
+    size_unit: $select('rp-size-unit').value,
+    chunk_size: Number($input('rp-size').value),
+    overlap: Number($input('rp-overlap').value),
   };
   const target = reprocessTarget;
   closeReprocessModal();
@@ -3149,6 +3236,14 @@ $('emb-settings-form').addEventListener('submit', async (ev) => {
   }
 });
 
+const DEFAULT_SIZES: Record<string, [number, number]> = { tokens: [512, 64], chars: [1200, 150] };
+for (const form of ['feat', 'rp']) {
+  $select(`${form}-size-unit`).addEventListener('change', (ev) => {
+    const [size, overlap] = DEFAULT_SIZES[(ev.target as HTMLSelectElement).value];
+    $input(`${form}-size`).value = String(size);
+    $input(`${form}-overlap`).value = String(overlap);
+  });
+}
 $select('feat-reranker').addEventListener('change', updateFeatureKeyWarning);
 $select('feat-classifier').addEventListener('change', updateFeatureKeyWarning);
 $('btn-storage-check').addEventListener('click', loadStorageStatus);
@@ -3162,6 +3257,7 @@ $('feat-form').addEventListener('submit', async (ev) => {
         .map((el) => [el.dataset.feature!, readFeatureField(el)] as const)
         .filter(([name, value]) => value !== savedFeatures[name])
     );
+    if ('chunk_size' in body || 'overlap' in body) body.size_unit = $select('feat-size-unit').value;
     showFeatureSettings(
       await apiFetch('/settings/features', {
         method: 'PUT',

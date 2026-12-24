@@ -113,6 +113,8 @@ def test_document_quota_counts_documents_not_versions(app):
     assert upload(app, "a.txt", b"two", document_id="7b1c3a52-7f0e-4a53-9d53-6d6f5d1c9b11").status_code == 429
     assert upload(app, "a.txt", b"one").status_code == 201  # already stored
     app.delete(f"/documents/{doc['id']}")
+    assert upload(app, "b.txt", b"new").status_code == 429  # the trash still counts
+    app.delete(f"/documents/{doc['id']}", params={"purge": True})
 
     family = {"document_id": "7b1c3a52-7f0e-4a53-9d53-6d6f5d1c9b11"}
     assert upload(app, "a.txt", b"v1", **family).status_code == 201

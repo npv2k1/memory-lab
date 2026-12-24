@@ -1,13 +1,18 @@
 from datetime import datetime, timezone
 from typing import Any, Literal
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, model_validator
+
+
+def utc_iso(moment: datetime) -> str:
+    return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return utc_iso(datetime.now(timezone.utc))
 
 
 DocumentSource = Literal["upload", "mcp", "connector", "generated", "web"]
+DocumentStatus = Literal["active", "trashed"]
 
 
 class Block(BaseModel):
@@ -45,6 +50,8 @@ class Document(BaseModel):
     tags: list[str] = Field(default_factory=list)
     created_by: str | None = None
     created_at: str | None = None
+    status: DocumentStatus = "active"
+    purge_after: str | None = None  # when a trashed document is deleted for good
     # Pages fetched from the web
     source_uri: str | None = None
     source_id: str | None = None
@@ -71,7 +78,7 @@ class Chunk(BaseModel):
     chunk_index: int | None = None
     chunk_count: int | None = None
     text_sha256: str | None = None
-    token_count: int | None = None  # estimate: characters / 4
+    token_count: int | None = None  # characters / 4 without tiktoken
     char_start: int | None = None  # offsets into the normalized text (blocks joined by a blank line)
     char_end: int | None = None
     page_start: int | None = None
@@ -93,6 +100,8 @@ class Chunk(BaseModel):
     parser_version: str = ""
     chunker: str = ""
     embedding_model: str = ""
+    # Kept up to date in the indexes only; run artifacts keep the value from when they were made.
+    doc_status: DocumentStatus = "active"
 
     @property
     def source_url(self) -> str:
@@ -104,15 +113,44 @@ ParserName = Literal["auto", "docling", "text"]
 ChunkerName = Literal["auto", "fixed", "hybrid", "heading", "code"]
 
 
+SizeUnit = Literal["chars", "tokens"]
+SIZE_FIELDS = ("size_unit", "chunk_size", "overlap")
+DEFAULT_SIZES: dict[str, dict[str, Any]] = {
+    "tokens": {"size_unit": "tokens", "chunk_size": 512, "overlap": 64},
+    "chars": {"size_unit": "chars", "chunk_size": 1200, "overlap": 150},
+}
+
+
+def resolve_sizes(given: dict[str, Any], base: dict[str, Any] = DEFAULT_SIZES["tokens"]) -> dict[str, Any]:
+    """The three size fields: those in ``given`` over ``base``.
+
+    A size without a unit is in characters, the only unit there was before ``size_unit``. Sizes of
+    ``base`` in another unit are not used.
+    """
+    sizes = {name: given[name] for name in SIZE_FIELDS if name in given}
+    if not sizes:
+        return {name: base[name] for name in SIZE_FIELDS}
+    unit = sizes.setdefault("size_unit", "chars")
+    defaults = base if base["size_unit"] == unit else DEFAULT_SIZES.get(unit, base)
+    return {**{name: defaults[name] for name in SIZE_FIELDS}, **sizes}
+
+
 class PipelineConfig(BaseModel):
     """``auto`` is resolved from the file type before the run id is computed."""
 
     parser: ParserName = "docling"
     chunker: ChunkerName = "fixed"
-    chunk_size: int = Field(default=1200, ge=100, le=10000)
-    overlap: int = Field(default=150, ge=0)
+    size_unit: SizeUnit = "tokens"
+    chunk_size: int = Field(default=512, ge=100, le=10000)
+    overlap: int = Field(default=64, ge=0)
     enrich: bool = True
     contextual_header: bool = False
+
+    @model_validator(mode="after")
+    def _fill_sizes(self) -> "PipelineConfig":
+        # Not marked as set, so ``exclude_unset`` still returns what the caller sent.
+        self.__dict__.update(resolve_sizes(self.model_dump(include=self.model_fields_set)))
+        return self
 
 
 class Evidence(BaseModel):

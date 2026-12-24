@@ -58,6 +58,7 @@ class TenantContextRegistry:
         self.default_services = default_services
         self._get_tenant = get_tenant  # row with the quotas
         default_services.store.limits = partial(get_tenant, settings.default_tenant_id)
+        default_services.pipeline.trash_days = settings.document_trash_days
         self.max_cached_tenants = max_cached_tenants
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, TenantServices] = OrderedDict()
@@ -94,6 +95,7 @@ class TenantContextRegistry:
             pipeline = DocumentPipeline(
                 store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph
             )
+            pipeline.trash_days = self.settings.document_trash_days
             memory = MemoryService(
                 store,
                 emb,

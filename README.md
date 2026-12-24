@@ -95,10 +95,12 @@ uv run --no-sync pytest
 ### Documents, Pipeline & Retrieval (Phase 1, 3, 4)
 
 - `POST /documents` multipart `file` (PDF, DOCX, MD, TXT, HTML, mã nguồn py/js/jsx/ts/tsx/go/rs/java); optional `document_id` UUID, `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên. Vượt hạn mức của tenant (`max_documents` tính theo tài liệu, không theo version; `max_storage_bytes` mặc định 10 GB) thì trả `429`; nạp trang web cũng tính vào hạn mức này.
-- `GET /documents` danh sách các document version.
-- `DELETE /documents/{id}?version=...` xóa tài liệu (hoặc 1 version cụ thể), các run liên quan và dọn sạch Qdrant + BM25.
+- `GET /documents` danh sách các document version; `?status=trashed` xem thùng rác.
+- `DELETE /documents/{id}?version=...` chuyển tài liệu (hoặc 1 version) vào thùng rác: ẩn khỏi tìm kiếm và danh sách, tự xoá hẳn sau `DOCUMENT_TRASH_DAYS` ngày (mặc định 30). `?purge=true` xoá hẳn ngay cùng các run, Qdrant, BM25 và file gốc. Tài liệu trong thùng rác vẫn tính vào hạn mức.
+- `POST /documents/{id}/restore?version=...` lấy lại từ thùng rác. Tải lên lại đúng file đó, hoặc nguồn web tải lại trang đó, cũng khôi phục.
+- `GET /storage/usage` dung lượng, số tài liệu và số đoạn của tenant, chia theo bank, loại tệp và nguồn.
 - `GET /documents/{id}/versions/{version}/source` mở file gốc: PDF và văn bản xem ngay trong trình duyệt (`#page=N` nhảy tới trang), HTML và loại khác thì tải xuống; `?download=true` luôn tải xuống; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
-- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","chunk_size":1200,"overlap":150,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
+- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","size_unit":"tokens|chars","chunk_size":512,"overlap":64,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; gửi `chunk_size` hoặc `overlap` mà không có `size_unit` thì tính theo ký tự như trước; đoạn không đổi so với lần xử lý gần nhất của tài liệu thì dùng lại vector (`reused_vectors` trong manifest); hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `POST /sources/web` JSON `{"url","max_depth":0,"max_pages":20,"refresh_interval_hours":null,"bank_id","tags"}` nạp một trang web, trả `202 {source, job}`; tải trang chạy trong worker. Gửi lại cùng URL và bank thì cập nhật tuỳ chọn và tải lại.
 - `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
@@ -120,10 +122,15 @@ UI: **Cài đặt → Tìm kiếm, ký ức & xử lý tài liệu**. API:
 | `search_mode` | `hybrid`, `dense`, `sparse`, `graph` | `DEFAULT_SEARCH_MODE` |
 | `memory_strategy` | `hybrid`, `zero_token`, `graph`, `vector` | `DEFAULT_MEMORY_STRATEGY` |
 | `rerank_top_n`, `mmr_lambda` | số; `mmr_lambda=null` là tắt | `RERANK_TOP_N`, `MMR_LAMBDA` |
-| `parser`, `chunker`, `chunk_size`, `overlap` | dùng cho lần xử lý tài liệu tiếp theo | `DEFAULT_PARSER`, `DEFAULT_CHUNKER`, `DEFAULT_CHUNK_SIZE`, `DEFAULT_CHUNK_OVERLAP` |
+| `parser`, `chunker` | dùng cho lần xử lý tài liệu tiếp theo | `DEFAULT_PARSER`, `DEFAULT_CHUNKER` |
+| `size_unit`, `chunk_size`, `overlap` | `tokens` (512/64) hoặc `chars` (1200/150); đếm token bằng tiktoken nếu cài `memory-lab[tokens]`, không thì 4 ký tự là 1 token | `DEFAULT_SIZE_UNIT`, `DEFAULT_CHUNK_SIZE`, `DEFAULT_CHUNK_OVERLAP` |
 | `contextual_header`, `enrich` | `true`, `false` | `CONTEXTUAL_HEADER`, `ENRICH_DOCUMENTS` |
 
 Tham số gửi thẳng trong một request luôn thắng cài đặt đã lưu. MCP server chạy qua stdio chỉ đọc cài đặt đã lưu lúc khởi động.
+
+### Bảo trì hằng ngày
+
+Worker (hoặc API khi không có worker) mỗi ngày một lần cho từng tenant: xoá hẳn tài liệu hết hạn trong thùng rác, xoá file gốc mồ côi quá 24 giờ, và tìm tài liệu mất file gốc. Kết quả ở `{DATA_DIR}/maintenance/report.json`; `GET /ready` trả `missing_originals` và `degraded` khi có tài liệu mất file.
 
 ### Kho S3 cho file gốc
 

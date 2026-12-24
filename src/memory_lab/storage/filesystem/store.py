@@ -8,14 +8,16 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 from uuid import uuid4
-from memory_lab.core.models import Document, DocumentSource, utc_now_iso
+from memory_lab.core.models import Document, DocumentSource, DocumentStatus, utc_now_iso
 from memory_lab.storage.blob.documents import DocumentBlobs
 from memory_lab.storage.filesystem.mime import SUPPORTED_SUFFIXES, sniff_mime
 
 CACHE_DIR = "cache/blobs"
 CHUNK_BYTES = 1024 * 1024
+ORPHAN_MIN_AGE_S = 24 * 3600
+TRASH_COUNTS = " (documents in the trash count until they are purged)"
 CACHE_MIN_AGE_S = 600  # a file used this recently may still be open in a parser
 
 
@@ -130,8 +132,8 @@ class FileStore:
             return doc
 
     def usage(self) -> tuple[set[str], dict[str, int]]:
-        """(document ids, size of every stored original); in S3 equal files share one object."""
-        docs = [Document.model_validate(row) for row in self.documents()]
+        """(document ids, size of every stored original), trash included; in S3 equal files share one object."""
+        docs = [Document.model_validate(row) for row in self.documents("all")]
         sizes = {doc.storage_key or f"{doc.id}/{doc.version}": self.raw_info(doc)[0] for doc in docs}
         return {doc.id for doc in docs}, sizes
 
@@ -141,10 +143,10 @@ class FileStore:
             return
         ids, sizes = self.usage()
         if doc.id not in ids and len(ids) >= int(limits["max_documents"]):
-            raise QuotaExceeded("Tenant max_documents quota reached")
+            raise QuotaExceeded(f"Tenant max_documents quota reached{TRASH_COUNTS}")
         stored = self.blobs is not None and self.blobs.blob_key(doc.content_hash) in sizes
         if not stored and sum(sizes.values()) + (doc.size_bytes or 0) > int(limits["max_storage_bytes"]):
-            raise QuotaExceeded("Tenant max_storage_bytes quota reached")
+            raise QuotaExceeded(f"Tenant max_storage_bytes quota reached{TRASH_COUNTS}")
 
     def store_original(self, doc: Document, content: BinaryIO) -> Document:
         """Upload to the object store, then commit metadata. A failure leaves no visible document."""
@@ -218,7 +220,7 @@ class FileStore:
                 self.blobs.delete_prefix(self.blobs.version_prefix(document))
                 shared = any(
                     d["content_hash"] == document.content_hash and d.get("storage_key") and d["id"] != document.id
-                    for d in self.documents()
+                    for d in self.documents("all")
                 )
                 if not shared:
                     self.blobs.store.delete(document.storage_key)
@@ -226,5 +228,45 @@ class FileStore:
                         cached.unlink(missing_ok=True)
             shutil.rmtree(self.path(f"documents/{document.id}/{document.version}"), ignore_errors=True)
 
-    def documents(self) -> list[dict]:
-        return [json.loads(p.read_text()) for p in sorted(self.root.glob("documents/*/*/metadata.json"))]
+    def documents(self, status: DocumentStatus | Literal["all"] = "active") -> list[dict]:
+        rows = (json.loads(p.read_text()) for p in sorted(self.root.glob("documents/*/*/metadata.json")))
+        return [row for row in rows if status in ("all", row.get("status", "active"))]
+
+    def trashed(self) -> set[tuple[str, str]]:
+        return {(row["id"], row["version"]) for row in self.documents("trashed")}
+
+    def collect_garbage(self, min_age_s: float = ORPHAN_MIN_AGE_S) -> dict[str, Any]:
+        """Delete originals no document refers to, and list documents whose original is gone.
+
+        An upload stores the file before its metadata, so only files older than ``min_age_s`` go.
+        """
+        cutoff = time.time() - min_age_s
+        docs = [Document.model_validate(row) for row in self.documents("all")]
+        stored: set[str] = set()
+        removed = 0
+        if self.blobs:
+            originals = self.blobs.originals()
+            stored = set(originals)
+            # The bucket's own metadata decides, so an empty DATA_DIR never empties the bucket.
+            for key in stored - self.blobs.referenced():
+                if originals[key].timestamp() > cutoff:
+                    continue
+                sha256 = key.rsplit("/", 1)[-1]
+                with self.lock(f"blob_{sha256}"):  # same lock as store_original
+                    if not any(d["content_hash"] == sha256 for d in self.documents("all")):
+                        self.blobs.store.delete(key)
+                        removed += 1
+        for path in self.root.glob("documents/*/*"):
+            if path.is_dir() and not (path / "metadata.json").exists() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+
+        def gone(doc: Document) -> bool:
+            if self._local_raw_path(doc).exists() or doc.storage_key in stored:
+                return False
+            if doc.storage_key and self.blobs and self.blobs.store.head(doc.storage_key) is not None:
+                return False  # uploaded after the listing
+            return self.path(f"documents/{doc.id}/{doc.version}/metadata.json").exists()
+
+        missing = [{"document_id": d.id, "version": d.version, "filename": d.filename} for d in docs if gone(d)]
+        return {"orphans_removed": removed, "missing": missing}

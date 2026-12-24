@@ -28,7 +28,7 @@ def migrate_blobs(settings: Settings, blob_store: BlobStore, *, delete_local: bo
     counts = {"migrated": 0, "skipped": 0, "failed": 0}
     for tenant_id in tenants:
         store = _open_store(settings, blob_store, tenant_id)
-        for row in store.documents():
+        for row in store.documents("all"):
             doc = Document.model_validate(row)
             path = store.raw_path(doc) if doc.storage_key is None else None
             if path is None:

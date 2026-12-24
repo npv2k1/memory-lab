@@ -1,12 +1,14 @@
 import json
 import logging
 import shutil
+from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 from memory_lab.observability import action_log
 from memory_lab.core.contracts import DocumentGraph, EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import (
     Chunk,
     Document,
+    DocumentStatus,
     EnrichmentArtifact,
     Evidence,
     PipelineConfig,
@@ -15,10 +17,12 @@ from memory_lab.core.models import (
     RerankMode,
     SearchMode,
     VersionScope,
+    utc_iso,
     utc_now_iso,
 )
 from memory_lab.documents.chunkers.metadata import annotate_chunks
 from memory_lab.documents.chunkers.service import ChunkingService, resolve_auto
+from memory_lab.documents.chunkers.sizes import tokenizer_name
 from memory_lab.documents.enrichment.extractor import normalize_name
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
@@ -81,6 +85,7 @@ class DocumentPipeline:
         self.indexing = indexing or IndexingService(store, embedding)
         self.sparse_index = sparse_index or BM25Index(store)
         self.graph: DocumentGraph = graph or FileGraphStore(store)
+        self.trash_days = 30
 
     def configure_embedding(self, embedding: EmbeddingProvider, embedding_identity: str) -> None:
         """Hot-swap the active embedding provider and namespace without restarting."""
@@ -93,6 +98,8 @@ class DocumentPipeline:
         if config.overlap >= config.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
         doc = self.store.document(identity, document_version)
+        if doc.status == "trashed":
+            raise ValueError("Document is in the trash: restore it first")
         config = resolve_auto(config, doc.filename)
         if config.chunker == "hybrid" and config.parser != "docling":
             raise ValueError("Hybrid chunking requires Docling")
@@ -103,6 +110,8 @@ class DocumentPipeline:
             "pipeline_revision": self.revision,
             "parser_version": parser_version,
         }
+        if config.size_unit == "tokens":
+            spec["tokenizer"] = tokenizer_name()  # another tokenizer cuts elsewhere
         run_id = digest(json.dumps([identity, doc.version, spec], sort_keys=True).encode())
         return doc, config, spec, run_id
 
@@ -190,10 +199,14 @@ class DocumentPipeline:
             try:
                 chunks, enrichment_summary = self._artifacts(doc, config, prefix, run_id, manifest)
                 self._persist_progress(prefix, manifest, stage="index", progress=88, stage_status="running")
-                self.indexing.index(
-                    chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header
+                latest = self.latest_runs()
+                manifest["reused_vectors"] = self.indexing.index(
+                    chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header,
+                    previous_run=latest.runs.get((doc.id, latest.versions.get(doc.id, ""))),
                 )
                 self.sparse_index.upsert(chunks, self.namespace)
+                if (doc.id, doc.version) in self.store.trashed():  # while this run was working
+                    self._set_index_status(doc, "trashed")
                 if config.enrich:
                     self._update_graph(doc, run_id, chunks, prefix, manifest)
                 completed_at = utc_now_iso()
@@ -387,8 +400,59 @@ class DocumentPipeline:
             shutil.rmtree(run_dir, ignore_errors=True)
         return {"deleted": True, "pipeline_run_id": run_id}
 
+    def _versions(self, identity: str, version: str | None) -> list[Document]:
+        docs = [
+            Document.model_validate_json(path.read_text())
+            for path in self.store.path(f"documents/{identity}").glob("*/metadata.json")
+        ]
+        docs = [doc for doc in docs if version in (None, doc.version)]
+        if not docs:
+            raise FileNotFoundError(f"Document not found: {identity}")
+        return docs
+
+    def _set_index_status(self, doc: Document, status: DocumentStatus) -> None:
+        namespaces = {self.namespace}
+        for path in self.store.path("runs").glob("*/manifest.json"):
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if (manifest.get("document_id"), manifest.get("version")) == (doc.id, doc.version):
+                namespaces.add((manifest.get("config") or {}).get("embedding_namespace") or self.namespace)
+        chunks = {"document_id": doc.id, "version": doc.version}
+        for namespace in namespaces:
+            self.index.set_payload({"doc_status": status}, chunks, namespace)
+            self.sparse_index.set_payload({"doc_status": status}, chunks, namespace)
+
+    def _set_status(self, identity: str, version: str | None, status: DocumentStatus, purge_after: str | None) -> list[str]:
+        """Indexes first, metadata last: after an error the same call can be repeated."""
+        changed = []
+        with self.store.lock(identity):
+            for doc in self._versions(identity, version):
+                if doc.status != status:
+                    self._set_index_status(doc, status)
+                    self.store.save_document(doc.model_copy(update={"status": status, "purge_after": purge_after}))
+                    changed.append(doc.version)
+        return sorted(changed)
+
+    def trash_document(self, identity: str, version: str | None = None) -> dict:
+        """Hide a document (or one version) from search and lists until it is restored or purged."""
+        purge_after = utc_iso(datetime.now(UTC) + timedelta(days=self.trash_days))
+        versions = self._set_status(identity, version, "trashed", purge_after)
+        return {"trashed": True, "document_id": identity, "versions": versions, "purge_after": purge_after}
+
+    def restore_document(self, identity: str, version: str | None = None) -> dict:
+        return {
+            "restored": True, "document_id": identity, "versions": self._set_status(identity, version, "active", None)
+        }
+
+    def purge_expired(self) -> int:
+        """Delete for good what has been in the trash long enough."""
+        now = utc_now_iso()
+        expired = [d for d in self.store.documents("trashed") if (d["purge_after"] or "") <= now]
+        for doc in expired:
+            self.delete_document(doc["id"], doc["version"])
+        return len(expired)
+
     def delete_document(self, identity: str, version: str | None = None) -> dict:
-        """Delete a document (or specific version), its runs, and all indexed Qdrant/BM25 entries."""
+        """Delete a document (or specific version) for good, its runs, and all indexed Qdrant/BM25 entries."""
         doc_root = self.store.path(f"documents/{identity}")
         if not doc_root.exists():
             raise FileNotFoundError(f"Document not found: {identity}")
@@ -482,11 +546,15 @@ class DocumentPipeline:
             newest[(doc_id, ver)] = max(candidate, newest.get((doc_id, ver), candidate))
 
         versions: dict[str, tuple[str, float, str]] = {}
-        for doc_id, ver in newest:
+        for doc_id, ver in list(newest):
             metadata = self.store.path(f"documents/{doc_id}/{ver}/metadata.json")
             try:
+                doc = self.store.document(doc_id, ver)
+                if doc.status == "trashed":
+                    del newest[(doc_id, ver)]
+                    continue
                 # Timestamps have whole seconds, so the file time orders uploads within one second.
-                uploaded = (self.store.document(doc_id, ver).current_since, metadata.stat().st_mtime, ver)
+                uploaded = (doc.current_since, metadata.stat().st_mtime, ver)
             except FileNotFoundError:
                 uploaded = ("", 0.0, ver)
             versions[doc_id] = max(uploaded, versions.get(doc_id, uploaded))

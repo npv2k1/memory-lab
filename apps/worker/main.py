@@ -8,6 +8,7 @@ import threading
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.enterprise import maintenance
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
@@ -65,6 +66,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     registry = TenantContextRegistry(settings, default_services, get_tenant=ent_store.get_tenant)
     queue = JobQueue(ent_store, redis_url=settings.redis_url)
     WebSourceService(queue)  # registers the refresh schedule
+    maintenance.register(queue)
     return queue, registry
 
 

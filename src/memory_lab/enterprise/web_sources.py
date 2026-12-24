@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from memory_lab.core.config import Settings
-from memory_lab.core.models import utc_now_iso
+from memory_lab.core.models import utc_iso, utc_now_iso
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.fetcher import FetchError
 from memory_lab.documents.web.sources import (
@@ -24,10 +24,6 @@ from memory_lab.memory.service import validate_bank_id
 
 logger = logging.getLogger(__name__)
 STALE_JOB_S = 3600  # a running job updates its row after every page; older means its worker died
-
-
-def _iso(moment: datetime) -> str:
-    return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 class WebSourceService:
@@ -88,7 +84,7 @@ class WebSourceService:
             shared = {p.document_id for s in sources.list() for p in s.pages.values()}
             for document_id in {p.document_id for p in source.pages.values()} - shared:
                 try:
-                    pipeline.delete_document(document_id)
+                    pipeline.trash_document(document_id)
                     deleted.append(document_id)
                 except FileNotFoundError:  # already deleted by hand
                     continue
@@ -110,11 +106,11 @@ class WebSourceService:
     @staticmethod
     def _next(source: WebSource) -> str | None:
         hours = source.refresh_interval_hours
-        return _iso(datetime.now(UTC) + timedelta(hours=hours)) if hours else None
+        return utc_iso(datetime.now(UTC) + timedelta(hours=hours)) if hours else None
 
     def _active_job(self, source: WebSource) -> dict[str, Any] | None:
         job = self.queue.store.get_job(source.last_job_id) if source.last_job_id else None
         if job is None or job["status"] not in ("queued", "running"):
             return None
-        stale = _iso(datetime.now(UTC) - timedelta(seconds=STALE_JOB_S))
+        stale = utc_iso(datetime.now(UTC) - timedelta(seconds=STALE_JOB_S))
         return None if job["status"] == "running" and job["updated_at"] < stale else job

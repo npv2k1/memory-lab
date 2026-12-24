@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import datetime
 from typing import Any, BinaryIO, Protocol
 from memory_lab.core.models import (
     Chunk,
@@ -39,7 +40,8 @@ class VectorIndex(Protocol):
     def upsert(self, chunks: list[Chunk], vectors: list[list[float]], namespace: str) -> None: ...
     def search(
         self, vector: list[float], limit: int, namespace: str, filters: dict[str, str] | None = None
-    ) -> list[Evidence]: ...
+    ) -> list[Evidence]: ...  # both indexes leave out chunks whose doc_status is "trashed"
+    def set_payload(self, payload: dict[str, Any], filters: dict[str, str], namespace: str) -> None: ...
 
 
 class SparseIndex(Protocol):
@@ -49,6 +51,7 @@ class SparseIndex(Protocol):
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
     ) -> list[Evidence]: ...
+    def set_payload(self, payload: dict[str, Any], filters: dict[str, str], namespace: str) -> None: ...
 
 
 class GraphStore(Protocol):
@@ -109,5 +112,6 @@ class BlobStore(Protocol):
     def head(self, key: str) -> int | None: ...  # size in bytes, or None when the object is missing
     def delete(self, key: str) -> None: ...
     def list(self, prefix: str) -> list[str]: ...
+    def list_modified(self, prefix: str) -> dict[str, datetime]: ...  # key -> last change
     def presign_get(self, key: str, ttl: int, filename: str | None = None, *, inline: bool = False) -> str: ...
     def check(self) -> None: ...  # raises when the bucket cannot be reached

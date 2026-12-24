@@ -44,7 +44,7 @@ def test_upload_process_retry_search_source(tmp_path):
         run = api.post(url + '/process', json={'parser': 'text'}).json()
         assert run['status'] == 'completed'
         again = api.post(url + '/process', json={'parser': 'text'}).json()
-        times = ('completed_at', 'updated_at')
+        times = ('completed_at', 'updated_at', 'reused_vectors')
         assert {k: v for k, v in again.items() if k not in times} == {k: v for k, v in run.items() if k not in times}
         assert embeddings.calls == 1
         assert parser.calls == 1

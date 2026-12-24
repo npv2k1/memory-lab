@@ -59,7 +59,9 @@ def _matches(payload: dict, field: str, value: str) -> bool:
     return value in actual if isinstance(actual, list) else actual == value
 
 
-def _matches_all(payload: dict, filters: dict[str, str] | None) -> bool:
+def _searchable(payload: dict, filters: dict[str, str] | None) -> bool:
+    if payload.get("doc_status") == "trashed":
+        return False
     return all(_matches(payload, field, value) for field, value in (filters or {}).items() if value)
 
 
@@ -95,7 +97,7 @@ class BM25Index:
         """The indexed chunks among ``chunk_ids`` that match ``filters``, in the given order."""
         entries = self._load(namespace)
         found = (entries[chunk_id] for chunk_id in chunk_ids if chunk_id in entries)
-        return [Chunk.model_validate(p) for p in found if _matches_all(p, filters)]
+        return [Chunk.model_validate(p) for p in found if _searchable(p, filters)]
 
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
@@ -106,7 +108,7 @@ class BM25Index:
 
         filtered_chunks: dict[str, Chunk] = {}
         for chunk_id, payload in entries.items():
-            if not _matches_all(payload, filters):
+            if not _searchable(payload, filters):
                 continue
             filtered_chunks[chunk_id] = Chunk.model_validate(payload)
 
@@ -130,6 +132,15 @@ class BM25Index:
                 )
             )
         return results
+
+    def set_payload(self, payload: dict, filters: dict[str, str], namespace: str) -> None:
+        with self.store.lock(f"bm25_{namespace}"):
+            entries = self._load(namespace)
+            matching = [e for e in entries.values() if all(e.get(k) == v for k, v in filters.items())]
+            for entry in matching:
+                entry.update(payload)
+            if matching:
+                self.store.put(self._key(namespace), entries)
 
     def delete_by_filter(self, filters: dict[str, str], namespace: str) -> int:
         active = {k: v for k, v in filters.items() if v}

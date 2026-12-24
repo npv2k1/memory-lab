@@ -6,6 +6,7 @@ from typing import Any, Literal
 from memory_lab.core.models import (
     Chunk,
     Document,
+    DocumentStatus,
     EnrichmentArtifact,
     MemoryStrategyName,
     NormalizedDocument,
@@ -47,11 +48,14 @@ class KnowledgeService:
         return docs
 
     def _all_run_manifests(self) -> list[tuple[dict[str, Any], float]]:
+        """Every run except those of documents in the trash."""
         runs: list[tuple[dict[str, Any], float]] = []
+        trashed = self.store.trashed()
         for path in sorted(self.store.root.glob("runs/*/manifest.json")):
             try:
                 manifest = self.store.get(str(path.relative_to(self.store.root)))
-                runs.append((manifest, path.stat().st_mtime))
+                if (manifest.get("document_id"), manifest.get("version")) not in trashed:
+                    runs.append((manifest, path.stat().st_mtime))
             except Exception:
                 continue
         return runs
@@ -100,7 +104,7 @@ class KnowledgeService:
         artifacts: list[EnrichmentArtifact] = []
         for path in sorted(self.store.root.glob("runs/*/enriched.json")):
             run_id = path.parent.name
-            if latest_only and active_ids and run_id not in active_ids:
+            if latest_only and run_id not in active_ids:
                 continue
             try:
                 artifacts.append(
@@ -116,7 +120,7 @@ class KnowledgeService:
         seen: set[str] = set()
         for path in sorted(self.store.root.glob("runs/*/chunks.json")):
             run_id = path.parent.name
-            if latest_only and active_ids and run_id not in active_ids:
+            if latest_only and run_id not in active_ids:
                 continue
             try:
                 rows = self.store.get(str(path.relative_to(self.store.root)))
@@ -149,11 +153,47 @@ class KnowledgeService:
         except Exception:
             return {}
 
-    def documents_with_status(self) -> list[dict[str, Any]]:
+    def storage_usage(self) -> dict[str, Any]:
+        """Bytes, documents and searchable chunks, in total and by bank, type and source.
+
+        Trashed documents still take space, so every number of bytes and documents includes them.
+        """
+        runs = self._latest_run_by_doc()
+        rows = []
+        for raw in self.store.documents("all"):
+            doc = Document.model_validate(raw)
+            run = runs.get((doc.id, doc.version), {})
+            chunks = run.get("chunk_count", 0) if run.get("status") == "completed" else 0
+            key = doc.storage_key or f"{doc.id}/{doc.version}"  # equal files in S3 are stored once
+            rows.append((doc, key, self.store.raw_info(doc)[0], chunks))
+
+        def total(selected: list) -> dict[str, int]:
+            return {
+                "bytes": sum({key: size for _doc, key, size, _chunks in selected}.values()),
+                "documents": len({doc.id for doc, *_rest in selected}),
+                "chunks": sum(chunks for *_rest, chunks in selected),
+            }
+
+        def by(field: str) -> list[dict[str, Any]]:
+            groups: dict[str, list] = {}
+            for row in rows:
+                groups.setdefault(getattr(row[0], field) or "unknown", []).append(row)
+            return sorted(({field: name, **total(group)} for name, group in groups.items()), key=lambda g: -g["bytes"])
+
+        trash = total([row for row in rows if row[0].status == "trashed"])
+        return {
+            **total(rows),
+            "trash": {"bytes": trash["bytes"], "documents": trash["documents"]},
+            "banks": by("bank_id"),
+            "types": by("mime_type"),
+            "sources": by("source"),
+        }
+
+    def documents_with_status(self, status: DocumentStatus = "active") -> list[dict[str, Any]]:
         """Return all stored documents enriched with their latest pipeline run status, size, and extension."""
         latest_runs = self._latest_run_by_doc()
         enriched: list[dict[str, Any]] = []
-        for raw in self.store.documents():
+        for raw in self.store.documents(status):
             doc = Document.model_validate(raw)
             size_bytes, mtime = self.store.raw_info(doc)
             ext = Path(doc.filename).suffix.lstrip(".").lower() or "txt"
@@ -190,6 +230,8 @@ class KnowledgeService:
     def document_detail(self, identity: str, version: str) -> dict[str, Any]:
         """Build a clean human-readable document reading view (TOC, formatted chunks, top entities, main topics)."""
         doc = self.store.document(identity, version)
+        if doc.status == "trashed":
+            raise FileNotFoundError(f"Document is in the trash: {identity}")
         latest_runs = self._latest_run_by_doc()
         run = latest_runs.get((doc.id, doc.version))
 

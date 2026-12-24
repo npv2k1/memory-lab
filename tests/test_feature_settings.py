@@ -96,7 +96,7 @@ def test_invalid_combination_has_a_readable_error(tmp_path, qdrant):
 
 
 def test_saved_values_that_clash_with_new_defaults_do_not_break_the_api(tmp_path, qdrant):
-    make_api(tmp_path, qdrant).put("/settings/features", json={"overlap": 600})
-    api = make_api(tmp_path, qdrant, default_chunk_size=500)
-    assert api.get("/settings/features").json()["settings"]["overlap"] == 150
+    make_api(tmp_path, qdrant).put("/settings/features", json={"chunker": "hybrid"})
+    api = make_api(tmp_path, qdrant, default_parser="text")
+    assert api.get("/settings/features").json()["settings"]["chunker"] == "auto"
     assert api.delete("/settings/features").status_code == 200
