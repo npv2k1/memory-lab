@@ -55,7 +55,7 @@ from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded
-from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
+from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
 
@@ -131,20 +131,9 @@ def create_app(
             tenant_id=settings.default_tenant_id,
         )
 
+    graph = build_graph_store(settings, store, settings.default_tenant_id)
+    pipeline.graph = graph
     if memory is None:
-        file_graph = FileGraphStore(store)
-        graph = (
-            Neo4jGraphStore(
-                settings.neo4j_url,
-                settings.neo4j_user,
-                settings.neo4j_password,
-                settings.neo4j_database,
-                mirror=file_graph,
-                tenant_id=settings.default_tenant_id,
-            )
-            if settings.neo4j_url
-            else file_graph
-        )
         memory = MemoryService(
             store,
             pipeline.embedding,

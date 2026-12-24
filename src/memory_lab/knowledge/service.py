@@ -722,6 +722,14 @@ class KnowledgeService:
             "top_entities": top_entities,
         }
 
+    def _chunks_about(self, entity: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Document passages that mention the entity, ready to cite."""
+        fields = {"id", "document_id", "version", "filename", "title", "page_start", "text"}
+        return [
+            {**hit.chunk.model_dump(include=fields), "source_url": hit.source_url, "origin_url": hit.origin_url}
+            for hit in self.pipeline.search(entity, limit, mode="graph")
+        ]
+
     def graph(
         self,
         *,
@@ -786,6 +794,7 @@ class KnowledgeService:
 
         return {
             "focus_entity": normalize_name(entity) if entity else None,
+            "chunks": self._chunks_about(entity) if entity and entity.strip() and source != "memory" else [],
             "source_filter": source,
             "nodes": out_nodes,
             "edges": filtered_edges,
