@@ -69,8 +69,8 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
         atlas=EmbeddingAtlasService(store, memory),
         mcp=MCPServer(memory, pipeline, knowledge),
     )
-    registry = TenantContextRegistry(settings, default_services)
     ent_store = EnterpriseStore(settings.data_dir, settings.database_url)
+    registry = TenantContextRegistry(settings, default_services, get_tenant=ent_store.get_tenant)
     queue = JobQueue(ent_store, redis_url=settings.redis_url)
     WebSourceService(queue)  # registers the refresh schedule
     return queue, registry

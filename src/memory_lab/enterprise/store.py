@@ -22,6 +22,7 @@ SCHEMA_SQL = [
         plan TEXT NOT NULL DEFAULT 'enterprise',
         max_documents INTEGER NOT NULL DEFAULT 10000,
         max_memories INTEGER NOT NULL DEFAULT 100000,
+        max_storage_bytes BIGINT NOT NULL DEFAULT 10737418240,
         rate_limit_rpm INTEGER NOT NULL DEFAULT 600,
         status TEXT NOT NULL DEFAULT 'active',
         created_at TEXT NOT NULL
@@ -69,6 +70,9 @@ SCHEMA_SQL = [
     )
     """,
 ]
+
+
+DEFAULT_MAX_STORAGE_BYTES = 10 * 1024**3
 
 
 class EnterpriseStore:
@@ -155,6 +159,18 @@ class EnterpriseStore:
         with self._conn() as conn:
             for ddl in SCHEMA_SQL:
                 self._execute(conn, ddl)
+        self._add_storage_quota()
+
+    def _add_storage_quota(self) -> None:
+        """Databases created before #34 have no max_storage_bytes column."""
+        column = f"max_storage_bytes BIGINT NOT NULL DEFAULT {DEFAULT_MAX_STORAGE_BYTES}"
+        with self._conn() as conn:
+            if self._pg:
+                self._execute(conn, f"ALTER TABLE tenants ADD COLUMN IF NOT EXISTS {column}")
+                return
+            conn.execute("BEGIN IMMEDIATE")  # the API and a worker can start together
+            if "max_storage_bytes" not in {row["name"] for row in self._fetchall(conn, "PRAGMA table_info(tenants)")}:
+                self._execute(conn, f"ALTER TABLE tenants ADD COLUMN {column}")
 
     # --- Tenants ---
 
@@ -166,6 +182,7 @@ class EnterpriseStore:
         plan: str = "enterprise",
         max_documents: int = 10000,
         max_memories: int = 100000,
+        max_storage_bytes: int = DEFAULT_MAX_STORAGE_BYTES,
         rate_limit_rpm: int = 600,
     ) -> dict[str, Any]:
         safe_id = tenant_id.strip().lower()
@@ -178,15 +195,25 @@ class EnterpriseStore:
             now = utc_now_iso()
             self._execute(
                 conn,
-                "INSERT INTO tenants (id, name, plan, max_documents, max_memories, rate_limit_rpm, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
-                (safe_id, name, plan, max_documents, max_memories, rate_limit_rpm, now),
+                "INSERT INTO tenants (id, name, plan, max_documents, max_memories, max_storage_bytes, rate_limit_rpm, "
+                "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+                (safe_id, name, plan, max_documents, max_memories, max_storage_bytes, rate_limit_rpm, now),
             )
             return self._fetchone(conn, "SELECT * FROM tenants WHERE id = ?", (safe_id,)) or {}
 
     def get_tenant(self, tenant_id: str) -> dict[str, Any] | None:
         with self._conn() as conn:
             return self._fetchone(conn, "SELECT * FROM tenants WHERE id = ?", (tenant_id,))
+
+    def update_tenant_limits(self, tenant_id: str, limits: dict[str, int]) -> dict[str, Any]:
+        allowed = {"max_documents", "max_memories", "max_storage_bytes", "rate_limit_rpm"}
+        with self._conn() as conn:
+            for column in sorted(allowed & limits.keys()):
+                self._execute(conn, f"UPDATE tenants SET {column} = ? WHERE id = ?", (limits[column], tenant_id))
+        tenant = self.get_tenant(tenant_id)
+        if tenant is None:
+            raise FileNotFoundError(f"Tenant not found: {tenant_id}")
+        return tenant
 
     def list_tenants(self) -> list[dict[str, Any]]:
         with self._conn() as conn:

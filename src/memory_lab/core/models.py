@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 
 def utc_now_iso() -> str:
@@ -121,6 +121,12 @@ class Evidence(BaseModel):
     source_url: str
     score_breakdown: dict[str, float] = Field(default_factory=dict)
     low_confidence: bool = False
+
+    @computed_field
+    @property
+    def origin_url(self) -> str | None:
+        """Address of the page a web document was read from."""
+        return self.chunk.source_uri
 
 
 # --- Phase 3: Non-generative Enrichment & Temporal Models ---

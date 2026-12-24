@@ -10,6 +10,8 @@ import hashlib
 import hmac
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
+from io import BytesIO
+from typing import BinaryIO
 from urllib.parse import quote
 
 import httpx
@@ -142,8 +144,14 @@ class S3BlobStore:
     # --- objects ----------------------------------------------------------------------------
 
     def put(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
-        if len(data) <= self.part_size:
-            self._request("PUT", key, data=data, content_type=content_type)
+        self.put_stream(key, BytesIO(data), len(data), content_type)
+
+    def put_stream(
+        self, key: str, stream: BinaryIO, size: int, content_type: str = "application/octet-stream"
+    ) -> None:
+        """Upload ``size`` bytes, holding at most one part in memory."""
+        if size <= self.part_size:
+            self._request("PUT", key, data=stream.read(size), content_type=content_type)
             return
         created = self._request("POST", key, params={"uploads": ""}, content_type=content_type)
         upload_id = "".join(_xml_values(created.content, "UploadId")[:1])
@@ -151,10 +159,10 @@ class S3BlobStore:
             raise BlobStoreError("s3 POST: multipart upload has no UploadId")
         try:
             parts = []
-            for number, offset in enumerate(range(0, len(data), self.part_size), start=1):
+            for number, offset in enumerate(range(0, size, self.part_size), start=1):
                 part = self._request(
                     "PUT", key, params={"partNumber": str(number), "uploadId": upload_id},
-                    data=data[offset:offset + self.part_size],
+                    data=stream.read(min(self.part_size, size - offset)),
                 )
                 parts.append(
                     f"<Part><PartNumber>{number}</PartNumber><ETag>{part.headers.get('etag', '')}</ETag></Part>"
@@ -195,7 +203,7 @@ class S3BlobStore:
                 return keys
             params["continuation-token"] = token
 
-    def presign_get(self, key: str, ttl: int, filename: str | None = None) -> str:
+    def presign_get(self, key: str, ttl: int, filename: str | None = None, *, inline: bool = False) -> str:
         now = datetime.now(UTC)
         url = self._object_url(self.public_endpoint_url, key)
         params = {
@@ -206,7 +214,8 @@ class S3BlobStore:
             "X-Amz-SignedHeaders": "host",
         }
         if filename:
-            params["response-content-disposition"] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+            kind = "inline" if inline else "attachment"
+            params["response-content-disposition"] = f"{kind}; filename*=UTF-8''{quote(filename, safe='')}"
         query = _query_string(params)
         canonical = "\n".join(
             ["GET", url.raw_path.decode(), query, f"host:{url.netloc.decode()}", "", "host", "UNSIGNED-PAYLOAD"]

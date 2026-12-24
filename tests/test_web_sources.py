@@ -494,6 +494,18 @@ def test_mcp_ingest_url(app):
     assert rpc("tools/call", name="document_ingest_url", arguments={"url": "http://127.0.0.1/"})["isError"] is True
 
 
+def test_quota_stops_a_crawl_and_pages_cite_their_address(app):
+    app.app.state.enterprise_store.update_tenant_limits("default", {"max_documents": 1})
+    use(app, Site({"https://example.com/": html("Home", links=["/a"]), "https://example.com/a": html("A")}))
+    source_id, job = crawl(app, max_depth=1)
+    assert job["status"] == "failed" and "max_documents" in job["error"]
+    source = app.get(f"/sources/{source_id}").json()
+    assert source["status"] == "failed" and list(source["pages"]) == ["https://example.com/"]
+
+    (hit,) = app.get("/search", params={"q": "garage", "mode": "sparse"}).json()
+    assert hit["origin_url"] == "https://example.com/"
+
+
 def test_s3_keeps_a_copy_of_sources(tmp_path):
     blobs = FakeS3().blobs()
     sources = WebSourceStore(FileStore(tmp_path, blobs))

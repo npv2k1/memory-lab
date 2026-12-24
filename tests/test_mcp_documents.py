@@ -71,7 +71,7 @@ def test_search_returns_citable_passages(client, pipeline):
     top = hits[0]
     assert set(top) == {
         "chunk_id", "document_id", "version", "filename", "title", "heading_path",
-        "page_start", "page_end", "text", "source_url", "score",
+        "page_start", "page_end", "text", "source_url", "origin_url", "score",
     }
     assert (top["document_id"], top["filename"], top["title"]) == (doc.id, "guide.md", "Guide")
     assert top["heading_path"][0] == "Guide" and "docker" in top["text"]
