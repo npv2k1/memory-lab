@@ -3,10 +3,11 @@ import logging
 import shutil
 from typing import NamedTuple
 from memory_lab.observability import action_log
-from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
+from memory_lab.core.contracts import DocumentGraph, EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import (
     Chunk,
     Document,
+    EnrichmentArtifact,
     Evidence,
     PipelineConfig,
     PipelineStageName,
@@ -18,6 +19,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.chunkers.metadata import annotate_chunks
 from memory_lab.documents.chunkers.service import ChunkingService, resolve_auto
+from memory_lab.documents.enrichment.extractor import normalize_name
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
@@ -26,6 +28,7 @@ from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.retrieval.sparse import BM25Index
 from memory_lab.storage.filesystem.store import FileStore, digest
+from memory_lab.storage.graph.store import FileGraphStore
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,9 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
     "enrich": ["enriched.json"],
     "index": ["vectors.json"],
 }
+
+
+MAX_ENTITY_WORDS = 5
 
 
 class LatestRuns(NamedTuple):
@@ -61,6 +67,7 @@ class DocumentPipeline:
         sparse_index: SparseIndex | None = None,
         rerank: RerankPipeline | None = None,
         tenant_id: str = "default",
+        graph: DocumentGraph | None = None,
     ):
         self.tenant_id = tenant_id
         self.store, self.embedding, self.index = store, embedding, index
@@ -73,6 +80,7 @@ class DocumentPipeline:
         self.enrichment = enrichment or EnrichmentService(store)
         self.indexing = indexing or IndexingService(store, embedding)
         self.sparse_index = sparse_index or BM25Index(store)
+        self.graph: DocumentGraph = graph or FileGraphStore(store)
 
     def configure_embedding(self, embedding: EmbeddingProvider, embedding_identity: str) -> None:
         """Hot-swap the active embedding provider and namespace without restarting."""
@@ -186,6 +194,8 @@ class DocumentPipeline:
                     chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header
                 )
                 self.sparse_index.upsert(chunks, self.namespace)
+                if config.enrich:
+                    self._update_graph(doc, run_id, chunks, prefix, manifest)
                 completed_at = utc_now_iso()
                 manifest.update(
                     status="completed",
@@ -219,6 +229,21 @@ class DocumentPipeline:
             self._store_run(doc, prefix, manifest)
             self.store.put(f"{prefix}/manifest.json", manifest)
             return manifest
+
+    def _update_graph(self, doc: Document, run_id: str, chunks: list[Chunk], prefix: str, manifest: dict) -> None:
+        """The run is searchable without the graph, so an error is recorded; processing again retries."""
+        try:
+            enriched = EnrichmentArtifact.model_validate(self.store.get(f"{prefix}/enriched.json"))
+            self.graph.upsert_document(doc, run_id, chunks, enriched)
+        except Exception as exc:
+            manifest["graph_error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning("document_graph_update_failed", extra={"pipeline_run_id": run_id})
+
+    def _delete_from_graph(self, **filters: str) -> None:
+        try:
+            self.graph.delete_chunks(**filters)
+        except Exception:
+            logger.warning("document_graph_delete_failed", extra=filters)
 
     def _store_run(self, doc: Document, prefix: str, manifest: dict) -> None:
         """Copy a finished run next to the original in S3, so indexes can be rebuilt without re-parsing.
@@ -358,6 +383,7 @@ class DocumentPipeline:
                         self.sparse_index.delete_by_filter({"pipeline_run_id": run_id}, ns)
                     except Exception:
                         logger.warning("bm25_delete_run_failed", extra={"pipeline_run_id": run_id})
+            self._delete_from_graph(run_id=run_id)
             shutil.rmtree(run_dir, ignore_errors=True)
         return {"deleted": True, "pipeline_run_id": run_id}
 
@@ -412,6 +438,7 @@ class DocumentPipeline:
                     self.sparse_index.delete_by_filter(index_filter, ns)
                 except Exception:
                     logger.warning("bm25_delete_document_failed", extra={"document_id": identity})
+        self._delete_from_graph(**index_filter)
 
         for ver in versions_to_delete:
             try:
@@ -579,6 +606,9 @@ class DocumentPipeline:
             raw = self._dense_search(vector, fetch_limit, filters)
             return select(raw, limit)
 
+        if mode == "graph":
+            return self._graph_search(query, limit, filters, latest_only)
+
         if mode == "hybrid":
             candidate_limit = max(fetch_limit * 2, 20)
             sparse_hits = self.sparse_index.search(query, candidate_limit, self.namespace, filters=filters)
@@ -598,6 +628,37 @@ class DocumentPipeline:
             return self._rerank_evidence(query, fused, limit, rerank_mode, mmr_lambda, span)
 
         raise ValueError(f"Unsupported search mode: {mode}")
+
+    def _graph_search(
+        self, query: str, limit: int, filters: dict[str, str] | None, latest_only: bool
+    ) -> list[Evidence]:
+        """Chunks that mention entities named in the query, in the newest run of each version."""
+        words = normalize_name(query).split()
+        names = {
+            normalize_name(" ".join(words[start:end]))
+            for start in range(len(words))
+            for end in range(start + 1, min(start + MAX_ENTITY_WORDS, len(words)) + 1)
+        } | {entity.normalized_name for entity in self.enrichment.extractor.extract_entities(query)}
+        latest = self.latest_runs()
+        run_ids = [
+            run_id
+            for (document_id, version), run_id in latest.runs.items()
+            if not latest_only or latest.versions[document_id] == version
+        ]
+        if filters and filters.get("pipeline_run_id"):
+            run_ids = [filters["pipeline_run_id"]]
+        if not names or not run_ids:
+            return []
+        # Filters apply to chunk metadata, which the graph does not hold, so fetch more than needed.
+        scores = dict(self.graph.search_chunks(sorted(names), run_ids, max(limit * 20, 500)))
+        chunks = self.sparse_index.get_many(list(scores), self.namespace, filters)[:limit]
+        return [
+            Evidence(
+                chunk=chunk, score=scores[chunk.id], source_url=chunk.source_url,
+                score_breakdown={"graph_entities": scores[chunk.id]},
+            )
+            for chunk in chunks
+        ]
 
     def _rerank_evidence(
         self,

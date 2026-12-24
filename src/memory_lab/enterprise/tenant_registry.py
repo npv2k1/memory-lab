@@ -17,7 +17,7 @@ from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
 from memory_lab.storage.blob import DocumentBlobs
 from memory_lab.storage.filesystem.store import FileStore
-from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
+from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex
 
 
@@ -90,20 +90,9 @@ class TenantContextRegistry:
             emb = self.default_services.pipeline.embedding
             emb_id = f"{safe_id}:{self.default_services.pipeline.embedding_identity}"
             rerank = build_rerank_pipeline(self.settings)
-            pipeline = DocumentPipeline(store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id)
-
-            file_graph = FileGraphStore(store)
-            graph = (
-                Neo4jGraphStore(
-                    self.settings.neo4j_url,
-                    self.settings.neo4j_user,
-                    self.settings.neo4j_password,
-                    self.settings.neo4j_database,
-                    mirror=file_graph,
-                    tenant_id=safe_id,
-                )
-                if self.settings.neo4j_url
-                else file_graph
+            graph = build_graph_store(self.settings, store, safe_id)
+            pipeline = DocumentPipeline(
+                store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph
             )
             memory = MemoryService(
                 store,

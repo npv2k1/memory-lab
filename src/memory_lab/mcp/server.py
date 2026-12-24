@@ -117,7 +117,7 @@ DOCUMENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "query": {"type": "string", "description": "Search query."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
-                "mode": {"type": "string", "enum": ["hybrid", "dense", "sparse"], "default": "hybrid"},
+                "mode": {"type": "string", "enum": ["hybrid", "dense", "sparse", "graph"], "default": "hybrid"},
                 **_DOCUMENT_FILTERS,
                 "element_type": {"type": "string", "enum": ["text", "table", "code", "list", "caption"]},
                 "document_id": {"type": "string", "description": "Search one document only."},

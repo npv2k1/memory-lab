@@ -1,9 +1,28 @@
 from collections import Counter, defaultdict
 from typing import Any
 import httpx
-from memory_lab.core.models import MemoryRecord
+from memory_lab.core.config import Settings
+from memory_lab.core.models import Chunk, Document, EnrichmentArtifact, MemoryRecord
 from memory_lab.documents.enrichment.extractor import fold_ascii, normalize_name
 from memory_lab.storage.filesystem.store import FileStore
+
+
+CHUNK_FILTERS = ("run_id", "document_id", "version")
+
+
+def build_graph_store(settings: Settings, store: FileStore, tenant_id: str) -> "FileGraphStore | Neo4jGraphStore":
+    """The tenant's graph of memories and document chunks: Neo4j when NEO4J_URL is set, else files."""
+    files = FileGraphStore(store)
+    if not settings.neo4j_url:
+        return files
+    return Neo4jGraphStore(
+        settings.neo4j_url,
+        settings.neo4j_user,
+        settings.neo4j_password,
+        settings.neo4j_database,
+        mirror=files,
+        tenant_id=tenant_id,
+    )
 
 
 class FileGraphStore:
@@ -20,6 +39,28 @@ class FileGraphStore:
 
     def delete_bank(self) -> None:
         """Nothing to do: the bank directory (holding graph.json) is removed by the caller."""
+
+    # Document chunks: ``runs/{run_id}/enriched.json`` already links each chunk to its entities.
+
+    def upsert_document(self, doc: Document, run_id: str, chunks: list[Chunk], enriched: EnrichmentArtifact) -> None:
+        """Nothing to do: the pipeline has written enriched.json."""
+
+    def delete_chunks(self, **filters: str) -> None:
+        """Nothing to do: enriched.json goes with its run."""
+
+    def search_chunks(self, entities: list[str], run_ids: list[str], limit: int) -> list[tuple[str, float]]:
+        """(chunk id, number of the given entities it mentions), best first."""
+        wanted = {normalize_name(e) for e in entities}
+        scores: dict[str, float] = {}
+        for run_id in run_ids:
+            key = f"runs/{run_id}/enriched.json"
+            if not self.store.path(key).exists():
+                continue
+            for chunk in self.store.get(key)["chunks"]:
+                matched = wanted & {e["normalized_name"] for e in chunk["entities"]}
+                if matched:
+                    scores[chunk["chunk_id"]] = float(len(matched))
+        return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
 
     def _load(self) -> dict[str, Any]:
         if not self.store.path(self._key).exists():
@@ -240,6 +281,7 @@ class Neo4jGraphStore:
         self.bank_id = bank_id
         self._user = user
         self._password = password
+        self._indexed = False
 
     def _scope(self) -> dict[str, str]:
         return {"tenant_id": self.tenant_id, "bank_id": self.bank_id}
@@ -256,14 +298,131 @@ class Neo4jGraphStore:
         )
 
     def delete_bank(self) -> None:
+        """Remove the memories of this bank; documents can use the same bank and keep their nodes."""
+        self._cypher(
+            [
+                {"statement": statement, "parameters": self._scope()}
+                for statement in (
+                    "MATCH (m:MemoryRecord {tenant_id: $tenant_id, bank_id: $bank_id}) DETACH DELETE m",
+                    "MATCH ()-[r:RELATED {tenant_id: $tenant_id, bank_id: $bank_id}]->() DELETE r",
+                    "MATCH (e:Entity {tenant_id: $tenant_id, bank_id: $bank_id}) WHERE NOT (e)--() DELETE e",
+                )
+            ]
+        )
+
+    # --- Document chunks: (:Document)-[:HAS_CHUNK]->(:Chunk)-[:MENTIONS]->(:Entity) ---------------
+
+    def _ensure_indexes(self) -> None:
+        if self._indexed:
+            return
+        # Schema changes cannot share a transaction with data.
+        self._cypher(
+            [
+                {"statement": f"CREATE INDEX IF NOT EXISTS FOR (n:{label}) ON (n.{field})", "parameters": {}}
+                for label, field in (("Document", "id"), ("Chunk", "id"), ("Chunk", "run_id"), ("Entity", "id"))
+            ]
+        )
+        self._indexed = True
+
+    def upsert_document(self, doc: Document, run_id: str, chunks: list[Chunk], enriched: EnrichmentArtifact) -> None:
+        """Replace the chunks of one pipeline run."""
+        self._ensure_indexes()
+        scope = {"tenant_id": self.tenant_id, "bank_id": doc.bank_id, "document_id": doc.id, "run_id": run_id}
+        rows = [
+            {
+                "id": chunk.id,
+                "page_start": chunk.page_start,
+                "heading": chunk.heading_path[-1] if chunk.heading_path else None,
+            }
+            for chunk in chunks
+        ]
+        mentions = [
+            {"chunk_id": chunk.chunk_id, "id": entity.normalized_name, "name": entity.name, "type": entity.type}
+            for chunk in enriched.chunks
+            for entity in chunk.entities
+        ]
         self._cypher(
             [
                 {
-                    "statement": "MATCH (n {tenant_id: $tenant_id, bank_id: $bank_id}) DETACH DELETE n",
-                    "parameters": self._scope(),
-                }
+                    "statement": (
+                        "MATCH (c:Chunk {run_id: $run_id, tenant_id: $tenant_id, bank_id: $bank_id}) DETACH DELETE c"
+                    ),
+                    "parameters": scope,
+                },
+                {
+                    "statement": (
+                        "MERGE (d:Document {id: $document_id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "SET d.filename = $filename, d.source_uri = $source_uri "
+                        "WITH d UNWIND $rows AS row "
+                        "CREATE (d)-[:HAS_CHUNK]->(:Chunk {id: row.id, document_id: $document_id, version: $version, "
+                        "run_id: $run_id, page_start: row.page_start, heading: row.heading, "
+                        "tenant_id: $tenant_id, bank_id: $bank_id})"
+                    ),
+                    "parameters": {
+                        **scope, "version": doc.version, "filename": doc.filename, "source_uri": doc.source_uri,
+                        "rows": rows,
+                    },
+                },
+                {
+                    "statement": (
+                        "UNWIND $mentions AS row "
+                        "MATCH (c:Chunk {id: row.chunk_id, run_id: $run_id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "MERGE (e:Entity {id: row.id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "ON CREATE SET e.name = row.name, e.type = row.type "
+                        "MERGE (c)-[:MENTIONS]->(e)"
+                    ),
+                    "parameters": {**scope, "mentions": mentions},
+                },
             ]
         )
+
+    def delete_chunks(self, **filters: str) -> None:
+        """Remove the chunks matching run_id, document_id or version, then nodes nothing points to."""
+        if not filters or not filters.keys() <= set(CHUNK_FILTERS):
+            raise ValueError(f"delete_chunks needs one of {', '.join(CHUNK_FILTERS)}")
+        match = ", ".join(f"{name}: ${name}" for name in sorted(filters))
+        scope = {"tenant_id": self.tenant_id}
+        self._cypher(
+            [
+                {
+                    "statement": f"MATCH (c:Chunk {{tenant_id: $tenant_id, {match}}}) DETACH DELETE c",
+                    "parameters": {**scope, **filters},
+                },
+                {
+                    "statement": "MATCH (d:Document {tenant_id: $tenant_id}) WHERE NOT (d)--() DELETE d",
+                    "parameters": scope,
+                },
+                {
+                    "statement": "MATCH (e:Entity {tenant_id: $tenant_id}) WHERE NOT (e)--() DELETE e",
+                    "parameters": scope,
+                },
+            ]
+        )
+
+    def search_chunks(self, entities: list[str], run_ids: list[str], limit: int) -> list[tuple[str, float]]:
+        try:
+            payload = self._cypher(
+                [
+                    {
+                        "statement": (
+                            "MATCH (c:Chunk {tenant_id: $tenant_id})-[:MENTIONS]->(e:Entity {tenant_id: $tenant_id}) "
+                            "WHERE e.id IN $entities AND c.run_id IN $run_ids "
+                            "RETURN c.id AS id, count(DISTINCT e.id) * 1.0 AS score ORDER BY score DESC, id LIMIT $limit"
+                        ),
+                        "parameters": {
+                            "tenant_id": self.tenant_id,
+                            "entities": sorted({normalize_name(e) for e in entities}),
+                            "run_ids": run_ids,
+                            "limit": limit,
+                        },
+                    }
+                ]
+            )
+            return [(row["row"][0], float(row["row"][1])) for row in payload["results"][0]["data"]]
+        except Exception:
+            if self.mirror:
+                return self.mirror.search_chunks(entities, run_ids, limit)
+            raise
 
     def _cypher(self, statements: list[dict[str, Any]]) -> dict[str, Any]:
         endpoint = f"{self.url}/db/{self.database}/tx/commit"

@@ -103,7 +103,7 @@ uv run --no-sync pytest
 - `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
-- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này). Mỗi kết quả có `source_url` (file gốc, kèm trang) và `origin_url` (địa chỉ trang web, nếu nạp từ URL).
+- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid|graph&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. `mode=graph` trả các đoạn nhắc tới thực thể có tên trong câu hỏi (cần xử lý với `enrich`). Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này). Mỗi kết quả có `source_url` (file gốc, kèm trang) và `origin_url` (địa chỉ trang web, nếu nạp từ URL).
 
 ### Cài đặt bật/tắt chiến lược
 
@@ -117,7 +117,7 @@ UI: **Cài đặt → Tìm kiếm, ký ức & xử lý tài liệu**. API:
 |---|---|---|
 | `reranker` | `none` (tắt), `feature`, `cross_encoder` | `DEFAULT_RERANKER` |
 | `memory_classifier` | `off` (tắt), `rule`, `decisions` | `MEMORY_CLASSIFIER` |
-| `search_mode` | `hybrid`, `dense`, `sparse` | `DEFAULT_SEARCH_MODE` |
+| `search_mode` | `hybrid`, `dense`, `sparse`, `graph` | `DEFAULT_SEARCH_MODE` |
 | `memory_strategy` | `hybrid`, `zero_token`, `graph`, `vector` | `DEFAULT_MEMORY_STRATEGY` |
 | `rerank_top_n`, `mmr_lambda` | số; `mmr_lambda=null` là tắt | `RERANK_TOP_N`, `MMR_LAMBDA` |
 | `parser`, `chunker`, `chunk_size`, `overlap` | dùng cho lần xử lý tài liệu tiếp theo | `DEFAULT_PARSER`, `DEFAULT_CHUNKER`, `DEFAULT_CHUNK_SIZE`, `DEFAULT_CHUNK_OVERLAP` |
@@ -200,7 +200,8 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `GET /knowledge/overview` thống kê tổng quan kho tri thức (tài liệu, chunks, ký ức, thực thể, quan hệ, mốc thời gian).
 - `GET /knowledge/atlas?source=all|documents|memory&n_clusters=...` chiếu embedding 2D (`SVD + kNN`), tự động phân cụm & gắn nhãn, mật độ KDE contours, Top-5 nearest neighbors và facet lọc chéo theo phong cách Apple Embedding Atlas.
 - `GET /knowledge/table?view=entities|relations|chunks|memories|timeline&q=...&source=all|documents|memory` API bảng dữ liệu có lọc & phân trang.
-- `GET /knowledge/graph?entity=...&source=all|documents|memory&include_cooccurrence=true` đồ thị tri thức hợp nhất từ cả tài liệu và bộ nhớ agent.
+- Đồ thị tài liệu cập nhật sau bước index khi `enrich` bật, và được dọn khi xoá run hoặc tài liệu. Dùng Neo4j thì xử lý lại các tài liệu cũ một lần để đưa vào đồ thị. Neo4j lỗi thì tìm kiếm dùng bản lưu file, còn lỗi ghi nằm ở `graph_error` trong manifest.
+- `GET /knowledge/graph?entity=...&source=all|documents|memory&include_cooccurrence=true` đồ thị tri thức hợp nhất từ cả tài liệu và bộ nhớ agent; khi có `entity`, `chunks` là các đoạn tài liệu nhắc tới thực thể đó.
 - `GET /knowledge/search?q=...&scope=all|documents|memory&doc_mode=hybrid&memory_strategy=hybrid` tìm kiếm hợp nhất trả về tài liệu, ký ức, thực thể và quan hệ liên quan. Tài liệu lọc được theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`, `versions=latest|all`; `bank_id` cũng chọn bank ký ức.
 
 ### Experimentation (Phase 4) & Admin Security
@@ -235,7 +236,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `storage/filesystem` | Source of truth: raw data, metadata, atomic artifacts, traces, records và locks |
 | `storage/blob` | `BlobStore` S3 (SigV4, multipart, presign) và cách đặt khoá cho file gốc, kết quả xử lý |
 | `storage/qdrant` | Rebuildable dense index có metadata payload filtering |
-| `storage/graph` | `FileGraphStore` mặc định và `Neo4jGraphStore` HTTP adapter tùy chọn |
+| `storage/graph` | `FileGraphStore` mặc định và `Neo4jGraphStore` HTTP adapter tùy chọn, cho ký ức và `(:Document)-[:HAS_CHUNK]->(:Chunk)-[:MENTIONS]->(:Entity)` |
 
 ## Trạng thái các Phase
 

@@ -16,7 +16,7 @@ from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.store import FileStore
-from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
+from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
 
@@ -28,15 +28,8 @@ def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
     index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
     embedding_identity = f"{settings.embedding_base_url}:{settings.embedding_model}"
     rerank = build_rerank_pipeline(settings)
-    pipeline = DocumentPipeline(store, embedding, index, embedding_identity, rerank=rerank, tenant_id=tenant)
-    file_graph = FileGraphStore(store)
-    graph = (
-        Neo4jGraphStore(
-            settings.neo4j_url, settings.neo4j_user, settings.neo4j_password, settings.neo4j_database, mirror=file_graph
-        )
-        if settings.neo4j_url
-        else file_graph
-    )
+    graph = build_graph_store(settings, store, tenant)
+    pipeline = DocumentPipeline(store, embedding, index, embedding_identity, rerank=rerank, tenant_id=tenant, graph=graph)
     memory = MemoryService(
         store,
         embedding,

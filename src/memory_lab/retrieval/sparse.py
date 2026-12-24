@@ -59,6 +59,10 @@ def _matches(payload: dict, field: str, value: str) -> bool:
     return value in actual if isinstance(actual, list) else actual == value
 
 
+def _matches_all(payload: dict, filters: dict[str, str] | None) -> bool:
+    return all(_matches(payload, field, value) for field, value in (filters or {}).items() if value)
+
+
 class BM25Index:
     """Filesystem-backed BM25 sparse index for document chunks."""
 
@@ -85,8 +89,13 @@ class BM25Index:
             self.store.put(self._key(namespace), entries)
 
     def get(self, chunk_id: str, namespace: str) -> Chunk | None:
-        payload = self._load(namespace).get(chunk_id)
-        return Chunk.model_validate(payload) if payload else None
+        return next(iter(self.get_many([chunk_id], namespace)), None)
+
+    def get_many(self, chunk_ids: list[str], namespace: str, filters: dict[str, str] | None = None) -> list[Chunk]:
+        """The indexed chunks among ``chunk_ids`` that match ``filters``, in the given order."""
+        entries = self._load(namespace)
+        found = (entries[chunk_id] for chunk_id in chunk_ids if chunk_id in entries)
+        return [Chunk.model_validate(p) for p in found if _matches_all(p, filters)]
 
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
@@ -97,7 +106,7 @@ class BM25Index:
 
         filtered_chunks: dict[str, Chunk] = {}
         for chunk_id, payload in entries.items():
-            if filters and not all(_matches(payload, field, value) for field, value in filters.items() if value):
+            if not _matches_all(payload, filters):
                 continue
             filtered_chunks[chunk_id] = Chunk.model_validate(payload)
 

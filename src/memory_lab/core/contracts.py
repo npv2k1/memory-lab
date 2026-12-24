@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 from memory_lab.core.models import (
     Chunk,
+    Document,
     EnrichmentArtifact,
     Evidence,
     InteractionTrace,
@@ -44,6 +45,7 @@ class VectorIndex(Protocol):
 class SparseIndex(Protocol):
     def upsert(self, chunks: list[Chunk], namespace: str) -> None: ...
     def get(self, chunk_id: str, namespace: str) -> Chunk | None: ...
+    def get_many(self, chunk_ids: list[str], namespace: str, filters: dict[str, str] | None = None) -> list[Chunk]: ...
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
     ) -> list[Evidence]: ...
@@ -54,6 +56,16 @@ class GraphStore(Protocol):
     def delete_record(self, record_id: str) -> None: ...
     def query_by_entities(self, entities: list[str], limit: int = 10) -> list[tuple[str, float]]: ...
     def snapshot(self, entity: str | None = None) -> dict[str, Any]: ...
+
+
+class DocumentGraph(Protocol):
+    """Which document chunks mention which entities."""
+
+    def upsert_document(
+        self, doc: Document, run_id: str, chunks: list[Chunk], enriched: EnrichmentArtifact
+    ) -> None: ...
+    def delete_chunks(self, **filters: str) -> None: ...  # run_id, document_id, version
+    def search_chunks(self, entities: list[str], run_ids: list[str], limit: int) -> list[tuple[str, float]]: ...
 
 
 class MemoryStrategy(Protocol):

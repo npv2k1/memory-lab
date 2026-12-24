@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     default_memory_strategy: str = "hybrid"
 
     # Defaults for GET/PUT /settings/features; values saved there override these per tenant.
-    default_search_mode: Literal["dense", "sparse", "hybrid"] = "hybrid"  # documents in /knowledge/search
+    default_search_mode: Literal["dense", "sparse", "hybrid", "graph"] = "hybrid"  # documents in /knowledge/search
     default_parser: Literal["auto", "docling", "text"] = "auto"
     default_chunker: Literal["auto", "fixed", "hybrid", "heading", "code"] = "auto"
     default_chunk_size: int = 1200
