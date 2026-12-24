@@ -40,6 +40,9 @@ class FileStore:
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
+        # Keys hold ids from requests; "documents/.." or "documents/." would name a parent folder.
+        if any(part in ("", ".", "..") for part in key.split("/")):
+            raise ValueError("Invalid artifact path")
         result = (self.root / key).resolve()
         if not result.is_relative_to(self.root.resolve()):
             raise ValueError("Invalid artifact path")
@@ -109,6 +112,7 @@ class FileStore:
             key = f"documents/{identity}/{content_hash}"
             if self.path(f"{key}/metadata.json").exists():
                 doc = self.document(identity, content_hash)
+                self._repair_original(doc, stream)
                 return self.save_document(doc.model_copy(update=origin)) if origin else doc
             doc = Document(
                 id=identity,
@@ -158,6 +162,15 @@ class FileStore:
             self.blobs.put_metadata(doc)
             self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
         return doc
+
+    def _repair_original(self, doc: Document, content: BinaryIO) -> None:
+        """Put back a lost original when its file is uploaded again."""
+        with self.lock(f"blob_{doc.content_hash}"):
+            if doc.storage_key is None:
+                if not self._local_raw_path(doc).exists():
+                    self.write(str(self._local_raw_path(doc).relative_to(self.root.resolve())), content)
+            elif self.blobs:
+                self.blobs.put_original(doc.content_hash, content, doc.size_bytes or 0, doc.mime_type)
 
     def save_document(self, doc: Document) -> Document:
         """Rewrite the metadata of a stored version."""
@@ -222,14 +235,20 @@ class FileStore:
                     d["content_hash"] == document.content_hash and d.get("storage_key") and d["id"] != document.id
                     for d in self.documents("all")
                 )
-                if not shared:
+                # Local metadata can be incomplete (new DATA_DIR before reindex-catalog), so ask the bucket too.
+                if not shared and document.storage_key not in self.blobs.referenced():
                     self.blobs.store.delete(document.storage_key)
                     for cached in self.path(CACHE_DIR).glob(f"{document.content_hash}.*"):
                         cached.unlink(missing_ok=True)
             shutil.rmtree(self.path(f"documents/{document.id}/{document.version}"), ignore_errors=True)
 
     def documents(self, status: DocumentStatus | Literal["all"] = "active") -> list[dict]:
-        rows = (json.loads(p.read_text()) for p in sorted(self.root.glob("documents/*/*/metadata.json")))
+        rows = []
+        for path in sorted(self.root.glob("documents/*/*/metadata.json")):
+            try:
+                rows.append(json.loads(path.read_text()))
+            except FileNotFoundError:  # deleted since the listing
+                continue
         return [row for row in rows if status in ("all", row.get("status", "active"))]
 
     def trashed(self) -> set[tuple[str, str]]:

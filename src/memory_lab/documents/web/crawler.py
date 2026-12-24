@@ -46,6 +46,7 @@ class WebCrawler:
         counts = dict.fromkeys(("added", "updated", "unchanged", "missing", "deleted", "failed"), 0)
         errors: list[str] = []
         self._processed = set(self.pipeline.latest_runs().runs)
+        trashed = self.store.trashed()
         host = urlsplit(source.root_url).netloc
         queue = deque([(source.root_url, 0)])
         known = deque(pages)  # pages no longer linked still need a check
@@ -60,6 +61,11 @@ class WebCrawler:
             seen.add(url)
             visited += 1
             page = pages.get(url)
+            if page and (page.document_id, page.version) in trashed:  # by a user: leave it there
+                counts["unchanged"] += 1
+                if depth < source.max_depth:
+                    queue.extend((link, depth + 1) for link in page.links)
+                continue
             stored = page is not None and self._stored(page)
             try:
                 result = self.fetcher.fetch(

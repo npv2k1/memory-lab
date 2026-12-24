@@ -59,6 +59,22 @@ def test_chunks_are_found_by_the_entities_they_mention(pipeline):
     assert found(pipeline, "chuyện khác") == []
 
 
+def test_filters_and_repeated_text(pipeline):
+    small = PipelineConfig(parser="text", chunker="fixed", size_unit="chars", chunk_size=100, overlap=0)
+
+    def store(name, text, **metadata):
+        doc = pipeline.store.ingest(name, text.encode(), **metadata)
+        pipeline.process(doc.id, doc.version, small)
+
+    store("big.txt", "\n\n".join(f"Qdrant and Redis store item {i} " + "w" * 60 for i in range(520)))
+    store("b.txt", "Qdrant is here.", bank_id="work")
+    store("same.txt", ("Neo4j stores nodes. " + "filler " * 11 + "\n\n") * 4)
+    assert found(pipeline, "Qdrant Redis", filters={"bank_id": "work"}) == ["b.txt"]
+    assert found(pipeline, "neo4j") == ["same.txt"]
+    assert len(found(pipeline, "neo4j", dedupe=False)) == 4
+    assert [found(pipeline, "neo4j", pipeline_run_id=i) for i in ("a" * 300, "../../x", "\x00")] == [[], [], []]
+
+
 def test_only_the_newest_version_and_run_count(pipeline):
     old = add(pipeline, "a.txt", "Qdrant stores vectors.", "family")
     new = add(pipeline, "a.txt", "PostgreSQL stores rows.", "family")

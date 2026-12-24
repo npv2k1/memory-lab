@@ -1,6 +1,7 @@
 """Trash, daily upkeep, storage usage, vector reuse and chunk sizes in tokens (#34, P4)."""
 
 import os
+import threading
 import time
 
 import pytest
@@ -12,7 +13,7 @@ from memory_lab.core.config import Settings
 from memory_lab.core.models import PipelineConfig
 from memory_lab.documents.chunkers import sizes
 from memory_lab.documents.chunkers.sizes import Ruler
-from memory_lab.documents.chunkers.strategies import FixedChunker
+from memory_lab.documents.chunkers.strategies import FixedChunker, split_range
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise import maintenance
 from memory_lab.storage.filesystem.store import FileStore
@@ -143,6 +144,72 @@ def test_failed_index_update_leaves_the_document_active(app, monkeypatch):
     assert app.delete(f"/documents/{doc['id']}").json()["versions"] == [doc["version"]]
 
 
+@pytest.mark.parametrize("url", ["/documents/{id}?version=..&", "/documents/{id}?version=&", "/documents/{id}?version=.&",
+                                 "/documents/%2e%2e?", "/documents/%2e?", "/runs/%2e%2e?", "/runs/%2e?"])
+def test_ids_cannot_name_a_parent_folder(app, url):
+    doc = add(app, "Qdrant stores vectors.")
+    for purge in ("purge=true", ""):
+        assert app.delete(url.format(id=doc["id"]) + purge).status_code in (404, 405, 422)
+    assert app.pipeline.store.path(f"documents/{doc['id']}/{doc['version']}/raw.txt").exists()
+    assert found(app) == {"a.txt"}
+
+
+def test_trashed_text_cannot_be_read_through_runs_or_source(app):
+    doc = add(app, "Qdrant stores vectors.")
+    run, version = f"/runs/{doc['run']['pipeline_run_id']}", f"/documents/{doc['id']}/versions/{doc['version']}"
+    urls = [f"{run}/manifest", f"{run}/chunks", f"{run}/normalized", f"{run}/events", f"{version}/source"]
+    assert {app.get(url).status_code for url in urls} == {200}
+    app.delete(f"/documents/{doc['id']}")
+    assert {app.get(url).status_code for url in urls} == {404} and app.get("/runs").json() == []
+    job = {"document_id": doc["id"], "version": doc["version"]}
+    assert app.post("/jobs/process", json=job).status_code == 422
+    assert app.post(f"{version}/process", params={"async_mode": True}, json=CONFIG).status_code == 422
+
+
+def test_run_that_ends_during_the_trash_call_is_hidden(app, monkeypatch):
+    doc = add(app, "Qdrant stores vectors.", process=False)
+    config, save, threads = PipelineConfig(**CONFIG), app.pipeline.store.save_document, []
+
+    def slow_save(document):
+        if document.status == "trashed":
+            thread = threading.Thread(target=app.pipeline.process, args=(doc["id"], doc["version"], config))
+            thread.start()
+            threads.append(thread)
+            thread.join(0.5)  # indexes its chunks, then waits for this call
+        return save(document)
+
+    monkeypatch.setattr(app.pipeline.store, "save_document", slow_save)
+    app.delete(f"/documents/{doc['id']}")
+    threads[0].join(10)
+    assert not threads[0].is_alive() and found(app) == set()
+
+
+def test_failed_metadata_write_leaves_the_document_searchable(tmp_path):
+    s3 = FakeS3()
+    app = make_app(tmp_path, s3.blobs())
+    doc = add(app, "Qdrant stores vectors.")
+    s3.down = True
+    assert app.delete(f"/documents/{doc['id']}").status_code == 503
+    s3.down = False
+    assert found(app) == {"a.txt"}
+    # After a crash between the two writes, restore repairs the index.
+    app.pipeline._set_index_status(app.pipeline.store.document(doc["id"], doc["version"]), "trashed")
+    app.post(f"/documents/{doc['id']}/restore")
+    assert found(app) == {"a.txt"}
+
+
+def test_run_queued_before_the_trash_call_ends_as_failed(app):
+    doc = add(app, "Qdrant stores vectors.", process=False)
+    config = PipelineConfig(**CONFIG)
+    app.pipeline.prepare_run(doc["id"], doc["version"], config)
+    app.pipeline.trash_document(doc["id"])
+    with pytest.raises(ValueError, match="trash"):
+        app.pipeline.process(doc["id"], doc["version"], config)
+    app.pipeline.store.write("runs/bad/manifest.json", b"")  # a damaged run does not block others
+    app.post(f"/documents/{doc['id']}/restore")
+    assert app.get("/documents").json()[0]["latest_run"]["status"] == "failed"
+
+
 # --- Daily upkeep -------------------------------------------------------------------------------
 
 
@@ -164,6 +231,41 @@ def test_expired_trash_is_purged_once_a_day(tmp_path):
     store.put(maintenance.REPORT_KEY, {"started_at": "2020-01-01T00:00:00Z"})
     assert maintenance.run_due(registry) == 1
     assert app.get("/documents", params={"status": "trashed"}).json() == []
+
+
+def test_document_restored_during_the_purge_is_kept(app, monkeypatch):
+    docs = [add(app, f"Qdrant {i}", f"{i}.txt") for i in range(3)]
+    for doc in docs:
+        app.delete(f"/documents/{doc['id']}")
+        expire(app, doc)
+    delete, kept = app.pipeline.delete_document, []
+
+    def restore_another_first(identity, version, **options):
+        if not kept:
+            kept.append(next(d for d in docs if d["id"] != identity))
+            app.post(f"/documents/{kept[0]['id']}/restore")
+            gone = next(d for d in docs if d["id"] not in (identity, kept[0]["id"]))
+            delete(gone["id"])  # and a user purges the third one
+        return delete(identity, version, **options)
+
+    monkeypatch.setattr(app.pipeline, "delete_document", restore_another_first)
+    assert app.pipeline.purge_expired() == 1
+    assert found(app) == {kept[0]["filename"]}
+
+
+def test_damaged_report_does_not_stop_maintenance(app):
+    add(app, "x", process=False)
+    app.pipeline.store.write(maintenance.REPORT_KEY, b"")
+    assert maintenance.run_due(app.app.state.registry) == 1
+
+
+def test_purge_keeps_an_original_only_the_bucket_knows_about(tmp_path):
+    s3 = FakeS3()
+    work = add(make_app(tmp_path / "old", s3.blobs()), "shared", bank_id="work", process=False)
+    app = make_app(tmp_path / "new", s3.blobs())  # DATA_DIR lost, catalog not rebuilt yet
+    doc = add(app, "shared", process=False)
+    assert app.delete(f"/documents/{doc['id']}", params={"purge": True}).status_code == 200
+    assert work["storage_key"] in s3.objects
 
 
 def test_orphaned_blobs_are_removed_after_a_day(tmp_path):
@@ -209,6 +311,8 @@ def test_missing_original_is_reported_by_ready(tmp_path, in_s3):
     assert ready.status_code == 200
     assert (ready.json()["status"], ready.json()["missing_originals"]) == ("degraded", 1)
     assert app.pipeline.store.get(maintenance.REPORT_KEY)["missing"][0]["filename"] == "a.txt"
+    add(app, "content", process=False)  # uploading the file again repairs it
+    assert app.pipeline.store.collect_garbage()["missing"] == []
 
 
 # --- Usage --------------------------------------------------------------------------------------
@@ -282,7 +386,15 @@ def test_sizes_without_a_unit_are_characters(tmp_path, given, expected):
 
 def test_request_sizes_win_over_saved_ones_of_another_unit(app):
     app.put("/settings/features", json={"size_unit": "tokens", "chunk_size": 300})
-    assert app.put("/settings/features", json={"overlap": 20}).json()["settings"]["size_unit"] == "tokens"
+
+    def saved(changes):
+        settings = app.put("/settings/features", json=changes).json()["settings"]
+        return [settings[name] for name in ("size_unit", "chunk_size", "overlap")]
+
+    assert saved({"chunk_size": 1000}) == ["chars", 1000, 150]  # no unit: an older client
+    assert saved({"size_unit": "tokens"}) == ["tokens", 512, 64]
+    assert saved({"size_unit": "tokens", "chunk_size": 300, "overlap": 20}) == ["tokens", 300, 20]
+    assert saved({"size_unit": "tokens", "overlap": 20}) == ["tokens", 300, 20]
 
     def used(config):
         doc = add(app, "text", process=False)
@@ -317,6 +429,31 @@ def test_chunks_respect_the_token_limit(app, monkeypatch, name):
     counts = [chunk["token_count"] for chunk in chunks]
     assert run["config"]["tokenizer"] == sizes.ENCODING
     assert len(chunks) > 5 and max(counts) <= 101 and min(counts[:-1]) > 60
+
+
+class UnevenEncoding(WordEncoding):
+    """A run of ``=`` is one token per 80 characters, everything else one per character."""
+
+    def encode(self, text, disallowed_special=()):
+        self.starts = [i for i, c in enumerate(text) if c != "=" or i % 80 == 0]
+        return self.starts
+
+
+def test_uneven_tokens_do_not_explode_into_chunks(monkeypatch):
+    encoding = UnevenEncoding()
+    monkeypatch.setattr(sizes, "_encoding", lambda: encoding)
+    text = "=" * 4000 + "\n" + "检索系统将文档切分" * 160
+    pieces = list(split_range(text, 0, len(text), 512, 64, Ruler(text, "tokens")))
+    assert len(pieces) < 10
+    assert all(start <= previous_end for (start, _), (_, previous_end) in zip(pieces[1:], pieces, strict=False))
+    assert (pieces[0][0], pieces[-1][1]) == (0, len(text))
+
+
+def test_damaged_previous_run_is_ignored(app):
+    family = {"document_id": "7b1c3a52-7f0e-4a53-9d53-6d6f5d1c9b11"}
+    first = add(app, "one", **family)
+    app.pipeline.store.write(f"runs/{first['run']['pipeline_run_id']}/vectors.json", b"[[1.0,")
+    assert add(app, "two", **family)["run"]["reused_vectors"] == 0
 
 
 def test_without_tiktoken_a_token_is_four_characters(monkeypatch):

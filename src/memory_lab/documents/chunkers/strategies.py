@@ -113,7 +113,9 @@ def split_range(
         yield pos, end
         if end >= stop:
             return
-        pos = _snap_start(text, max(pos + 1, ruler.back(end, overlap)), end)
+        # A window can hold fewer tokens than the overlap, because _snap_end works in characters.
+        back = ruler.back(end, overlap)
+        pos = _snap_start(text, back, end) if back > pos else end
 
 
 class FixedChunker:

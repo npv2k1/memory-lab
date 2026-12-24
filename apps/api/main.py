@@ -560,7 +560,7 @@ def create_app(
     def enqueue_process_job(request: Request, payload: AsyncProcessJobRequest):
         ctx, svc = resolve(request, "editor")
         # Ensure document exists before enqueueing
-        svc.store.document(payload.document_id, payload.version)
+        svc.pipeline.require_active(payload.document_id, payload.version)
         return job_queue.enqueue_document_process(
             tenant_id=ctx.tenant_id,
             document_id=payload.document_id,
@@ -684,6 +684,8 @@ def create_app(
         """
         _ctx, svc = resolve(request, "viewer")
         doc = svc.store.document(identity, version)
+        if doc.status == "trashed":
+            raise FileNotFoundError(f"Document is in the trash: {identity}")
         # HTML would run its scripts on this origin, so it is only ever downloaded.
         viewable = doc.mime_type == "application/pdf" or (
             doc.mime_type.startswith("text/") and doc.mime_type != "text/html"
@@ -723,7 +725,7 @@ def create_app(
         ctx, svc = resolve(request, "editor")
         config = feature_settings.current(svc.store).pipeline_config(config)
         if async_mode:
-            svc.store.document(identity, version)
+            svc.pipeline.require_active(identity, version)
             job = job_queue.enqueue_document_process(
                 tenant_id=ctx.tenant_id,
                 document_id=identity,
@@ -740,7 +742,7 @@ def create_app(
     @app.get("/runs")
     def runs(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return [svc.store.get(str(path.relative_to(svc.store.root))) for path in sorted(svc.store.root.glob("runs/*/manifest.json"))]
+        return svc.knowledge.run_manifests()
 
     @app.delete("/runs/{run_id}")
     def delete_run(request: Request, run_id: str):
@@ -754,6 +756,7 @@ def create_app(
         manifest_path = svc.store.path(f"runs/{run_id}/manifest.json")
         if not manifest_path.exists():
             raise HTTPException(404, "Pipeline run not found")
+        svc.knowledge.run_manifest(run_id)
 
         async def event_stream():
             last_sent = ""
@@ -786,6 +789,7 @@ def create_app(
         _ctx, svc = resolve(request, "viewer")
         if artifact not in {"manifest", "normalized", "chunks", "enriched"}:
             raise HTTPException(404, "Unknown artifact")
+        svc.knowledge.run_manifest(run_id)
         return svc.store.get(f"runs/{run_id}/{artifact}.json")
 
     @app.post("/runs/{run_id}/invalidate")

@@ -1,7 +1,12 @@
+import logging
+
 from memory_lab.core.contracts import EmbeddingProvider, VectorIndex
 from memory_lab.core.models import Chunk
 from memory_lab.documents.chunkers.metadata import embedding_text
 from memory_lab.storage.filesystem.store import FileStore
+
+
+logger = logging.getLogger(__name__)
 
 
 def _embedded_texts(chunks: list[Chunk], contextual_header: bool) -> list[str]:
@@ -46,6 +51,9 @@ class IndexingService:
             config = self.store.get(f"runs/{run_id}/manifest.json")["config"]
             chunks = [Chunk.model_validate(row) for row in self.store.get(f"runs/{run_id}/chunks.json")]
             vectors = self.store.get(f"runs/{run_id}/vectors.json")
+            return dict(zip(_embedded_texts(chunks, config.get("contextual_header", False)), vectors, strict=True))
         except FileNotFoundError:  # invalidated or restored from S3
             return {}
-        return dict(zip(_embedded_texts(chunks, config.get("contextual_header", False)), vectors, strict=False))
+        except (OSError, ValueError, KeyError):  # damaged: embed again instead of failing the new run
+            logger.warning("previous_vectors_unreadable", extra={"pipeline_run_id": run_id})
+            return {}

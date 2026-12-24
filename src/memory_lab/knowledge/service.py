@@ -78,8 +78,15 @@ class KnowledgeService:
                 best[key] = cand
         return {k: v[3] for k, v in best.items()}
 
-    def _completed_runs(self) -> list[dict[str, Any]]:
+    def run_manifests(self) -> list[dict[str, Any]]:
         return [m for m, _mtime in self._all_run_manifests()]
+
+    def run_manifest(self, run_id: str) -> dict[str, Any]:
+        """Not found when the document is in the trash."""
+        manifest = self.store.get(f"runs/{run_id}/manifest.json")
+        if (manifest.get("document_id"), manifest.get("version")) in self.store.trashed():
+            raise FileNotFoundError(f"Document of this run is in the trash: {run_id}")
+        return manifest
 
     def _active_run_ids(self) -> set[str]:
         """Latest completed run ID per (document_id, version) so multi-run re-processing never duplicates stats."""
@@ -713,7 +720,7 @@ class KnowledgeService:
 
     def overview(self) -> dict[str, Any]:
         docs = self.store.documents()
-        runs = self._completed_runs()
+        runs = self.run_manifests()
         chunks = self._load_chunks(latest_only=True)
         records = self.memory.list_records(limit=500)
         nodes, edges = self._aggregate_graph_data(source="all", include_cooccurrence=True)

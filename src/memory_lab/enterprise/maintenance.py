@@ -29,25 +29,27 @@ def run_due(registry: TenantContextRegistry) -> int:
     tenants = [registry.settings.default_tenant_id, *(p.parent.name for p in root.glob("tenants/*/documents"))]
     done = 0
     for tenant_id in tenants:
-        pipeline = registry.get(tenant_id).pipeline
-        store = pipeline.store
-        with store.lock("maintenance"):
-            try:
-                last = store.get(REPORT_KEY)
-            except FileNotFoundError:
-                last = {}
-            if last and datetime.fromisoformat(last["started_at"]) > datetime.now(UTC) - INTERVAL:
-                continue
-            report = {**last, "started_at": utc_now_iso()}
-            store.put(REPORT_KEY, report)
         try:
-            result = maintain(pipeline)
+            done += _run_if_due(registry.get(tenant_id).pipeline)
         except Exception:  # e.g. S3 is down: the other tenants still get their turn
             logger.exception("maintenance_failed", extra={"tenant_id": tenant_id})
-            continue
-        store.put(REPORT_KEY, {**report, **result, "finished_at": utc_now_iso()})
-        done += 1
     return done
+
+
+def _run_if_due(pipeline: DocumentPipeline) -> bool:
+    store = pipeline.store
+    with store.lock("maintenance"):
+        last = {}
+        try:
+            last = store.get(REPORT_KEY)
+            if datetime.fromisoformat(last["started_at"]) > datetime.now(UTC) - INTERVAL:
+                return False
+        except (FileNotFoundError, ValueError, KeyError):  # never ran, or the report is damaged
+            pass
+        report = {**last, "started_at": utc_now_iso()}
+        store.put(REPORT_KEY, report)
+    store.put(REPORT_KEY, {**report, **maintain(pipeline), "finished_at": utc_now_iso()})
+    return True
 
 
 def register(queue: JobQueue) -> None:

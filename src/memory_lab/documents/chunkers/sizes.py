@@ -30,9 +30,17 @@ def tokenizer_name() -> str:
     return ENCODING if _encoding() else f"chars/{CHARS_PER_TOKEN}"
 
 
-def count_tokens(text: str) -> int:
+def _encode(text: str) -> list[int] | None:
     encoding = _encoding()
-    return len(encoding.encode(text, disallowed_special=())) if encoding else -(-len(text) // CHARS_PER_TOKEN)
+    try:
+        return encoding.encode(text, disallowed_special=()) if encoding else None
+    except ValueError:  # e.g. a million spaces in a row
+        return None
+
+
+def count_tokens(text: str) -> int:
+    tokens = _encode(text)
+    return -(-len(text) // CHARS_PER_TOKEN) if tokens is None else len(tokens)
 
 
 class Ruler:
@@ -41,9 +49,9 @@ class Ruler:
     def __init__(self, text: str, unit: str):
         self._end = len(text)
         self._starts: list[int] | None = None  # offset of every token
-        encoding = _encoding() if unit == "tokens" else None
-        if encoding:
-            _text, self._starts = encoding.decode_with_offsets(encoding.encode(text, disallowed_special=()))
+        tokens = _encode(text) if unit == "tokens" else None
+        if tokens is not None:
+            _text, self._starts = _encoding().decode_with_offsets(tokens)
         self._chars = CHARS_PER_TOKEN if unit == "tokens" else 1
 
     def length(self, start: int, end: int) -> int:

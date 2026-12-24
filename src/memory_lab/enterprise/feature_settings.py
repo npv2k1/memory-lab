@@ -139,10 +139,12 @@ class FeatureSettingsService:
         with store.lock("feature_settings"):
             overrides = {**self._read(store).get("overrides", {}), **changes}
             defaults = self.defaults.model_dump()
-            if any(name in overrides for name in SIZE_FIELDS):  # saved together: a size means nothing without its unit
-                overrides |= resolve_sizes(overrides, defaults)
+            if any(name in changes for name in SIZE_FIELDS):  # saved together: a size means nothing without its unit
+                overrides |= resolve_sizes(changes, self.current(store).model_dump())
             try:
-                valid = FeatureSettings.model_validate({**defaults, **overrides}).model_dump()
+                valid = FeatureSettings.model_validate(
+                    {**defaults, **overrides, **resolve_sizes(overrides, defaults)}
+                ).model_dump()
             except ValidationError as exc:
                 raise ValueError(_messages(exc)) from exc
             store.put(SETTINGS_KEY, {"overrides": {k: valid[k] for k in overrides}, "updated_at": utc_now_iso()})
