@@ -94,16 +94,16 @@ uv run --no-sync pytest
 
 ### Documents, Pipeline & Retrieval (Phase 1, 3, 4)
 
-- `POST /documents` multipart `file` (PDF, DOCX, MD, TXT, HTML, mã nguồn py/js/jsx/ts/tsx/go/rs/java); optional `document_id` UUID, `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên.
+- `POST /documents` multipart `file` (PDF, DOCX, MD, TXT, HTML, mã nguồn py/js/jsx/ts/tsx/go/rs/java); optional `document_id` UUID, `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên. Vượt hạn mức của tenant (`max_documents` tính theo tài liệu, không theo version; `max_storage_bytes` mặc định 10 GB) thì trả `429`; nạp trang web cũng tính vào hạn mức này.
 - `GET /documents` danh sách các document version.
 - `DELETE /documents/{id}?version=...` xóa tài liệu (hoặc 1 version cụ thể), các run liên quan và dọn sạch Qdrant + BM25.
-- `GET /documents/{id}/versions/{version}/source` tải file gốc; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
+- `GET /documents/{id}/versions/{version}/source` mở file gốc: PDF và văn bản xem ngay trong trình duyệt (`#page=N` nhảy tới trang), HTML và loại khác thì tải xuống; `?download=true` luôn tải xuống; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
 - `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","chunk_size":1200,"overlap":150,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `POST /sources/web` JSON `{"url","max_depth":0,"max_pages":20,"refresh_interval_hours":null,"bank_id","tags"}` nạp một trang web, trả `202 {source, job}`; tải trang chạy trong worker. Gửi lại cùng URL và bank thì cập nhật tuỳ chọn và tải lại.
 - `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
-- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này).
+- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này). Mỗi kết quả có `source_url` (file gốc, kèm trang) và `origin_url` (địa chỉ trang web, nếu nạp từ URL).
 
 ### Cài đặt bật/tắt chiến lược
 
@@ -210,6 +210,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `GET /experiments/reports`, `GET /experiments/reports/{id}`.
 - `GET /experiments/compare?ids=id1,id2,...` so sánh metrics và delta theo baseline.
 - `GET /health` kiểm tra liveness của tiến trình API.
+- `PATCH /admin/tenants/{id}` JSON `{"max_documents","max_memories","max_storage_bytes","rate_limit_rpm"}` đổi hạn mức, trường nào gửi mới đổi.
 - Các endpoint `/admin/*` luôn bị khóa `403` khi `AUTH_MODE=disabled` (trừ khi truyền đúng `X-Admin-Secret` khớp `ADMIN_BOOTSTRAP_KEY`).
 
 ## Boundaries

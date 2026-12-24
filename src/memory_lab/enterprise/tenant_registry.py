@@ -1,5 +1,7 @@
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import threading
 from typing import Any
 from memory_lab.core.config import Settings
@@ -50,9 +52,12 @@ class TenantContextRegistry:
         default_services: TenantServices,
         *,
         max_cached_tenants: int = 128,
+        get_tenant: Callable[[str], dict[str, Any] | None] = lambda _tenant_id: None,
     ):
         self.settings = settings
         self.default_services = default_services
+        self._get_tenant = get_tenant  # row with the quotas
+        default_services.store.limits = partial(get_tenant, settings.default_tenant_id)
         self.max_cached_tenants = max_cached_tenants
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, TenantServices] = OrderedDict()
@@ -73,6 +78,7 @@ class TenantContextRegistry:
             store = FileStore(
                 tenant_root, tenant_blobs(self.settings, base_blobs.store, safe_id) if base_blobs else None
             )
+            store.limits = partial(self._get_tenant, safe_id)
             ingestion = IngestionService(store)
 
             base_index: Any = self.default_services.pipeline.index

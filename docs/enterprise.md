@@ -69,7 +69,7 @@ curl -s http://localhost:8080/api/ready
 
 ## 3. Quy trình Onboarding Tenant & Phân quyền RBAC
 
-1. **Tạo tổ chức (Tenant) mới** với hạn mức riêng (`max_documents`, `max_memories`, `rate_limit_rpm`):
+1. **Tạo tổ chức (Tenant) mới** với hạn mức riêng (`max_documents`, `max_memories`, `max_storage_bytes`, `rate_limit_rpm`; đổi sau bằng `PATCH /admin/tenants/{id}`):
 
 ```bash
 curl -X POST http://localhost:8080/api/admin/tenants \

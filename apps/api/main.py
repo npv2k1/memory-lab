@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -40,7 +41,7 @@ from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.metrics import MetricsRegistry
 from memory_lab.enterprise.ratelimit import RateLimiter
-from memory_lab.enterprise.store import EnterpriseStore
+from memory_lab.enterprise.store import DEFAULT_MAX_STORAGE_BYTES, EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
 from memory_lab.enterprise.web_sources import WebSourceService
 from memory_lab.experiments.service import ExperimentService
@@ -53,7 +54,7 @@ from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
-from memory_lab.storage.filesystem.store import FileStore
+from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
@@ -78,7 +79,17 @@ class TenantCreateRequest(BaseModel):
     plan: str = "enterprise"
     max_documents: int = Field(default=10000, ge=1)
     max_memories: int = Field(default=100000, ge=1)
+    max_storage_bytes: int = Field(default=DEFAULT_MAX_STORAGE_BYTES, ge=1)
     rate_limit_rpm: int = Field(default=600, ge=0)
+
+
+class TenantLimitsUpdate(BaseModel):
+    """Only the fields sent change."""
+
+    max_documents: int = Field(default=1, ge=1)
+    max_memories: int = Field(default=1, ge=1)
+    max_storage_bytes: int = Field(default=1, ge=1)
+    rate_limit_rpm: int = Field(default=0, ge=0)
 
 
 class ApiKeyCreateRequest(BaseModel):
@@ -169,8 +180,8 @@ def create_app(
         atlas=atlas,
         mcp=mcp_server,
     )
-    registry = TenantContextRegistry(settings, default_services)
     ent_store = EnterpriseStore(store.root, settings.database_url)
+    registry = TenantContextRegistry(settings, default_services, get_tenant=ent_store.get_tenant)
     auth_service = AuthService(settings, ent_store)
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
@@ -321,6 +332,10 @@ def create_app(
     async def invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(QuotaExceeded)
+    async def quota_exceeded(_request, exc):
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
     @app.exception_handler(BlobStoreError)
     async def storage_unavailable(_request, exc):
         return JSONResponse(status_code=503, content={"detail": f"Object storage error: {exc}"})
@@ -415,8 +430,14 @@ def create_app(
             plan=payload.plan,
             max_documents=payload.max_documents,
             max_memories=payload.max_memories,
+            max_storage_bytes=payload.max_storage_bytes,
             rate_limit_rpm=payload.rate_limit_rpm,
         )
+
+    @app.patch("/admin/tenants/{tenant_id}")
+    def admin_update_tenant_limits(request: Request, tenant_id: str, payload: TenantLimitsUpdate):
+        resolve_admin(request)
+        return ent_store.update_tenant_limits(tenant_id, payload.model_dump(exclude_unset=True))
 
     @app.get("/admin/api-keys")
     def admin_list_api_keys(request: Request, tenant_id: str | None = Query(None)):
@@ -581,18 +602,16 @@ def create_app(
     ):
         """``bank_id`` falls back to the X-Memory-Bank header, then ``default``."""
         ctx, svc = resolve(request, "editor")
-        tenant = ent_store.get_tenant(ctx.tenant_id)
-        if tenant and len(svc.store.documents()) >= int(tenant["max_documents"]):
-            raise HTTPException(429, "Tenant max_documents quota reached")
-        content = file.file.read(settings.max_upload_bytes + 1)
-        if len(content) > settings.max_upload_bytes:
+        size = file.file.seek(0, os.SEEK_END)
+        file.file.seek(0)
+        if size > settings.max_upload_bytes:
             raise HTTPException(413, "File exceeds MAX_UPLOAD_BYTES")
-        if not content:
+        if not size:
             raise HTTPException(422, "File is empty")
         bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
         return svc.ingestion.ingest(
             file.filename or "document.txt",
-            content,
+            file.file,  # spooled to disk above 1 MB, so a large upload is never held in memory
             str(document_id) if document_id else None,
             bank_id=validate_bank_id(bank),
             tags=tags,
@@ -640,15 +659,32 @@ def create_app(
         return svc.pipeline.delete_document(identity, version=version)
 
     @app.get("/documents/{identity}/versions/{version}/source")
-    def source(request: Request, identity: str, version: str, presign: bool = Query(False)):
-        """The original file. ``presign=true`` redirects to a short-lived S3 link when the file is in S3."""
+    def source(
+        request: Request, identity: str, version: str, presign: bool = Query(False), download: bool = Query(False)
+    ):
+        """The original file, opened in the browser when it is a PDF or text and ``download`` is not set.
+
+        ``presign=true`` redirects to a short-lived S3 link when the file is in S3.
+        """
         _ctx, svc = resolve(request, "viewer")
         doc = svc.store.document(identity, version)
+        # HTML would run its scripts on this origin, so it is only ever downloaded.
+        viewable = doc.mime_type == "application/pdf" or (
+            doc.mime_type.startswith("text/") and doc.mime_type != "text/html"
+        )
+        inline = viewable and not download
         if presign and blob_store and doc.storage_key:
             return RedirectResponse(
-                blob_store.presign_get(doc.storage_key, settings.s3_presign_ttl_s, doc.filename), status_code=307
+                blob_store.presign_get(doc.storage_key, settings.s3_presign_ttl_s, doc.filename, inline=inline),
+                status_code=307,
             )
-        return FileResponse(svc.store.raw_path(doc), filename=doc.filename, media_type="application/octet-stream")
+        return FileResponse(
+            svc.store.raw_path(doc),
+            filename=doc.filename,
+            media_type=doc.mime_type or "application/octet-stream",
+            content_disposition_type="inline" if inline else "attachment",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     def _run_background_process(pipeline_svc: DocumentPipeline, identity: str, version: str, config: PipelineConfig):
         try:

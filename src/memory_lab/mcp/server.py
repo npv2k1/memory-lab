@@ -212,6 +212,7 @@ def _chunk_payload(chunk: Chunk) -> dict[str, Any]:
         "page_end": chunk.page_end,
         "text": chunk.text,
         "source_url": chunk.source_url,
+        "origin_url": chunk.source_uri,
     }
 
 

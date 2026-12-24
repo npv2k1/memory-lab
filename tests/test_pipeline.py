@@ -43,7 +43,9 @@ def test_upload_process_retry_search_source(tmp_path):
         url = f"/documents/{doc['id']}/versions/{doc['version']}"
         run = api.post(url + '/process', json={'parser': 'text'}).json()
         assert run['status'] == 'completed'
-        assert api.post(url + '/process', json={'parser': 'text'}).json() == run
+        again = api.post(url + '/process', json={'parser': 'text'}).json()
+        times = ('completed_at', 'updated_at')
+        assert {k: v for k, v in again.items() if k not in times} == {k: v for k, v in run.items() if k not in times}
         assert embeddings.calls == 1
         assert parser.calls == 1
         assert client.count(index.name(pipeline.namespace)).count == 1

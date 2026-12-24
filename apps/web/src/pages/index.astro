@@ -110,6 +110,18 @@ import '../styles/app.css';
           <select id="ask-doc-filter" class="filter-select" aria-label="Lọc theo tài liệu cụ thể">
             <option value="">Tài liệu: Tất cả</option>
           </select>
+
+          <select id="ask-type-filter" class="filter-select" aria-label="Lọc theo loại file">
+            <option value="">Loại file: Tất cả</option>
+          </select>
+
+          <select id="ask-tag-filter" class="filter-select" aria-label="Lọc theo nhãn">
+            <option value="">Nhãn: Tất cả</option>
+          </select>
+
+          <select id="ask-bank-filter" class="filter-select" aria-label="Lọc theo ngân hàng">
+            <option value="">Bank: Tất cả</option>
+          </select>
         </div>
 
         <!-- Only visible in Developer Mode -->
@@ -213,7 +225,7 @@ import '../styles/app.css';
             </div>
             <div>
               <label class="field-label" for="web-bank">Ngân hàng (bank)</label>
-              <input id="web-bank" class="input" placeholder="default" autocomplete="off" />
+              <input id="web-bank" class="input" placeholder="default" autocomplete="off" list="known-banks" />
             </div>
             <div>
               <label class="field-label" for="web-tags">Nhãn, cách nhau bằng dấu phẩy</label>
@@ -231,9 +243,27 @@ import '../styles/app.css';
           <div class="dropzone-sub">Hỗ trợ PDF, DOCX, Markdown, TXT, HTML và mã nguồn (py, js, ts, go, rs, java). Tài liệu sẽ tự động được xử lý ngay sau khi tải lên.</div>
         </div>
 
+        <div class="composer-options" style="border-top:0;margin:-8px 0 20px;">
+          <div>
+            <label class="field-label" for="upload-bank">Tải lên vào ngân hàng (bank)</label>
+            <input id="upload-bank" class="input" placeholder="default" autocomplete="off" list="known-banks" />
+          </div>
+          <div>
+            <label class="field-label" for="upload-tags">Gắn nhãn, cách nhau bằng dấu phẩy</label>
+            <input id="upload-tags" class="input" placeholder="hướng dẫn, api" autocomplete="off" />
+          </div>
+          <datalist id="known-banks"></datalist>
+        </div>
+
         <div id="web-sources" hidden>
           <h2 class="aside-title" style="margin-bottom:8px;">Nguồn web</h2>
           <div id="web-sources-list" class="doc-list" style="margin-bottom:20px;"></div>
+        </div>
+
+        <div id="docs-source-filter" class="ask-filters" style="justify-content:flex-start;margin-bottom:12px;" hidden>
+          <button type="button" class="chip is-active" data-docs-source="">Tất cả</button>
+          <button type="button" class="chip" data-docs-source="upload">Tải lên</button>
+          <button type="button" class="chip" data-docs-source="web">Từ web</button>
         </div>
 
         <div id="docs-list" class="doc-list"></div>
@@ -248,7 +278,8 @@ import '../styles/app.css';
             <p class="page-subtitle" id="doc-detail-meta"></p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <a id="doc-detail-download" class="btn btn-sm" href="#" download>Tải xuống</a>
+            <span id="doc-detail-links" style="display:contents;"></span>
+            <a id="doc-detail-download" class="btn btn-sm" href="#" download data-source-link>Tải xuống</a>
             <button type="button" class="btn btn-sm" id="doc-detail-reprocess">Xử lý lại</button>
           </div>
         </div>
@@ -936,6 +967,7 @@ let activeScreen = 'ask';
 let devMode = localStorage.getItem(STORAGE_KEYS.devMode) === '1';
 
 let docsCache: any[] = [];
+let docsSource = '';
 let memoriesCache: any[] = [];
 let topEntitiesCache: { id: string; name: string; type: string; mentions: number }[] = [];
 
@@ -1015,6 +1047,64 @@ async function apiFetch(path: string, init?: RequestInit) {
   if (res.status === 204) return null;
   return res.json();
 }
+
+function splitTags(value: string): string[] {
+  return value.split(',').map((t) => t.trim()).filter(Boolean);
+}
+
+/** PDF and text open in the browser; the server only lets HTML and other files be downloaded. */
+function isViewable(mime: string): boolean {
+  return mime === 'application/pdf' || (mime.startsWith('text/') && mime !== 'text/html');
+}
+
+function sourceHref(docId: string, version: string, download = false): string {
+  const path = `/documents/${encodeURIComponent(docId)}/versions/${encodeURIComponent(version)}/source`;
+  return esc(apiBase() + path + (download ? '?download=true' : ''));
+}
+
+/** Links to read the original: the PDF at its page, the text file, or the web page it came from. */
+function citationLinks(chunk: any, page: number | null | undefined): string {
+  const links: string[] = [];
+  if (isViewable(chunk.mime_type || '')) {
+    const atPage = chunk.mime_type === 'application/pdf' && page != null;
+    const href = sourceHref(chunk.document_id, chunk.version) + (atPage ? `#page=${page}` : '');
+    links.push(`<a class="btn btn-sm" href="${href}" target="_blank" rel="noopener" data-source-link>${atPage ? `Mở trang ${page}` : 'Mở tệp gốc'}</a>`);
+  }
+  if (chunk.source_uri) {
+    links.push(`<a class="btn btn-sm" href="${esc(chunk.source_uri)}" target="_blank" rel="noopener noreferrer">Mở trang web</a>`);
+  }
+  return links.join('');
+}
+
+/** A plain link cannot send the API key or tenant, so fetch the file first when those are set. */
+async function openSourceWithHeaders(link: HTMLAnchorElement) {
+  const tab = link.target ? window.open('', '_blank') : null; // before the await, or it is blocked as a pop-up
+  try {
+    const [url, hash] = link.href.split('#');
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blobUrl = URL.createObjectURL(await res.blob());
+    if (tab) {
+      tab.location.href = hash ? `${blobUrl}#${hash}` : blobUrl;
+    } else {
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = link.download || 'document';
+      a.click();
+    }
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+  } catch (err: any) {
+    tab?.close();
+    toast(`Không thể mở tệp gốc: ${err.message}`, 'err');
+  }
+}
+
+document.addEventListener('click', (ev) => {
+  const link = (ev.target as HTMLElement).closest?.<HTMLAnchorElement>('a[data-source-link]');
+  if (!link || !Object.keys(authHeaders()).length) return;
+  ev.preventDefault();
+  openSourceWithHeaders(link);
+});
 
 function formatBytes(bytes: number): string {
   if (!bytes) return '0 B';
@@ -1140,6 +1230,26 @@ async function checkHealth() {
 
 // ==================== SCREEN 1: HỎI ====================
 
+const MIME_LABELS: Record<string, string> = {
+  'application/pdf': 'PDF',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word',
+  'text/markdown': 'Markdown',
+  'text/plain': 'Văn bản',
+  'text/html': 'HTML',
+};
+
+/** One option per distinct value; hidden while there is nothing to choose between. */
+function fillFilter(id: string, label: string, values: string[], text: (value: string) => string = (v) => v) {
+  const select = $select(id);
+  const previous = select.value;
+  const distinct = Array.from(new Set(values.filter(Boolean))).sort();
+  select.innerHTML =
+    `<option value="">${label}: Tất cả</option>` +
+    distinct.map((v) => `<option value="${esc(v)}">${esc(text(v))}</option>`).join('');
+  if (distinct.includes(previous)) select.value = previous;
+  select.hidden = distinct.length < (id === 'ask-tag-filter' ? 1 : 2);
+}
+
 async function loadAskIdleData() {
   try {
     const [docs, mems] = await Promise.all([
@@ -1159,6 +1269,10 @@ async function loadAskIdleData() {
       `<option value="">Tài liệu: Tất cả</option>` +
       docsCache.map((d) => `<option value="${esc(d.id)}">${esc(d.filename)}</option>`).join('');
     if (prevDoc) docSel.value = prevDoc;
+
+    fillFilter('ask-type-filter', 'Loại file', docsCache.map((d) => d.mime_type), (m) => MIME_LABELS[m] || m);
+    fillFilter('ask-tag-filter', 'Nhãn', docsCache.flatMap((d) => d.tags || []));
+    fillFilter('ask-bank-filter', 'Bank', [...docsCache, ...memoriesCache].map((x) => x.bank_id));
 
     const months = Array.from(
       new Set(memoriesCache.map((m) => String(m.timestamp || '').slice(0, 7)).filter((s) => /^\d{4}-\d{2}$/.test(s)))
@@ -1258,6 +1372,14 @@ async function runAskSearch() {
   if (docId) params.set('document_id', docId);
   const tb = $select('ask-time-filter').value;
   if (tb) params.set('temporal_bucket', tb);
+  const mime = $select('ask-type-filter').value;
+  const tag = $select('ask-tag-filter').value;
+  const bank = $select('ask-bank-filter').value;
+  if (mime) params.set('mime_type', mime);
+  if (tag) params.set('tag', tag);
+  if (bank) params.set('bank_id', bank);
+  // Memories have no file type or document tag, so these filters leave documents only.
+  if ((mime || tag) && askScope === 'all') params.set('scope', 'documents');
 
   $('ask-hero').classList.add('has-results');
   $('ask-idle').hidden = true;
@@ -1403,9 +1525,10 @@ function openReadingDrawer(item: any, query: string) {
       <div class="drawer-passage">${highlightText(d.chunk.text, query)}</div>
       ${nextHtml}
       ${entHtml}
-      <div style="display:flex;gap:8px;padding-top:10px;border-top:1px solid var(--border);">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;padding-top:10px;border-top:1px solid var(--border);">
         <button type="button" class="btn btn-primary btn-sm" id="btn-drawer-open-doc">Đọc toàn bộ tài liệu</button>
-        <a class="btn btn-sm" href="${esc(apiBase() + d.source_url)}" download>Tải tệp gốc</a>
+        ${citationLinks(d.chunk, d.chunk.page_start ?? d.page)}
+        <a class="btn btn-sm" href="${sourceHref(d.chunk.document_id, d.chunk.version, true)}" download="${esc(d.filename)}" data-source-link>Tải tệp gốc</a>
       </div>
     `;
     $('btn-drawer-open-doc')?.addEventListener('click', () => {
@@ -1576,7 +1699,7 @@ async function addWebSource() {
         max_pages: Number(value('web-max-pages')),
         refresh_interval_hours: value('web-interval') ? Number(value('web-interval')) : null,
         bank_id: value('web-bank') || null,
-        tags: value('web-tags').split(',').map((t) => t.trim()).filter(Boolean),
+        tags: splitTags(value('web-tags')),
       }),
     });
     ($('web-url') as HTMLInputElement).value = '';
@@ -1651,6 +1774,13 @@ function renderFiveStepBar(run: any): string {
 
 function renderDocumentsList() {
   const wrap = $('docs-list');
+  $('known-banks').innerHTML = Array.from(new Set(docsCache.map((d) => d.bank_id))).map((b) => `<option value="${esc(b)}"></option>`).join('');
+  $('docs-source-filter').hidden = !docsCache.some((d) => d.source === 'web');
+  if ($('docs-source-filter').hidden) docsSource = '';
+  document.querySelectorAll<HTMLElement>('[data-docs-source]').forEach((chip) => {
+    chip.classList.toggle('is-active', chip.dataset.docsSource === docsSource);
+  });
+  const shown = docsCache.filter((d) => !docsSource || (d.source === 'web') === (docsSource === 'web'));
   if (!docsCache.length) {
     wrap.innerHTML = `
       <div class="card empty-state">
@@ -1661,9 +1791,15 @@ function renderDocumentsList() {
     return;
   }
 
-  wrap.innerHTML = docsCache
+  if (!shown.length) {
+    wrap.innerHTML = `<div class="card empty-state"><div class="empty-title">Chưa có tài liệu tải lên</div></div>`;
+    return;
+  }
+
+  wrap.innerHTML = shown
     .map((d) => {
       const run = d.latest_run;
+      const labels = [d.bank_id !== 'default' && `Bank ${d.bank_id}`, ...(d.tags || []).map((t: string) => `#${t}`)].filter(Boolean);
       const chunksLabel = run?.chunk_count ? `${run.chunk_count} đoạn` : formatBytes(d.size_bytes);
       const updated = formatRelativeTime(run?.updated_at || d.updated_ts);
       const errDetail =
@@ -1679,7 +1815,7 @@ function renderDocumentsList() {
               <span class="doc-ext">${esc(d.extension || 'txt')}</span>
               <span class="doc-filename">${esc(d.filename)}</span>
             </div>
-            <div class="doc-meta-line">${esc(chunksLabel)} ${updated ? '· Cập nhật ' + esc(updated) : ''}</div>
+            <div class="doc-meta-line">${esc(chunksLabel)} ${updated ? '· Cập nhật ' + esc(updated) : ''}${labels.length ? ' · ' + esc(labels.join(' · ')) : ''}</div>
             ${errDetail}
           </div>
 
@@ -1690,7 +1826,8 @@ function renderDocumentsList() {
             <div class="doc-menu" data-menu-panel="${esc(d.id)}:${esc(d.version)}" hidden>
               <button type="button" data-doc-reprocess="${esc(d.id)}" data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}">Xử lý lại</button>
               <button type="button" data-doc-reprocess-opts="${esc(d.id)}" data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}">Xử lý lại với tuỳ chọn…</button>
-              <a href="${esc(apiBase())}/documents/${esc(d.id)}/versions/${esc(d.version)}/source" download="${esc(d.filename)}">Tải xuống</a>
+              ${d.source_uri ? `<a href="${esc(d.source_uri)}" target="_blank" rel="noopener noreferrer">Mở trang web</a>` : ''}
+              <a href="${sourceHref(d.id, d.version, true)}" download="${esc(d.filename)}" data-source-link>Tải xuống</a>
               <button type="button" class="is-danger" data-doc-delete="${esc(d.id)}" data-doc-name="${esc(d.filename)}">Xoá tài liệu</button>
             </div>
           </div>
@@ -1759,8 +1896,11 @@ async function uploadAndAutoProcessFiles(files: FileList | File[]) {
     try {
       const form = new FormData();
       form.append('file', file);
+      const params = new URLSearchParams(splitTags($input('upload-tags').value).map((t) => ['tags', t]));
+      const bank = $input('upload-bank').value.trim();
+      if (bank) params.set('bank_id', bank);
       toast(`Đang tải lên “${file.name}”…`);
-      const doc = await apiFetch('/documents', { method: 'POST', body: form });
+      const doc = await apiFetch(`/documents?${params}`, { method: 'POST', body: form });
       await loadDocuments();
       await triggerBackgroundProcess(doc.id, doc.version, doc.filename, {}); // server fills in /settings/features
     } catch (err: any) {
@@ -1884,8 +2024,10 @@ async function openDocumentDetail(docId: string, version: string) {
     $('doc-detail-meta').textContent = `${detail.chunks.length} đoạn · ${formatBytes(doc.size_bytes)} · ${statusText}`;
 
     const dl = $('doc-detail-download') as HTMLAnchorElement;
-    dl.href = apiBase() + doc.source_url;
+    dl.href = `${apiBase()}${doc.source_url}?download=true`;
     dl.download = doc.filename;
+
+    $('doc-detail-links').innerHTML = citationLinks({ ...doc, document_id: doc.id }, null);
 
     // Dev metadata bar
     $('doc-detail-dev-bar').hidden = !devMode;
@@ -1934,7 +2076,11 @@ async function openDocumentDetail(docId: string, version: string) {
           <article class="prose-chunk" id="doc-chunk-${c.index}">
             <div class="prose-chunk-head">
               <span class="prose-chunk-heading">${esc(c.heading || `Đoạn ${c.index + 1}`)}</span>
-              <span>${c.page != null ? `Trang ${c.page}` : `#${c.index + 1}`}</span>
+              ${
+                c.page != null && doc.mime_type === 'application/pdf'
+                  ? `<a href="${sourceHref(doc.id, doc.version)}#page=${c.page}" target="_blank" rel="noopener" data-source-link>Mở trang ${c.page}</a>`
+                  : `<span>${c.page != null ? `Trang ${c.page}` : `#${c.index + 1}`}</span>`
+              }
             </div>
             <div class="prose-chunk-body">${esc(c.text)}</div>
           </article>
@@ -2757,9 +2903,11 @@ document.querySelectorAll<HTMLButtonElement>('[data-ask-scope]').forEach((btn) =
 $('ask-time-filter').addEventListener('change', () => {
   if ($input('ask-input').value.trim()) runAskSearch();
 });
-$('ask-doc-filter').addEventListener('change', () => {
-  if ($input('ask-input').value.trim()) runAskSearch();
-});
+for (const id of ['ask-doc-filter', 'ask-type-filter', 'ask-tag-filter', 'ask-bank-filter']) {
+  $(id).addEventListener('change', () => {
+    if ($input('ask-input').value.trim()) runAskSearch();
+  });
+}
 $('ask-dev-doc-mode').addEventListener('change', () => {
   if ($input('ask-input').value.trim()) runAskSearch();
 });
@@ -2778,6 +2926,12 @@ const dropzone = $('doc-dropzone');
 const fileInput = $input('doc-file-input');
 
 $('btn-pick-files').addEventListener('click', () => fileInput.click());
+document.querySelectorAll<HTMLElement>('[data-docs-source]').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    docsSource = chip.dataset.docsSource!;
+    renderDocumentsList();
+  });
+});
 $('btn-toggle-web-form').addEventListener('click', () => toggleWebForm($('web-source-form').hidden));
 $('web-source-form').addEventListener('submit', (ev) => {
   ev.preventDefault();

@@ -2,6 +2,7 @@
 
 import argparse
 import gzip
+import io
 import json
 import sys
 
@@ -44,7 +45,7 @@ def migrate_blobs(settings: Settings, blob_store: BlobStore, *, delete_local: bo
                         "size_bytes": len(content),
                     }
                 ),
-                content,
+                io.BytesIO(content),
             )
             if delete_local:
                 path.unlink()

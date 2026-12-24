@@ -4,20 +4,27 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import uuid4
 from memory_lab.core.models import Document, DocumentSource, utc_now_iso
 from memory_lab.storage.blob.documents import DocumentBlobs
 from memory_lab.storage.filesystem.mime import SUPPORTED_SUFFIXES, sniff_mime
 
 CACHE_DIR = "cache/blobs"
+CHUNK_BYTES = 1024 * 1024
 CACHE_MIN_AGE_S = 600  # a file used this recently may still be open in a parser
 
 
 def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+class QuotaExceeded(RuntimeError):
+    """The tenant may not store this document."""
 
 
 class FileStore:
@@ -26,6 +33,8 @@ class FileStore:
     def __init__(self, root: Path, blobs: DocumentBlobs | None = None):
         self.root = root
         self.blobs = blobs
+        # Returns the tenant row with max_documents and max_storage_bytes; None = no limits.
+        self.limits: Callable[[], dict[str, Any] | None] = lambda: None
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -34,12 +43,13 @@ class FileStore:
             raise ValueError("Invalid artifact path")
         return result
 
-    def write(self, key: str, value: bytes) -> None:
+    def write(self, key: str, value: bytes | BinaryIO) -> None:
         path = self.path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid4().hex}")
         try:
-            temporary.write_bytes(value)
+            with temporary.open("wb") as target:
+                shutil.copyfileobj(BytesIO(value) if isinstance(value, bytes) else value, target, CHUNK_BYTES)
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
@@ -64,7 +74,7 @@ class FileStore:
     def ingest(
         self,
         filename: str,
-        content: bytes,
+        content: bytes | BinaryIO,
         document_id: str | None = None,
         *,
         bank_id: str = "default",
@@ -74,7 +84,14 @@ class FileStore:
         origin: dict[str, Any] | None = None,
     ) -> Document:
         """``origin`` holds the web fields of ``Document``; they are refreshed when the content is already stored."""
-        content_hash = digest(content)
+        stream = BytesIO(content) if isinstance(content, bytes) else content
+        sha256, size, head = hashlib.sha256(), 0, b""
+        while block := stream.read(CHUNK_BYTES):
+            sha256.update(block)
+            size += len(block)
+            head = head or block
+        stream.seek(0)
+        content_hash = sha256.hexdigest()
         # Exact upload retries share identity; explicit ID adds a content-addressed version.
         # Other banks get their own identity so the same file can live in two banks.
         identity = document_id or (
@@ -97,27 +114,45 @@ class FileStore:
                 filename=Path(filename).name,
                 content_hash=content_hash,
                 bank_id=bank_id,
-                mime_type=sniff_mime(filename, content),
-                size_bytes=len(content),
+                mime_type=sniff_mime(filename, head),
+                size_bytes=size,
                 source=source,
                 tags=list(dict.fromkeys(t.strip() for t in tags or [] if t.strip())),
                 created_by=created_by,
                 created_at=utc_now_iso(),
                 **(origin or {}),
             )
+            self._check_limits(doc)
             if self.blobs:
-                return self.store_original(doc, content)
-            self.write(f"{key}/raw{suffix}", content)
+                return self.store_original(doc, stream)
+            self.write(f"{key}/raw{suffix}", stream)
             self.put(f"{key}/metadata.json", doc.model_dump())
             return doc
 
-    def store_original(self, doc: Document, content: bytes) -> Document:
+    def usage(self) -> tuple[set[str], dict[str, int]]:
+        """(document ids, size of every stored original); in S3 equal files share one object."""
+        docs = [Document.model_validate(row) for row in self.documents()]
+        sizes = {doc.storage_key or f"{doc.id}/{doc.version}": self.raw_info(doc)[0] for doc in docs}
+        return {doc.id for doc in docs}, sizes
+
+    def _check_limits(self, doc: Document) -> None:
+        limits = self.limits()
+        if limits is None:
+            return
+        ids, sizes = self.usage()
+        if doc.id not in ids and len(ids) >= int(limits["max_documents"]):
+            raise QuotaExceeded("Tenant max_documents quota reached")
+        stored = self.blobs is not None and self.blobs.blob_key(doc.content_hash) in sizes
+        if not stored and sum(sizes.values()) + (doc.size_bytes or 0) > int(limits["max_storage_bytes"]):
+            raise QuotaExceeded("Tenant max_storage_bytes quota reached")
+
+    def store_original(self, doc: Document, content: BinaryIO) -> Document:
         """Upload to the object store, then commit metadata. A failure leaves no visible document."""
         assert self.blobs is not None
         doc = doc.model_copy(update={"storage_key": self.blobs.blob_key(doc.content_hash)})
         # Same lock as delete_original: a delete must not drop a blob this upload just found.
         with self.lock(f"blob_{doc.content_hash}"):
-            self.blobs.put_original(doc.content_hash, content, doc.mime_type)
+            self.blobs.put_original(doc.content_hash, content, doc.size_bytes or 0, doc.mime_type)
             self.blobs.put_metadata(doc)
             self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
         return doc

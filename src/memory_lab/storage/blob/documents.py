@@ -11,7 +11,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
-from typing import Any
+from typing import Any, BinaryIO
 
 from memory_lab.core.config import Settings
 from memory_lab.core.contracts import BlobStore
@@ -64,10 +64,10 @@ class DocumentBlobs:
     def version_prefix(self, doc: Document) -> str:
         return f"{self.root}/b/{_segment(doc.bank_id)}/docs/{_segment(doc.id)}/v/{_segment(doc.version)}"
 
-    def put_original(self, sha256: str, content: bytes, mime_type: str) -> None:
+    def put_original(self, sha256: str, content: BinaryIO, size: int, mime_type: str) -> None:
         key = self.blob_key(sha256)
-        if self.store.head(key) != len(content):
-            self.store.put(key, content, mime_type or "application/octet-stream")
+        if self.store.head(key) != size:
+            self.store.put_stream(key, content, size, mime_type or "application/octet-stream")
 
     def put_metadata(self, doc: Document) -> None:
         self.store.put(f"{self.version_prefix(doc)}/meta.json", doc.model_dump_json().encode(), "application/json")
