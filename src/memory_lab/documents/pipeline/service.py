@@ -1,6 +1,7 @@
 import json
 import logging
 import shutil
+from typing import NamedTuple
 from memory_lab.observability import action_log
 from memory_lab.core.contracts import EmbeddingProvider, SparseIndex, VectorIndex
 from memory_lab.core.models import (
@@ -11,6 +12,7 @@ from memory_lab.core.models import (
     RerankCandidate,
     RerankMode,
     SearchMode,
+    VersionScope,
     utc_now_iso,
 )
 from memory_lab.documents.chunkers.metadata import annotate_chunks
@@ -33,6 +35,11 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
     "enrich": ["enriched.json"],
     "index": ["vectors.json"],
 }
+
+
+class LatestRuns(NamedTuple):
+    runs: dict[tuple[str, str], str]  # (document_id, version) -> newest completed run
+    versions: dict[str, str]  # document_id -> newest version with a completed run
 
 
 class DocumentPipeline:
@@ -421,54 +428,63 @@ class DocumentPipeline:
             "deleted_runs": deleted_runs,
         }
 
-    def _latest_completed_runs(self) -> dict[tuple[str, str], str]:
-        """Map (document_id, version) -> most recent completed pipeline_run_id in active namespace."""
-        latest: dict[tuple[str, str], tuple[str, float, str]] = {}
-        runs_root = self.store.path("runs")
-        if not runs_root.exists():
-            return {}
-        for manifest_path in runs_root.glob("*/manifest.json"):
+    def latest_runs(self) -> LatestRuns:
+        """One manifest scan of the active namespace: newest completed run per version, newest version per document.
+
+        The newest version is the one uploaded last among those with a completed run, so a version
+        still being processed does not hide the one that is searchable.
+        """
+        newest: dict[tuple[str, str], tuple[str, float, str]] = {}
+        for manifest_path in self.store.path("runs").glob("*/manifest.json"):
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except Exception:
+                mtime = manifest_path.stat().st_mtime
+            except (OSError, ValueError):
                 continue
             if manifest.get("status") != "completed":
                 continue
             ns = (manifest.get("config") or {}).get("embedding_namespace")
             if ns and ns != self.namespace:
                 continue
-            doc_id = manifest.get("document_id")
-            ver = manifest.get("version")
-            run_id = manifest.get("pipeline_run_id") or manifest_path.parent.name
+            doc_id, ver = manifest.get("document_id"), manifest.get("version")
             if not doc_id or not ver:
                 continue
             ts = str(manifest.get("completed_at") or manifest.get("updated_at") or "")
-            mtime = manifest_path.stat().st_mtime
-            key = (doc_id, ver)
-            prev = latest.get(key)
-            if prev is None or (ts, mtime, run_id) > prev:
-                latest[key] = (ts, mtime, run_id)
-        return {k: v[2] for k, v in latest.items()}
+            candidate = (ts, mtime, manifest.get("pipeline_run_id") or manifest_path.parent.name)
+            newest[(doc_id, ver)] = max(candidate, newest.get((doc_id, ver), candidate))
 
-    def _dedupe_hits(self, hits: list[Evidence], limit: int) -> list[Evidence]:
-        if not hits:
-            return []
-        latest_runs = self._latest_completed_runs()
-        deduped: list[Evidence] = []
+        versions: dict[str, tuple[str, float, str]] = {}
+        for doc_id, ver in newest:
+            metadata = self.store.path(f"documents/{doc_id}/{ver}/metadata.json")
+            try:
+                # created_at has whole seconds, so the file time orders uploads within one second.
+                uploaded = (self.store.document(doc_id, ver).created_at or "", metadata.stat().st_mtime, ver)
+            except FileNotFoundError:
+                uploaded = ("", 0.0, ver)
+            versions[doc_id] = max(uploaded, versions.get(doc_id, uploaded))
+        return LatestRuns({k: v[2] for k, v in newest.items()}, {k: v[2] for k, v in versions.items()})
+
+    def _select_hits(self, hits: list[Evidence], limit: int, *, dedupe: bool, latest_only: bool) -> list[Evidence]:
+        """Drop hits from older versions (``latest_only``), and from older runs or with repeated text (``dedupe``)."""
+        if not hits or not (dedupe or latest_only):
+            return hits[:limit]
+        latest = self.latest_runs()
+        selected: list[Evidence] = []
         seen_signatures: set[tuple[str, str, str]] = set()
         for hit in hits:
-            doc_ver = (hit.chunk.document_id, hit.chunk.version)
-            preferred_run = latest_runs.get(doc_ver)
-            if preferred_run and hit.chunk.pipeline_run_id != preferred_run:
+            chunk = hit.chunk
+            if latest_only and latest.versions.get(chunk.document_id, chunk.version) != chunk.version:
                 continue
-            sig = (hit.chunk.document_id, hit.chunk.version, " ".join(hit.chunk.text.split()).lower())
-            if sig in seen_signatures:
-                continue
-            seen_signatures.add(sig)
-            deduped.append(hit)
-            if len(deduped) >= limit:
+            if dedupe:
+                run_id = latest.runs.get((chunk.document_id, chunk.version), chunk.pipeline_run_id)
+                sig = (chunk.document_id, chunk.version, " ".join(chunk.text.split()).lower())
+                if chunk.pipeline_run_id != run_id or sig in seen_signatures:
+                    continue
+                seen_signatures.add(sig)
+            selected.append(hit)
+            if len(selected) >= limit:
                 break
-        return deduped
+        return selected
 
     def search(
         self,
@@ -483,16 +499,20 @@ class DocumentPipeline:
         rerank: RerankMode | None = None,
         mmr_lambda: float | None = None,
         filters: dict[str, str] | None = None,
+        versions: VersionScope = "latest",
     ) -> list[Evidence]:
-        """``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language."""
+        """``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language.
+
+        ``versions`` is ignored when ``version`` or ``pipeline_run_id`` already names one.
+        """
         with action_log.span(
             "search", f"documents.{mode}", query=query, limit=limit, document_id=document_id,
-            version=version, pipeline_run_id=pipeline_run_id, dedupe=dedupe,
+            version=version, pipeline_run_id=pipeline_run_id, dedupe=dedupe, versions=versions,
         ) as span:
             hits = self._search(
                 query, limit, document_id=document_id, version=version,
                 pipeline_run_id=pipeline_run_id, mode=mode, dedupe=dedupe,
-                rerank=rerank, mmr_lambda=mmr_lambda, span=span, filters=filters,
+                rerank=rerank, mmr_lambda=mmr_lambda, span=span, filters=filters, versions=versions,
             )
             span["hits"] = len(hits)
             return hits
@@ -511,6 +531,7 @@ class DocumentPipeline:
         mmr_lambda: float | None = None,
         span: dict | None = None,
         filters: dict[str, str] | None = None,
+        versions: VersionScope = "latest",
     ) -> list[Evidence]:
         filters = {
             k: v
@@ -524,16 +545,20 @@ class DocumentPipeline:
         } or None
 
         should_dedupe = dedupe and pipeline_run_id is None
-        fetch_limit = max(limit * 4, 20) if should_dedupe else limit
+        latest_only = versions == "latest" and not version and not pipeline_run_id
+        fetch_limit = max(limit * 4, 40) if should_dedupe or latest_only else limit
+
+        def select(hits: list[Evidence], count: int) -> list[Evidence]:
+            return self._select_hits(hits, count, dedupe=should_dedupe, latest_only=latest_only)
 
         if mode == "sparse":
             raw = self.sparse_index.search(query, fetch_limit, self.namespace, filters=filters)
-            return self._dedupe_hits(raw, limit) if should_dedupe else raw[:limit]
+            return select(raw, limit)
 
         if mode == "dense":
             vector = self.embedding.embed([query])[0]
             raw = self._dense_search(vector, fetch_limit, filters)
-            return self._dedupe_hits(raw, limit) if should_dedupe else raw[:limit]
+            return select(raw, limit)
 
         if mode == "hybrid":
             candidate_limit = max(fetch_limit * 2, 20)
@@ -548,10 +573,9 @@ class DocumentPipeline:
             rerank_mode = self.rerank.resolve(rerank)
             if rerank_mode == "none" and mmr_lambda is None and self.rerank.mmr_lambda is None:
                 fused = fuse_evidence(dense_hits, sparse_hits, fetch_limit)
-                return self._dedupe_hits(fused, limit) if should_dedupe else fused[:limit]
+                return select(fused, limit)
             pool = max(limit, self.rerank.top_n)
-            fused = fuse_evidence(dense_hits, sparse_hits, max(fetch_limit, pool))
-            fused = self._dedupe_hits(fused, pool) if should_dedupe else fused[:pool]
+            fused = select(fuse_evidence(dense_hits, sparse_hits, max(fetch_limit, pool)), pool)
             return self._rerank_evidence(query, fused, limit, rerank_mode, mmr_lambda, span)
 
         raise ValueError(f"Unsupported search mode: {mode}")

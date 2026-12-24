@@ -159,6 +159,7 @@ class EnrichmentArtifact(BaseModel):
 MemoryStrategyName = Literal["vector", "graph", "zero_token", "hybrid"]
 PipelineStageName = Literal["parse", "normalize", "chunk", "enrich", "index"]
 SearchMode = Literal["dense", "sparse", "hybrid"]
+VersionScope = Literal["latest", "all"]  # document versions a search returns
 
 
 class InteractionTrace(BaseModel):

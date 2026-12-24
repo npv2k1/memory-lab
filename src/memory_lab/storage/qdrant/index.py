@@ -14,7 +14,10 @@ def create_qdrant_client(qdrant_url: str) -> QdrantClient:
     return QdrantClient(url=qdrant_url)
 
 
-CHUNK_PAYLOAD_INDEXES = ("bank_id", "document_id", "pipeline_run_id", "mime_type", "tags")
+CHUNK_PAYLOAD_INDEXES = (
+    "tenant_id", "bank_id", "document_id", "version", "pipeline_run_id",
+    "mime_type", "tags", "element_type", "language",
+)
 
 
 class QdrantIndex:
