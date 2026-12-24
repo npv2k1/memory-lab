@@ -238,7 +238,7 @@ def test_finding_5_7_10_dedupe_background_progress_and_delete(tmp_path):
         assert api.get(f"/runs/{run1['pipeline_run_id']}/manifest").status_code == 404
 
         # #10: Delete document removes document, remaining run2, Qdrant points, and BM25 entries
-        del_doc = api.delete(f"/documents/{doc['id']}")
+        del_doc = api.delete(f"/documents/{doc['id']}", params={"purge": True})
         assert del_doc.status_code == 200
         assert del_doc.json()["deleted"] is True
         assert run2_id in del_doc.json()["deleted_runs"]

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from io import BytesIO
 from typing import BinaryIO
@@ -193,14 +194,20 @@ class S3BlobStore:
         self._request("DELETE", key, missing_ok=True)
 
     def list(self, prefix: str) -> list[str]:
-        keys: list[str] = []
+        return [key for (key,) in self._list(prefix, "Key")]
+
+    def list_modified(self, prefix: str) -> dict[str, datetime]:
+        return {key: datetime.fromisoformat(at) for key, at in self._list(prefix, "Key", "LastModified")}
+
+    def _list(self, prefix: str, *tags: str) -> Iterator[tuple[str, ...]]:
+        """The given fields of every object, page by page."""
         params = {"list-type": "2", "prefix": prefix}
         while True:
             body = self._request("GET", params=params).content
-            keys += _xml_values(body, "Key")
+            yield from zip(*(_xml_values(body, tag) for tag in tags), strict=True)
             token = "".join(_xml_values(body, "NextContinuationToken")[:1])
             if not token:
-                return keys
+                return
             params["continuation-token"] = token
 
     def presign_get(self, key: str, ttl: int, filename: str | None = None, *, inline: bool = False) -> str:

@@ -14,12 +14,15 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from memory_lab.core.config import Settings
 from memory_lab.core.models import (
+    SIZE_FIELDS,
     ChunkerName,
     MemoryStrategyName,
     ParserName,
     PipelineConfig,
     RerankMode,
     SearchMode,
+    SizeUnit,
+    resolve_sizes,
     utc_now_iso,
 )
 from memory_lab.documents.pipeline.service import DocumentPipeline
@@ -48,8 +51,9 @@ class FeatureSettings(BaseModel):
     # Document processing, used for fields a process request leaves out
     parser: ParserName = "auto"
     chunker: ChunkerName = "auto"
-    chunk_size: int = Field(default=1200, ge=100, le=10000)
-    overlap: int = Field(default=150, ge=0)
+    size_unit: SizeUnit = "tokens"
+    chunk_size: int = Field(default=512, ge=100, le=10000)
+    overlap: int = Field(default=64, ge=0)
     contextual_header: bool = True
     enrich: bool = True
 
@@ -63,7 +67,9 @@ class FeatureSettings(BaseModel):
 
     @classmethod
     def from_env(cls, settings: Settings) -> FeatureSettings:
+        env_names = {"size_unit": "default_size_unit", "chunk_size": "default_chunk_size", "overlap": "default_chunk_overlap"}
         return cls(
+            **resolve_sizes({k: getattr(settings, v) for k, v in env_names.items() if v in settings.model_fields_set}),
             reranker=settings.default_reranker,
             rerank_top_n=settings.rerank_top_n,
             mmr_lambda=settings.mmr_lambda,
@@ -72,8 +78,6 @@ class FeatureSettings(BaseModel):
             memory_classifier=settings.memory_classifier,
             parser=settings.default_parser,
             chunker=settings.default_chunker,
-            chunk_size=settings.default_chunk_size,
-            overlap=settings.default_chunk_overlap,
             contextual_header=settings.contextual_header,
             enrich=settings.enrich_documents,
         )
@@ -82,7 +86,7 @@ class FeatureSettings(BaseModel):
         """Fields set in the request win; the rest come from these settings."""
         defaults = {name: getattr(self, name) for name in PipelineConfig.model_fields}
         requested = request.model_dump(exclude_unset=True) if request else {}
-        return PipelineConfig(**{**defaults, **requested})
+        return PipelineConfig(**{**defaults, **requested, **resolve_sizes(requested, defaults)})
 
 
 def _messages(exc: ValidationError) -> str:
@@ -105,8 +109,9 @@ class FeatureSettingsService:
 
     def current(self, store: FileStore) -> FeatureSettings:
         overrides = self._read(store).get("overrides", {})
+        defaults = self.defaults.model_dump()
         try:
-            return FeatureSettings.model_validate({**self.defaults.model_dump(), **overrides})
+            return FeatureSettings.model_validate({**defaults, **overrides, **resolve_sizes(overrides, defaults)})
         except ValidationError as exc:
             # New environment defaults can clash with saved values; every request reads these settings.
             logger.warning("Saved feature settings ignored, using environment defaults: %s", _messages(exc))
@@ -133,8 +138,13 @@ class FeatureSettingsService:
             raise ValueError(f"Unknown settings: {', '.join(unknown)}")
         with store.lock("feature_settings"):
             overrides = {**self._read(store).get("overrides", {}), **changes}
+            defaults = self.defaults.model_dump()
+            if any(name in changes for name in SIZE_FIELDS):  # saved together: a size means nothing without its unit
+                overrides |= resolve_sizes(changes, self.current(store).model_dump())
             try:
-                valid = FeatureSettings.model_validate({**self.defaults.model_dump(), **overrides}).model_dump()
+                valid = FeatureSettings.model_validate(
+                    {**defaults, **overrides, **resolve_sizes(overrides, defaults)}
+                ).model_dump()
             except ValidationError as exc:
                 raise ValueError(_messages(exc)) from exc
             store.put(SETTINGS_KEY, {"overrides": {k: valid[k] for k in overrides}, "updated_at": utc_now_iso()})

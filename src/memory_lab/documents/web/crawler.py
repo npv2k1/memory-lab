@@ -46,6 +46,7 @@ class WebCrawler:
         counts = dict.fromkeys(("added", "updated", "unchanged", "missing", "deleted", "failed"), 0)
         errors: list[str] = []
         self._processed = set(self.pipeline.latest_runs().runs)
+        trashed = self.store.trashed()
         host = urlsplit(source.root_url).netloc
         queue = deque([(source.root_url, 0)])
         known = deque(pages)  # pages no longer linked still need a check
@@ -60,6 +61,11 @@ class WebCrawler:
             seen.add(url)
             visited += 1
             page = pages.get(url)
+            if page and (page.document_id, page.version) in trashed:  # by a user: leave it there
+                counts["unchanged"] += 1
+                if depth < source.max_depth:
+                    queue.extend((link, depth + 1) for link in page.links)
+                continue
             stored = page is not None and self._stored(page)
             try:
                 result = self.fetcher.fetch(
@@ -89,7 +95,10 @@ class WebCrawler:
         return {"source_id": source.id, "visited": visited, **counts, "errors": errors[:20]}
 
     def _stored(self, page: WebPage) -> bool:
-        return self.store.path(f"documents/{page.document_id}/{page.version}/metadata.json").exists()
+        try:
+            return self.store.document(page.document_id, page.version).status == "active"
+        except FileNotFoundError:
+            return False
 
     def _record_failure(
         self, pages: dict[str, WebPage], url: str, exc: FetchError, counts: dict[str, int], errors: list[str]
@@ -112,7 +121,7 @@ class WebCrawler:
 
     def _delete_document(self, document_id: str) -> None:
         try:
-            self.pipeline.delete_document(document_id)
+            self.pipeline.trash_document(document_id)
         except FileNotFoundError:  # already deleted by hand
             pass
 
@@ -146,6 +155,8 @@ class WebCrawler:
                     "last_modified": result.last_modified,
                 },
             )
+            if doc.status == "trashed":
+                self.pipeline.restore_document(doc.id, doc.version)
             page = WebPage(
                 document_id=doc.id,
                 version=doc.version,

@@ -33,10 +33,10 @@ class ChunkingService:
     def __init__(self, store: FileStore, strategies: dict[str, Callable[[PipelineConfig], ChunkingStrategy]] | None = None):
         self.store = store
         self.strategies = strategies if strategies is not None else {
-            "fixed": lambda config: FixedChunker(config.chunk_size, config.overlap),
-            "hybrid": lambda config: HybridChunkerAdapter(config.chunk_size, config.overlap),
-            "heading": lambda config: HeadingChunker(config.chunk_size, config.overlap),
-            "code": lambda config: CodeChunker(config.chunk_size, config.overlap),
+            "fixed": lambda config: FixedChunker(config.chunk_size, config.overlap, config.size_unit),
+            "hybrid": lambda config: HybridChunkerAdapter(config.chunk_size, config.overlap, config.size_unit),
+            "heading": lambda config: HeadingChunker(config.chunk_size, config.overlap, config.size_unit),
+            "code": lambda config: CodeChunker(config.chunk_size, config.overlap, config.size_unit),
         }
 
     def chunk(

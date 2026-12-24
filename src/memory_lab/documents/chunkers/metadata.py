@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from memory_lab.core.models import Block, Chunk, Document
+from memory_lab.documents.chunkers.sizes import count_tokens
 from memory_lab.documents.parsers.text import element_type
 
 
@@ -42,7 +43,7 @@ def annotate_chunks(
                     **shared,
                     "chunk_index": index,
                     "text_sha256": hashlib.sha256(chunk.text.encode()).hexdigest(),
-                    "token_count": -(-len(chunk.text) // 4),
+                    "token_count": count_tokens(chunk.text),
                     "page_start": min(pages, default=None),
                     "page_end": max(pages, default=None),
                     # A chunk that merges sections gets their common parent, else its first section.

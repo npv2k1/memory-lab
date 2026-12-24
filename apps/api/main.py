@@ -16,6 +16,7 @@ from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
     BenchmarkDatasetCreate,
+    DocumentStatus,
     ExperimentRunRequest,
     MemoryBankCreate,
     MemorySearchRequest,
@@ -38,6 +39,7 @@ from memory_lab.enterprise.embedding_settings import (
     EmbeddingTestRequest,
 )
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
+from memory_lab.enterprise import maintenance
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.metrics import MetricsRegistry
 from memory_lab.enterprise.ratelimit import RateLimiter
@@ -175,6 +177,7 @@ def create_app(
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
     web_sources = WebSourceService(job_queue)
+    maintenance.register(job_queue)
     feature_settings = FeatureSettingsService(settings)
     metrics = MetricsRegistry()
     action_log.configure(
@@ -348,13 +351,15 @@ def create_app(
     def ready():
         tenants = ent_store.list_tenants()
         s3_error = storage_error()
+        missing = maintenance.missing_originals(store.root)
         return {
             # Search keeps working without S3, so this stays 200 and only reports the problem.
-            "status": "degraded" if s3_error else "ready",
+            "status": "degraded" if s3_error or missing else "ready",
             "auth_mode": settings.auth_mode,
             "metadata_backend": ent_store.backend_name,
             "blob_backend": "s3" if blob_store else "local",
             "storage_error": s3_error,
+            "missing_originals": missing,  # found by the daily check
             "redis_configured": bool(settings.redis_url),
             "neo4j_configured": bool(settings.neo4j_url),
             "tenant_count": len(tenants),
@@ -517,6 +522,13 @@ def create_app(
             "error": error,
         }
 
+    @app.get("/storage/usage")
+    def storage_usage(request: Request):
+        ctx, svc = resolve(request, "viewer")
+        tenant = ent_store.get_tenant(ctx.tenant_id) or {}
+        limits = {name: tenant.get(name) for name in ("max_storage_bytes", "max_documents")}
+        return {"tenant_id": ctx.tenant_id, "limits": limits, **svc.knowledge.storage_usage()}
+
     # --- Runtime Embedding Provider Settings ---
 
     @app.get("/settings/embedding")
@@ -548,7 +560,7 @@ def create_app(
     def enqueue_process_job(request: Request, payload: AsyncProcessJobRequest):
         ctx, svc = resolve(request, "editor")
         # Ensure document exists before enqueueing
-        svc.store.document(payload.document_id, payload.version)
+        svc.pipeline.require_active(payload.document_id, payload.version)
         return job_queue.enqueue_document_process(
             tenant_id=ctx.tenant_id,
             document_id=payload.document_id,
@@ -572,9 +584,10 @@ def create_app(
     # --- Phase 1, 3 & 4: Documents, Pipeline, Enrichment, Stage Invalidation & Filtered/Hybrid Search ---
 
     @app.get("/documents")
-    def documents(request: Request):
+    def documents(request: Request, status: DocumentStatus = "active"):
+        """``status=trashed`` lists the trash; ``purge_after`` tells when each entry is deleted for good."""
         _ctx, svc = resolve(request, "viewer")
-        return svc.knowledge.documents_with_status()
+        return svc.knowledge.documents_with_status(status)
 
     @app.get("/documents/{identity}/versions/{version}/detail")
     def document_detail(request: Request, identity: str, version: str):
@@ -598,7 +611,7 @@ def create_app(
         if not size:
             raise HTTPException(422, "File is empty")
         bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
-        return svc.ingestion.ingest(
+        doc = svc.ingestion.ingest(
             file.filename or "document.txt",
             file.file,  # spooled to disk above 1 MB, so a large upload is never held in memory
             str(document_id) if document_id else None,
@@ -606,6 +619,10 @@ def create_app(
             tags=tags,
             created_by=ctx.actor,
         )
+        if doc.status == "trashed":  # the same file again takes it out of the trash
+            svc.pipeline.restore_document(doc.id, doc.version)
+            doc = svc.store.document(doc.id, doc.version)
+        return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
 
@@ -643,9 +660,19 @@ def create_app(
         return web_sources.delete(svc.pipeline, str(source_id), delete_documents=delete_documents)
 
     @app.delete("/documents/{identity}")
-    def delete_document(request: Request, identity: str, version: str | None = Query(None)):
+    def delete_document(
+        request: Request, identity: str, version: str | None = Query(None), purge: bool = Query(False)
+    ):
+        """Move to the trash, or delete for good with ``purge=true``."""
         _ctx, svc = resolve(request, "editor")
-        return svc.pipeline.delete_document(identity, version=version)
+        if purge:
+            return svc.pipeline.delete_document(identity, version=version)
+        return svc.pipeline.trash_document(identity, version=version)
+
+    @app.post("/documents/{identity}/restore")
+    def restore_document(request: Request, identity: str, version: str | None = Query(None)):
+        _ctx, svc = resolve(request, "editor")
+        return svc.pipeline.restore_document(identity, version=version)
 
     @app.get("/documents/{identity}/versions/{version}/source")
     def source(
@@ -657,6 +684,8 @@ def create_app(
         """
         _ctx, svc = resolve(request, "viewer")
         doc = svc.store.document(identity, version)
+        if doc.status == "trashed":
+            raise FileNotFoundError(f"Document is in the trash: {identity}")
         # HTML would run its scripts on this origin, so it is only ever downloaded.
         viewable = doc.mime_type == "application/pdf" or (
             doc.mime_type.startswith("text/") and doc.mime_type != "text/html"
@@ -696,7 +725,7 @@ def create_app(
         ctx, svc = resolve(request, "editor")
         config = feature_settings.current(svc.store).pipeline_config(config)
         if async_mode:
-            svc.store.document(identity, version)
+            svc.pipeline.require_active(identity, version)
             job = job_queue.enqueue_document_process(
                 tenant_id=ctx.tenant_id,
                 document_id=identity,
@@ -713,7 +742,7 @@ def create_app(
     @app.get("/runs")
     def runs(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return [svc.store.get(str(path.relative_to(svc.store.root))) for path in sorted(svc.store.root.glob("runs/*/manifest.json"))]
+        return svc.knowledge.run_manifests()
 
     @app.delete("/runs/{run_id}")
     def delete_run(request: Request, run_id: str):
@@ -727,6 +756,7 @@ def create_app(
         manifest_path = svc.store.path(f"runs/{run_id}/manifest.json")
         if not manifest_path.exists():
             raise HTTPException(404, "Pipeline run not found")
+        svc.knowledge.run_manifest(run_id)
 
         async def event_stream():
             last_sent = ""
@@ -759,6 +789,7 @@ def create_app(
         _ctx, svc = resolve(request, "viewer")
         if artifact not in {"manifest", "normalized", "chunks", "enriched"}:
             raise HTTPException(404, "Unknown artifact")
+        svc.knowledge.run_manifest(run_id)
         return svc.store.get(f"runs/{run_id}/{artifact}.json")
 
     @app.post("/runs/{run_id}/invalidate")

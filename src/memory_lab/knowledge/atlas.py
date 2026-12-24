@@ -246,6 +246,7 @@ class EmbeddingAtlasService:
                     continue
 
             seen_chunks: set[str] = set()
+            trashed = self.store.trashed()
             for run_dir in sorted(self.store.root.glob("runs/*")):
                 chunks_path = run_dir / "chunks.json"
                 if not chunks_path.exists():
@@ -263,7 +264,7 @@ class EmbeddingAtlasService:
 
                 for idx, row in enumerate(chunk_rows):
                     chunk = Chunk.model_validate(row)
-                    if chunk.id in seen_chunks:
+                    if chunk.id in seen_chunks or (chunk.document_id, chunk.version) in trashed:
                         continue
                     seen_chunks.add(chunk.id)
                     doc = docs_map.get((chunk.document_id, chunk.version))

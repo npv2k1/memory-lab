@@ -354,8 +354,12 @@ def test_refresh_sends_validators_and_accepts_304(app):
     site.pages["https://example.com/a"] = html("A", "new text " + TEXT)
     result = refresh(app, source_id)["result"]
     assert (result["unchanged"], result["updated"]) == (1, 1)  # links of the 304 page are still followed
-    # A document deleted by hand is fetched in full again.
-    app.delete(f"/documents/{web_document_id('default', 'default', 'https://example.com/')}")
+    # A page the user trashed stays there, its links are still followed; once purged it is fetched in full again.
+    home_url = f"/documents/{web_document_id('default', 'default', 'https://example.com/')}"
+    app.delete(home_url)
+    assert refresh(app, source_id)["result"]["unchanged"] == 2
+    assert len({d["id"] for d in app.get("/documents").json()}) == 1
+    app.delete(home_url, params={"purge": True})
     assert refresh(app, source_id)["result"]["unchanged"] == 2
     assert len({d["id"] for d in app.get("/documents").json()}) == 2
 

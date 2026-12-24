@@ -4,6 +4,7 @@ import logging
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 from memory_lab.core.models import Block, Chunk, NormalizedDocument
+from memory_lab.documents.chunkers.sizes import Ruler
 
 logger = logging.getLogger(__name__)
 
@@ -99,30 +100,34 @@ def _snap_start(text: str, raw_start: int, prev_end: int) -> int:
     return raw_start
 
 
-def split_range(text: str, start: int, stop: int, size: int, overlap: int) -> Iterator[tuple[int, int]]:
+def split_range(
+    text: str, start: int, stop: int, size: int, overlap: int, ruler: Ruler
+) -> Iterator[tuple[int, int]]:
     """Cut text[start:stop] into overlapping windows that end on a paragraph, sentence, line or word."""
     pos = start
     while pos < stop:
-        raw_end = min(pos + size, stop)
+        raw_end = min(ruler.forward(pos, size), stop)
         end = raw_end if raw_end >= stop else _snap_end(text, pos, raw_end)
         if end <= pos:
             end = raw_end
         yield pos, end
         if end >= stop:
             return
-        pos = _snap_start(text, max(pos + 1, end - overlap), end)
+        # A window can hold fewer tokens than the overlap, because _snap_end works in characters.
+        back = ruler.back(end, overlap)
+        pos = _snap_start(text, back, end) if back > pos else end
 
 
 class FixedChunker:
-    def __init__(self, size: int, overlap: int):
+    def __init__(self, size: int, overlap: int, unit: str = "chars"):
         if overlap >= size:
             raise ValueError("overlap must be smaller than chunk_size")
-        self.size, self.overlap = size, overlap
+        self.size, self.overlap, self.unit = size, overlap, unit
 
     def chunk(self, document: NormalizedDocument, artifact: dict, run_id: str) -> list[Chunk]:
         text, spans = normalized_text(document)
         chunks: list[Chunk] = []
-        for start, end in split_range(text, 0, len(text), self.size, self.overlap):
+        for start, end in split_range(text, 0, len(text), self.size, self.overlap, Ruler(text, self.unit)):
             if text[start:end].strip():
                 chunks.append(span_chunk(document, run_id, len(chunks), text, spans, start, end))
         return chunks
@@ -152,14 +157,15 @@ def _extract_matching_refs(item: Any, known: set[str], visited: set[str] | None 
 
 
 class HybridChunkerAdapter:
-    def __init__(self, chunk_size: int = 1200, overlap: int = 150):
+    def __init__(self, chunk_size: int = 1200, overlap: int = 150, unit: str = "chars"):
         self.chunk_size = chunk_size
         self.overlap = overlap
+        self.unit = unit
 
     def _build_chunker(self) -> Any:
         from docling.chunking import HybridChunker
         # Estimate token budget safely capped <= 512 to stay within typical embedding tokenizer limits
-        max_tokens = max(64, min(512, self.chunk_size // 4))
+        max_tokens = max(64, min(512, self.chunk_size if self.unit == "tokens" else self.chunk_size // 4))
         try:
             return HybridChunker(max_tokens=max_tokens)
         except TypeError:

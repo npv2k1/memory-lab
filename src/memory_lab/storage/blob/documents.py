@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+from datetime import datetime
 from typing import Any, BinaryIO
 
 from memory_lab.core.config import Settings
@@ -101,6 +102,15 @@ class DocumentBlobs:
     def sources(self) -> dict[str, dict]:
         keys = self.store.list(f"{self.root}/sources/")
         return {key.rsplit("/", 1)[-1].removesuffix(".json"): json.loads(self.store.get(key)) for key in keys}
+
+    def originals(self) -> dict[str, datetime]:
+        """Object key of every stored original and when it was uploaded."""
+        return self.store.list_modified(f"{self.root}/blobs/sha256/")
+
+    def referenced(self) -> set[str]:
+        """Keys of the originals that a document version in the bucket needs (its version is the hash)."""
+        keys = (key.split("/") for key in self.store.list(f"{self.root}/b/"))
+        return {self.blob_key(parts[-2]) for parts in keys if parts[-1] == "meta.json"}
 
     def documents(self) -> list[Document]:
         """Every document version recorded in the bucket for this tenant."""

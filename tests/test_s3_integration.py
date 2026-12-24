@@ -4,6 +4,7 @@ S3_TEST_ENDPOINT, S3_TEST_BUCKET, S3_TEST_REGION, S3_TEST_ACCESS_KEY, S3_TEST_SE
 """
 
 import os
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -38,6 +39,8 @@ def test_object_round_trip():
         assert store.get(large) == content
         assert store.head(f"{prefix}/none") is None
         assert sorted(store.list(f"{prefix}/")) == sorted([small, large])
+        ages = [datetime.now(UTC) - at for at in store.list_modified(f"{prefix}/").values()]
+        assert len(ages) == 2 and max(ages) < timedelta(minutes=10)
 
         response = httpx.get(store.presign_get(small, 60, "báo cáo.txt"))
         assert response.content == b"hello"

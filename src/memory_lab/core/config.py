@@ -24,8 +24,9 @@ class Settings(BaseSettings):
     default_search_mode: Literal["dense", "sparse", "hybrid", "graph"] = "hybrid"  # documents in /knowledge/search
     default_parser: Literal["auto", "docling", "text"] = "auto"
     default_chunker: Literal["auto", "fixed", "hybrid", "heading", "code"] = "auto"
-    default_chunk_size: int = 1200
-    default_chunk_overlap: int = 150
+    default_size_unit: Literal["chars", "tokens"] = "tokens"  # "chars" when only the two sizes below are set
+    default_chunk_size: int = 512
+    default_chunk_overlap: int = 64
     contextual_header: bool = True  # embed "title > heading path" with each chunk
     enrich_documents: bool = True
 
@@ -79,6 +80,7 @@ class Settings(BaseSettings):
     s3_timeout_s: float = 60.0
     s3_presign_ttl_s: int = Field(default=300, ge=1, le=604800)
     blob_cache_max_bytes: int = Field(default=2 * 1024**3, ge=0)  # local read cache for S3 originals
+    document_trash_days: int = Field(default=30, ge=0)  # deleted documents can be restored for this long
     metrics_enabled: bool = True
 
     # --- Web sources ---

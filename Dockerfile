@@ -18,7 +18,10 @@ CMD ["uvicorn", "apps.api.main:create_app", "--factory", "--host", "0.0.0.0", "-
 
 FROM base AS production
 RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 libgomp1 && rm -rf /var/lib/apt/lists/*
-RUN uv sync --locked --extra docling --extra web --no-dev
+RUN uv sync --locked --extra docling --extra web --extra tokens --no-dev
+# Keep the tokenizer in the image, so chunk sizes in tokens need no download at run time.
+ENV TIKTOKEN_CACHE_DIR=/app/tiktoken
+RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 
 FROM production AS enterprise
 RUN uv pip install --python /app/.venv/bin/python --no-cache "psycopg[binary]>=3.2,<4" "redis>=5.2,<6"

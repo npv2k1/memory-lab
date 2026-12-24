@@ -16,8 +16,9 @@ def create_qdrant_client(qdrant_url: str) -> QdrantClient:
 
 CHUNK_PAYLOAD_INDEXES = (
     "tenant_id", "bank_id", "document_id", "version", "pipeline_run_id",
-    "mime_type", "tags", "element_type", "language",
+    "mime_type", "tags", "element_type", "language", "doc_status",
 )
+TRASHED = models.FieldCondition(key="doc_status", match=models.MatchValue(value="trashed"))
 
 
 class QdrantIndex:
@@ -76,7 +77,8 @@ class QdrantIndex:
         name = self.name(namespace)
         if not self.client.collection_exists(name):
             return []
-        query_filter = self._build_filter(filters)
+        query_filter = self._build_filter(filters) or models.Filter()
+        query_filter.must_not = [TRASHED]
         with action_log.span("qdrant", "query_points", collection=name, limit=limit, filters=filters) as span:
             hits = self.client.query_points(
                 name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
@@ -94,6 +96,15 @@ class QdrantIndex:
                 )
             )
         return result
+
+    def set_payload(self, payload: dict[str, Any], filters: dict[str, str], namespace: str) -> None:
+        """Change payload fields of every chunk that matches ``filters``."""
+        name = self.name(namespace)
+        query_filter = self._build_filter(filters)
+        if query_filter is None or not self.client.collection_exists(name):
+            return
+        with action_log.span("qdrant", "set_payload", collection=name, filters=filters):
+            self.client.set_payload(name, payload=payload, points=query_filter, wait=True)
 
     def upsert_points(
         self, point_ids: list[str], vectors: list[list[float]], payloads: list[dict[str, Any]], namespace: str

@@ -70,9 +70,9 @@ def test_same_content_is_uploaded_once_and_deleted_with_its_last_reference(app, 
     assert first["id"] != second["id"] and first["storage_key"] == second["storage_key"]
     assert s3.requests.count(("PUT", first["storage_key"])) == 1
 
-    app.delete(f"/documents/{first['id']}")
+    app.delete(f"/documents/{first['id']}", params={"purge": True})
     assert first["storage_key"] in s3.objects
-    app.delete(f"/documents/{second['id']}")
+    app.delete(f"/documents/{second['id']}", params={"purge": True})
     assert s3.objects == {}
 
 
@@ -82,12 +82,12 @@ def test_s3_outage_returns_503_and_leaves_no_half_document(app, s3, tmp_path):
     failed = upload(app, "b.txt", b"other")
     assert failed.status_code == 503 and "secret" not in failed.text
     assert len(app.get("/documents").json()) == 1
-    assert app.delete(f"/documents/{doc['id']}").status_code == 503
+    assert app.delete(f"/documents/{doc['id']}", params={"purge": True}).status_code == 503
     assert app.get("/ready").json()["status"] == "degraded"
     assert app.get("/settings/storage").json()["ok"] is False
 
     s3.down = False
-    assert app.delete(f"/documents/{doc['id']}").status_code == 200  # the failed delete can be retried
+    assert app.delete(f"/documents/{doc['id']}", params={"purge": True}).status_code == 200  # the failed delete can be retried
     assert s3.objects == {}
     assert app.get("/ready").json()["status"] == "ready"
 
