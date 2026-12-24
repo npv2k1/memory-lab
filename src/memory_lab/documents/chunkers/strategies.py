@@ -1,12 +1,16 @@
+from collections.abc import Iterator
+from dataclasses import dataclass
 import logging
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
-from memory_lab.core.models import Chunk, NormalizedDocument
+from memory_lab.core.models import Block, Chunk, NormalizedDocument
 
 logger = logging.getLogger(__name__)
 
 
-def make_chunk(doc: NormalizedDocument, run_id: str, index: int, text: str, block_ids: list[str]) -> Chunk:
+def make_chunk(
+    doc: NormalizedDocument, run_id: str, index: int, text: str, block_ids: list[str], **metadata: Any
+) -> Chunk:
     return Chunk(
         id=str(uuid5(NAMESPACE_URL, f"{run_id}:{index}")),
         document_id=doc.document_id,
@@ -14,7 +18,37 @@ def make_chunk(doc: NormalizedDocument, run_id: str, index: int, text: str, bloc
         text=text,
         block_ids=block_ids,
         pipeline_run_id=run_id,
+        **metadata,
     )
+
+
+@dataclass
+class BlockSpan:
+    start: int
+    end: int
+    block: Block
+
+
+def normalized_text(document: NormalizedDocument) -> tuple[str, list[BlockSpan]]:
+    """Blocks joined by a blank line, with each block's offsets. Chunk offsets refer to this text."""
+    text, spans = "", []
+    for block in document.blocks:
+        start = len(text)
+        text += block.text + "\n\n"
+        spans.append(BlockSpan(start, len(text), block))
+    return text, spans
+
+
+def span_chunk(
+    document: NormalizedDocument, run_id: str, index: int, text: str, spans: list[BlockSpan],
+    start: int, end: int, *, prefix: str = "", **metadata: Any,
+) -> Chunk:
+    body = text[start:end]
+    start += len(body) - len(body.lstrip())
+    body = body.strip()
+    end = start + len(body)
+    refs = [s.block.id for s in spans if s.start < end and s.end > start]
+    return make_chunk(document, run_id, index, prefix + body, refs, char_start=start, char_end=end, **metadata)
 
 
 def _snap_end(text: str, start: int, target_end: int) -> int:
@@ -65,6 +99,20 @@ def _snap_start(text: str, raw_start: int, prev_end: int) -> int:
     return raw_start
 
 
+def split_range(text: str, start: int, stop: int, size: int, overlap: int) -> Iterator[tuple[int, int]]:
+    """Cut text[start:stop] into overlapping windows that end on a paragraph, sentence, line or word."""
+    pos = start
+    while pos < stop:
+        raw_end = min(pos + size, stop)
+        end = raw_end if raw_end >= stop else _snap_end(text, pos, raw_end)
+        if end <= pos:
+            end = raw_end
+        yield pos, end
+        if end >= stop:
+            return
+        pos = _snap_start(text, max(pos + 1, end - overlap), end)
+
+
 class FixedChunker:
     def __init__(self, size: int, overlap: int):
         if overlap >= size:
@@ -72,28 +120,11 @@ class FixedChunker:
         self.size, self.overlap = size, overlap
 
     def chunk(self, document: NormalizedDocument, artifact: dict, run_id: str) -> list[Chunk]:
-        text, spans = "", []
-        for block in document.blocks:
-            start = len(text)
-            text += block.text + "\n\n"
-            spans.append((start, len(text), block.id))
-
+        text, spans = normalized_text(document)
         chunks: list[Chunk] = []
-        pos = 0
-        total = len(text)
-        while pos < total:
-            raw_end = min(pos + self.size, total)
-            end = _snap_end(text, pos, raw_end)
-            if end <= pos:
-                end = raw_end
-            segment = text[pos:end]
-            if segment.strip():
-                refs = [ref for left, right, ref in spans if left < end and right > pos]
-                chunks.append(make_chunk(document, run_id, len(chunks), segment.strip(), refs))
-            if end >= total:
-                break
-            next_raw = max(pos + 1, end - self.overlap)
-            pos = _snap_start(text, next_raw, end)
+        for start, end in split_range(text, 0, len(text), self.size, self.overlap):
+            if text[start:end].strip():
+                chunks.append(span_chunk(document, run_id, len(chunks), text, spans, start, end))
         return chunks
 
 

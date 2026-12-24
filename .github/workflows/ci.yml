@@ -24,6 +24,27 @@ jobs:
         with:
           python-version: '3.12'
       - run: uv sync --locked --extra dev
+      - name: Start Garage (S3)
+        run: |
+          # Throwaway credentials for this runner only
+          access_key="GK$(openssl rand -hex 16)"
+          secret_key="$(openssl rand -hex 32)"
+          docker run -d --name garage -p 127.0.0.1:3900:3900 \
+            -v "$PWD/deploy/garage/garage.toml:/etc/garage.toml:ro" \
+            -e GARAGE_RPC_SECRET="$(openssl rand -hex 32)" \
+            -e GARAGE_DEFAULT_ACCESS_KEY="$access_key" \
+            -e GARAGE_DEFAULT_SECRET_KEY="$secret_key" \
+            -e GARAGE_DEFAULT_BUCKET=memory-lab-test \
+            dxflrs/garage:v2.3.0 /garage server --single-node --default-bucket
+          timeout 60 sh -c 'until docker exec garage /garage bucket info memory-lab-test >/dev/null 2>&1; do sleep 1; done' \
+            || { docker logs garage; exit 1; }
+          {
+            echo "S3_TEST_ENDPOINT=http://127.0.0.1:3900"
+            echo "S3_TEST_BUCKET=memory-lab-test"
+            echo "S3_TEST_REGION=garage"
+            echo "S3_TEST_ACCESS_KEY=$access_key"
+            echo "S3_TEST_SECRET_KEY=$secret_key"
+          } >> "$GITHUB_ENV"
       - name: Run Python unit & integration tests
         run: uv run --no-sync pytest -v
       - name: Validate Colab benchmark notebook
@@ -51,7 +72,7 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.e2e.yml config --quiet
           docker compose -f docker-compose.prod.yml config --quiet
-          DOMAIN=memory.example.com docker compose -f docker-compose.prod.yml --profile graph --profile tls config --quiet
+          DOMAIN=memory.example.com docker compose -f docker-compose.prod.yml --profile graph --profile tls --profile s3 config --quiet
           docker compose -f docker-compose.enterprise.yml config --quiet
           REGISTRY_PREFIX=ghcr.io/${GITHUB_REPOSITORY,,} IMAGE_TAG=sha-$GITHUB_SHA DEPLOY_ENV_FILE=.env docker compose -f docker-compose.deploy.yml config --quiet
   e2e:

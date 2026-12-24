@@ -2,10 +2,17 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
-from memory_lab.core.models import Document
+from memory_lab.core.models import Document, DocumentSource, utc_now_iso
+from memory_lab.storage.blob.documents import DocumentBlobs
+from memory_lab.storage.filesystem.mime import SUPPORTED_SUFFIXES, sniff_mime
+
+CACHE_DIR = "cache/blobs"
+CACHE_MIN_AGE_S = 600  # a file used this recently may still be open in a parser
 
 
 def digest(value: bytes) -> str:
@@ -13,8 +20,11 @@ def digest(value: bytes) -> str:
 
 
 class FileStore:
-    def __init__(self, root: Path):
+    """Artifacts and document metadata on disk; originals too, unless ``blobs`` puts them in S3."""
+
+    def __init__(self, root: Path, blobs: DocumentBlobs | None = None):
         self.root = root
+        self.blobs = blobs
         root.mkdir(parents=True, exist_ok=True)
 
     def path(self, key: str) -> Path:
@@ -50,27 +60,124 @@ class FileStore:
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def ingest(self, filename: str, content: bytes, document_id: str | None = None) -> Document:
+    def ingest(
+        self,
+        filename: str,
+        content: bytes,
+        document_id: str | None = None,
+        *,
+        bank_id: str = "default",
+        tags: list[str] | None = None,
+        source: DocumentSource = "upload",
+        created_by: str | None = None,
+    ) -> Document:
         content_hash = digest(content)
         # Exact upload retries share identity; explicit ID adds a content-addressed version.
-        identity = document_id or content_hash
+        # Other banks get their own identity so the same file can live in two banks.
+        identity = document_id or (
+            content_hash if bank_id == "default" else digest(f"{bank_id}:{content_hash}".encode())
+        )
         suffix = Path(filename).suffix.lower()
-        if suffix not in {".pdf", ".docx", ".md", ".txt", ".html"}:
-            raise ValueError("Supported formats: PDF, DOCX, Markdown, text, HTML")
+        if suffix not in SUPPORTED_SUFFIXES:
+            raise ValueError("Supported formats: PDF, DOCX, Markdown, text, HTML, code (py, js, ts, go, rs, java)")
         with self.lock(identity):
+            for path in self.path(f"documents/{identity}").glob("*/metadata.json"):
+                if Document.model_validate_json(path.read_text()).bank_id != bank_id:
+                    raise ValueError("document_id already belongs to another bank")
             key = f"documents/{identity}/{content_hash}"
             if self.path(f"{key}/metadata.json").exists():
-                return Document.model_validate(self.get(f"{key}/metadata.json"))
-            doc = Document(id=identity, version=content_hash, filename=Path(filename).name, content_hash=content_hash)
+                return self.document(identity, content_hash)
+            doc = Document(
+                id=identity,
+                version=content_hash,
+                filename=Path(filename).name,
+                content_hash=content_hash,
+                bank_id=bank_id,
+                mime_type=sniff_mime(filename, content),
+                size_bytes=len(content),
+                source=source,
+                tags=list(dict.fromkeys(t.strip() for t in tags or [] if t.strip())),
+                created_by=created_by,
+                created_at=utc_now_iso(),
+            )
+            if self.blobs:
+                return self.store_original(doc, content)
             self.write(f"{key}/raw{suffix}", content)
             self.put(f"{key}/metadata.json", doc.model_dump())
             return doc
 
+    def store_original(self, doc: Document, content: bytes) -> Document:
+        """Upload to the object store, then commit metadata. A failure leaves no visible document."""
+        assert self.blobs is not None
+        doc = doc.model_copy(update={"storage_key": self.blobs.blob_key(doc.content_hash)})
+        # Same lock as delete_original: a delete must not drop a blob this upload just found.
+        with self.lock(f"blob_{doc.content_hash}"):
+            self.blobs.put_original(doc.content_hash, content, doc.mime_type)
+            self.blobs.put_metadata(doc)
+            self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
+        return doc
+
     def document(self, identity: str, version: str) -> Document:
         return Document.model_validate(self.get(f"documents/{identity}/{version}/metadata.json"))
 
-    def raw_path(self, document: Document) -> Path:
+    def _local_raw_path(self, document: Document) -> Path:
         return self.path(f"documents/{document.id}/{document.version}/raw{Path(document.filename).suffix.lower()}")
+
+    def raw_path(self, document: Document) -> Path:
+        """Local path of the original; downloads it into the read cache when it lives in S3."""
+        local = self._local_raw_path(document)
+        if document.storage_key is None or local.exists():
+            return local
+        cache_key = f"{CACHE_DIR}/{document.content_hash}{Path(document.filename).suffix.lower()}"
+        cached = self.path(cache_key)
+        if cached.exists():
+            os.utime(cached)
+            return cached
+        if self.blobs is None:
+            raise RuntimeError("This document is stored in S3, but no S3 backend is configured (BLOB_BACKEND, S3_*)")
+        content = self.blobs.store.get(document.storage_key)
+        if digest(content) != document.content_hash:
+            raise RuntimeError("Stored object does not match the document hash")
+        self.write(cache_key, content)
+        self._evict_cache()
+        return cached
+
+    def _evict_cache(self) -> None:
+        """Drop least recently used cached originals above the size limit."""
+        entries = []
+        for path in self.path(CACHE_DIR).glob("[!.]*"):
+            try:
+                entries.append((path, path.stat()))
+            except FileNotFoundError:  # evicted by another process
+                continue
+        total = sum(stat.st_size for _path, stat in entries)
+        for path, stat in sorted(entries, key=lambda e: e[1].st_mtime):
+            if total <= self.blobs.cache_max_bytes or stat.st_mtime > time.time() - CACHE_MIN_AGE_S:
+                return
+            path.unlink(missing_ok=True)
+            total -= stat.st_size
+
+    def raw_info(self, document: Document) -> tuple[int, float]:
+        """(size in bytes, upload time) of the original without downloading it."""
+        raw = self._local_raw_path(document)
+        stat = (raw if raw.exists() else self.path(f"documents/{document.id}/{document.version}/metadata.json")).stat()
+        size = document.size_bytes if document.size_bytes is not None else (stat.st_size if raw.exists() else 0)
+        return size, stat.st_mtime
+
+    def delete_version(self, document: Document) -> None:
+        """Remove one version. S3 first, local metadata last, so a failed delete can be retried."""
+        with self.lock(f"blob_{document.content_hash}"):
+            if self.blobs and document.storage_key:
+                self.blobs.delete_prefix(self.blobs.version_prefix(document))
+                shared = any(
+                    d["content_hash"] == document.content_hash and d.get("storage_key") and d["id"] != document.id
+                    for d in self.documents()
+                )
+                if not shared:
+                    self.blobs.store.delete(document.storage_key)
+                    for cached in self.path(CACHE_DIR).glob(f"{document.content_hash}.*"):
+                        cached.unlink(missing_ok=True)
+            shutil.rmtree(self.path(f"documents/{document.id}/{document.version}"), ignore_errors=True)
 
     def documents(self) -> list[dict]:
         return [json.loads(p.read_text()) for p in sorted(self.root.glob("documents/*/*/metadata.json"))]

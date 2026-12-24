@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID, uuid4
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
@@ -31,21 +31,22 @@ from memory_lab.enterprise.embedding_settings import (
     EmbeddingSettingsUpdate,
     EmbeddingTestRequest,
 )
+from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.metrics import MetricsRegistry
-from memory_lab.enterprise.object_store import S3ObjectMirror
 from memory_lab.enterprise.ratelimit import RateLimiter
 from memory_lab.enterprise.store import EnterpriseStore
-from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices
+from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
 from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
-from memory_lab.memory.service import MemoryBankNotFound, MemoryService
+from memory_lab.memory.service import MemoryBankNotFound, MemoryService, validate_bank_id
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
+from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
@@ -93,7 +94,14 @@ def create_app(
     experiments: ExperimentService | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    store = pipeline.store if pipeline else FileStore(settings.data_dir)
+    store = (
+        pipeline.store
+        if pipeline
+        else FileStore(
+            settings.data_dir, tenant_blobs(settings, build_blob_store(settings), settings.default_tenant_id)
+        )
+    )
+    blob_store = store.blobs.store if store.blobs else None
     injected_pipeline = pipeline is not None
     if pipeline is None:
         embedding = OpenAIEmbeddings(
@@ -103,6 +111,7 @@ def create_app(
         pipeline = DocumentPipeline(
             store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}",
             rerank=build_rerank_pipeline(settings),
+            tenant_id=settings.default_tenant_id,
         )
 
     if memory is None:
@@ -128,6 +137,7 @@ def create_app(
             default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
             rerank=getattr(pipeline, "rerank", None),
             classifier=build_memory_classifier(settings),
+            classifier_mode=settings.memory_classifier,
         )
 
     embedding_settings_service = EmbeddingSettingsService()
@@ -158,13 +168,7 @@ def create_app(
     auth_service = AuthService(settings, ent_store)
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
-    s3_mirror = S3ObjectMirror(
-        endpoint_url=settings.s3_endpoint_url,
-        bucket=settings.s3_bucket,
-        access_key=settings.s3_access_key,
-        secret_key=settings.s3_secret_key,
-        region=settings.s3_region,
-    )
+    feature_settings = FeatureSettingsService(settings)
     metrics = MetricsRegistry()
     action_log.configure(
         store.root / "logs" / "actions.jsonl",
@@ -272,7 +276,9 @@ def create_app(
         auth_service.require_role(ctx, required_role)
         request.state.auth_ctx = ctx
         set_context(tenant_id=ctx.tenant_id, actor=ctx.actor)
-        return ctx, registry.get(ctx.tenant_id)
+        services = registry.get(ctx.tenant_id)
+        feature_settings.sync(services)
+        return ctx, services
 
     def resolve_admin(request: Request) -> tuple[AuthContext, TenantServices]:
         """Protect /admin/* even when AUTH_MODE=disabled unless a matching X-Admin-Secret is presented."""
@@ -299,6 +305,19 @@ def create_app(
     async def invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(BlobStoreError)
+    async def storage_unavailable(_request, exc):
+        return JSONResponse(status_code=503, content={"detail": f"Object storage error: {exc}"})
+
+    def storage_error() -> str | None:
+        """Why the bucket cannot be used, or None when it works or originals are stored locally."""
+        try:
+            if blob_store is not None:
+                blob_store.check()
+        except BlobStoreError as exc:
+            return str(exc)
+        return None
+
     # --- Liveness, Readiness & Prometheus Metrics ---
 
     @app.get("/health")
@@ -308,11 +327,14 @@ def create_app(
     @app.get("/ready")
     def ready():
         tenants = ent_store.list_tenants()
+        s3_error = storage_error()
         return {
-            "status": "ready",
+            # Search keeps working without S3, so this stays 200 and only reports the problem.
+            "status": "degraded" if s3_error else "ready",
             "auth_mode": settings.auth_mode,
             "metadata_backend": ent_store.backend_name,
-            "s3_mirror_enabled": s3_mirror.enabled,
+            "blob_backend": "s3" if blob_store else "local",
+            "storage_error": s3_error,
             "redis_configured": bool(settings.redis_url),
             "neo4j_configured": bool(settings.neo4j_url),
             "tenant_count": len(tenants),
@@ -427,7 +449,47 @@ def create_app(
     @app.get("/settings/providers")
     def get_provider_settings(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return {"memory_classifier_mode": settings.memory_classifier, **provider_status(svc)}
+        return {"memory_classifier_mode": svc.memory.classifier_mode, **provider_status(svc)}
+
+    # --- Feature switches: reranker, classifier, strategies, chunking ---
+
+    @app.get("/settings/features")
+    def get_feature_settings(request: Request):
+        _ctx, svc = resolve(request, "viewer")
+        return feature_settings.public(svc.store)
+
+    @app.put("/settings/features")
+    def update_feature_settings(request: Request, payload: dict[str, Any]):
+        """Partial update: only the fields sent change."""
+        _ctx, svc = resolve(request, "editor")
+        feature_settings.update(svc.store, payload)
+        feature_settings.sync(svc)
+        return feature_settings.public(svc.store)
+
+    @app.delete("/settings/features")
+    def reset_feature_settings(request: Request):
+        """Forget saved values and return to the environment defaults."""
+        _ctx, svc = resolve(request, "editor")
+        feature_settings.reset(svc.store)
+        feature_settings.sync(svc)
+        return feature_settings.public(svc.store)
+
+    @app.get("/settings/storage")
+    def get_storage_settings(request: Request):
+        """Where originals are stored. Set with BLOB_BACKEND and S3_* only: a runtime switch would strand files."""
+        resolve(request, "viewer")
+        if blob_store is None:
+            return {"backend": "local", "ok": True, "error": None}
+        error = storage_error()
+        return {
+            "backend": "s3",
+            "endpoint_url": blob_store.endpoint_url,
+            "bucket": blob_store.bucket,
+            "region": blob_store.region,
+            "prefix": settings.s3_prefix,
+            "ok": error is None,
+            "error": error,
+        }
 
     # --- Runtime Embedding Provider Settings ---
 
@@ -465,7 +527,7 @@ def create_app(
             tenant_id=ctx.tenant_id,
             document_id=payload.document_id,
             version=payload.version,
-            config=payload.config,
+            config=feature_settings.current(svc.store).pipeline_config(payload.config),
         )
 
     @app.get("/jobs")
@@ -494,7 +556,14 @@ def create_app(
         return svc.knowledge.document_detail(identity, version)
 
     @app.post("/documents", status_code=201)
-    def upload(request: Request, file: UploadFile = File(...), document_id: UUID | None = None):
+    def upload(
+        request: Request,
+        file: UploadFile = File(...),
+        document_id: UUID | None = None,
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
+        tags: list[str] = Query(default=[], max_length=20),
+    ):
+        """``bank_id`` falls back to the X-Memory-Bank header, then ``default``."""
         ctx, svc = resolve(request, "editor")
         tenant = ent_store.get_tenant(ctx.tenant_id)
         if tenant and len(svc.store.documents()) >= int(tenant["max_documents"]):
@@ -504,14 +573,15 @@ def create_app(
             raise HTTPException(413, "File exceeds MAX_UPLOAD_BYTES")
         if not content:
             raise HTTPException(422, "File is empty")
-        doc = svc.ingestion.ingest(file.filename or "document.txt", content, str(document_id) if document_id else None)
-        if s3_mirror.enabled:
-            s3_mirror.put_object(
-                f"tenants/{ctx.tenant_id}/documents/{doc.id}/{doc.version}/{doc.filename}",
-                content,
-                content_type=file.content_type or "application/octet-stream",
-            )
-        return doc
+        bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
+        return svc.ingestion.ingest(
+            file.filename or "document.txt",
+            content,
+            str(document_id) if document_id else None,
+            bank_id=validate_bank_id(bank),
+            tags=tags,
+            created_by=ctx.actor,
+        )
 
     @app.delete("/documents/{identity}")
     def delete_document(request: Request, identity: str, version: str | None = Query(None)):
@@ -519,9 +589,14 @@ def create_app(
         return svc.pipeline.delete_document(identity, version=version)
 
     @app.get("/documents/{identity}/versions/{version}/source")
-    def source(request: Request, identity: str, version: str):
+    def source(request: Request, identity: str, version: str, presign: bool = Query(False)):
+        """The original file. ``presign=true`` redirects to a short-lived S3 link when the file is in S3."""
         _ctx, svc = resolve(request, "viewer")
         doc = svc.store.document(identity, version)
+        if presign and blob_store and doc.storage_key:
+            return RedirectResponse(
+                blob_store.presign_get(doc.storage_key, settings.s3_presign_ttl_s, doc.filename), status_code=307
+            )
         return FileResponse(svc.store.raw_path(doc), filename=doc.filename, media_type="application/octet-stream")
 
     def _run_background_process(pipeline_svc: DocumentPipeline, identity: str, version: str, config: PipelineConfig):
@@ -536,12 +611,14 @@ def create_app(
         request: Request,
         identity: str,
         version: str,
-        config: PipelineConfig,
         background_tasks: BackgroundTasks,
+        config: PipelineConfig | None = None,
         async_mode: bool = Query(False),
         background: bool = Query(False),
     ):
+        """Config fields left out of the body use /settings/features."""
         ctx, svc = resolve(request, "editor")
+        config = feature_settings.current(svc.store).pipeline_config(config)
         if async_mode:
             svc.store.document(identity, version)
             job = job_queue.enqueue_document_process(
@@ -625,7 +702,13 @@ def create_app(
         dedupe: bool = Query(True),
         rerank: RerankMode | None = Query(None),
         mmr_lambda: float | None = Query(None, ge=0.0, le=1.0),
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
+        mime_type: str | None = Query(None),
+        tag: str | None = Query(None),
+        element_type: str | None = Query(None, pattern="^(text|table|code|list|caption)$"),
+        language: str | None = Query(None),
     ):
+        """Without ``bank_id`` every bank of the tenant is searched."""
         _ctx, svc = resolve(request, "viewer")
         return svc.pipeline.search(
             q,
@@ -637,6 +720,10 @@ def create_app(
             dedupe=dedupe,
             rerank=rerank,
             mmr_lambda=mmr_lambda,
+            filters={
+                "bank_id": bank_id, "mime_type": mime_type, "tags": tag,
+                "element_type": element_type, "language": language,
+            },
         )
 
     # --- Phase 2 & 3: Agent Memory Foundation, Graph, Temporal Hierarchy & Advanced Strategies ---
@@ -920,8 +1007,8 @@ def create_app(
         request: Request,
         q: str = Query(min_length=1, max_length=10000),
         scope: KnowledgeSourceFilter = Query("all"),
-        doc_mode: SearchMode = Query("hybrid"),
-        memory_strategy: MemoryStrategyName = Query("hybrid"),
+        doc_mode: SearchMode | None = Query(None),
+        memory_strategy: MemoryStrategyName | None = Query(None),
         document_id: str | None = Query(None),
         temporal_bucket: str | None = Query(None),
         limit: int = Query(10, ge=1, le=50),
@@ -930,7 +1017,7 @@ def create_app(
         return svc.knowledge.search(
             q,
             scope=scope,
-            doc_mode=doc_mode,
+            doc_mode=doc_mode or feature_settings.current(svc.store).search_mode,
             memory_strategy=memory_strategy,
             document_id=document_id,
             temporal_bucket=temporal_bucket,

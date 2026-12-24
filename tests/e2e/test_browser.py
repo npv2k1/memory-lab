@@ -128,7 +128,7 @@ def test_settings_embedding_dev_mode_and_document_delete(page):
     expect(page.locator("#toast-rack")).to_contain_text("Embedding", timeout=10000)
 
     # Enable Developer Mode -> reveals Pipeline Inspector, Embedding Atlas, Eval
-    page.locator(".toggle-switch").click()
+    page.locator(".toggle-switch:has(#dev-mode-toggle)").click()
     expect(page.locator("#nav-dev-section")).to_be_visible()
 
     # Upload a document, wait for Sẵn sàng, then inspect in Pipeline Inspector and delete via ⋯ menu

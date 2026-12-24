@@ -10,7 +10,7 @@ from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.store import EnterpriseStore
-from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices
+from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService
@@ -19,6 +19,7 @@ from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
+from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
@@ -32,12 +33,14 @@ logger = logging.getLogger("memory_lab.worker")
 
 def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, TenantContextRegistry]:
     settings = settings or Settings()
-    store = FileStore(settings.data_dir)
+    store = FileStore(
+        settings.data_dir, tenant_blobs(settings, build_blob_store(settings), settings.default_tenant_id)
+    )
     embedding = OpenAIEmbeddings(settings.embedding_base_url, resolve_embedding_api_key(settings), settings.embedding_model)
     index = QdrantIndex(create_qdrant_client(settings.qdrant_url), settings.qdrant_collection)
     emb_id = f"{settings.embedding_base_url}:{settings.embedding_model}"
     rerank = build_rerank_pipeline(settings)
-    pipeline = DocumentPipeline(store, embedding, index, emb_id, rerank=rerank)
+    pipeline = DocumentPipeline(store, embedding, index, emb_id, rerank=rerank, tenant_id=settings.default_tenant_id)
 
     file_graph = FileGraphStore(store)
     graph = (
@@ -51,6 +54,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
         store, embedding, index, emb_id, graph=graph, default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         rerank=rerank,
         classifier=build_memory_classifier(settings),
+        classifier_mode=settings.memory_classifier,
     )
     default_services = TenantServices(
         tenant_id=settings.default_tenant_id,

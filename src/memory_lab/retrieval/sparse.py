@@ -53,6 +53,12 @@ class BM25Scorer:
         return scored[:limit]
 
 
+def _matches(payload: dict, field: str, value: str) -> bool:
+    """Same rules as the Qdrant filter: lists match any item; chunks without a bank are in ``default``."""
+    actual = payload.get(field, "default" if field == "bank_id" else None)
+    return value in actual if isinstance(actual, list) else actual == value
+
+
 class BM25Index:
     """Filesystem-backed BM25 sparse index for document chunks."""
 
@@ -87,7 +93,7 @@ class BM25Index:
 
         filtered_chunks: dict[str, Chunk] = {}
         for chunk_id, payload in entries.items():
-            if filters and any(payload.get(field) != value for field, value in filters.items() if value):
+            if filters and not all(_matches(payload, field, value) for field, value in filters.items() if value):
                 continue
             filtered_chunks[chunk_id] = Chunk.model_validate(payload)
 
@@ -106,7 +112,7 @@ class BM25Index:
                 Evidence(
                     chunk=chunk,
                     score=round(score, 6),
-                    source_url=f"/documents/{chunk.document_id}/versions/{chunk.version}/source",
+                    source_url=chunk.source_url,
                     score_breakdown={"sparse_bm25": round(score, 6)},
                 )
             )

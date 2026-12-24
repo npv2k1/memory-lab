@@ -40,7 +40,7 @@ Internet / HTTPS (HTTP/2 & HTTP/3)
 | **Cache & Broker** | **Redis 7.4 (AOF)** | Rate limiting phân tán theo tenant (`X-RateLimit-*`) và hàng đợi job `BRPOP` độ trễ thấp |
 | **Vector Search** | **Qdrant v1.14.1** | Cô lập collection theo từng tenant (`documents_t_<tenant>_<ns>`) với HNSW + payload filtering |
 | **Knowledge Graph** | **Neo4j 5.26** | Lưu và duyệt đồ thị thực thể / quan hệ multi-hop |
-| **Object Storage** | **MinIO (S3 API)** | Nhân bản bền vững file gốc PDF/DOCX dung lượng lớn theo khóa `tenants/<tenant_id>/...` (AWS SigV4) |
+| **Object Storage** | **MinIO (S3 API)** | Kho chính cho file gốc và kết quả xử lý, theo khóa `t/<tenant_id>/...` (AWS SigV4). Object cũ dưới `tenants/...` từ bản trước không còn được dùng; chạy `memory-lab migrate-blobs` rồi có thể xoá tay |
 | **Observability** | **Prometheus + Grafana** | Thu thập `/metrics` (req/s, latency, active tenants, job queue, rate limits) + dashboard tự nạp sẵn |
 
 ---
@@ -100,7 +100,7 @@ curl -X POST http://localhost:8080/api/auth/token \
 curl -X POST "http://localhost:8080/api/documents/<doc_id>/versions/<version>/process?async_mode=true" \
   -H "X-API-Key: mlab_..." \
   -H "Content-Type: application/json" \
-  -d '{"parser":"docling","chunker":"hybrid","enrich":true}'
+  -d '{"parser":"auto","chunker":"auto","enrich":true}'
 
 # Theo dõi tiến độ job:
 curl -s http://localhost:8080/api/jobs/<job_id> -H "X-API-Key: mlab_..."
@@ -125,4 +125,4 @@ Khi lượng người dùng hoặc khối lượng PDF tăng mạnh:
 docker compose -f docker-compose.enterprise.yml up -d --scale api=4 --scale worker=6 --no-recreate
 ```
 
-> **Lưu ý khi scale đa máy chủ (Multi-Node / Kubernetes)**: thay named volume `shared_artifacts` bằng storage chia sẻ RWX (NFS / EFS / CephFS) hoặc chuyển hoàn toàn sang đọc/ghi trực tiếp qua MinIO/S3 (`S3ObjectMirror`), chạy Qdrant ở chế độ distributed cluster, và cấu hình PostgreSQL Primary + Read Replica.
+> **Lưu ý khi scale đa máy chủ (Multi-Node / Kubernetes)**: thay named volume `shared_artifacts` bằng storage chia sẻ RWX (NFS / EFS / CephFS) (file gốc đã nằm trên MinIO/S3, nhưng danh mục tài liệu, BM25 và artifact làm việc vẫn ở `DATA_DIR`), chạy Qdrant ở chế độ distributed cluster, và cấu hình PostgreSQL Primary + Read Replica.

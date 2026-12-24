@@ -74,10 +74,12 @@ class MemoryService:
         default_strategy: MemoryStrategyName = "hybrid",
         rerank: RerankPipeline | None = None,
         classifier: MemoryClassifier | None = None,
+        classifier_mode: str = "off",
         bank_id: str = DEFAULT_BANK,
     ):
         self.store = store
         self.classifier = classifier
+        self.classifier_mode = classifier_mode
         self.rerank = rerank or RerankPipeline()
         self.bank_id = validate_bank_id(bank_id)
         self.prefix = bank_prefix(self.bank_id)
@@ -131,6 +133,17 @@ class MemoryService:
         with self._banks_lock:
             for child in self._banks.values():
                 child.configure_embedding(embedding, embedding_identity)
+
+    def configure_features(
+        self, default_strategy: MemoryStrategyName, classifier: MemoryClassifier | None, classifier_mode: str
+    ) -> None:
+        """Switch strategy and classifier at runtime; a bank's own default strategy still wins."""
+        self.default_strategy = default_strategy
+        self.classifier, self.classifier_mode = classifier, classifier_mode
+        with self._banks_lock:
+            for bank_id, child in self._banks.items():
+                own = self.get_bank(bank_id).default_strategy if self.bank_exists(bank_id) else None
+                child.configure_features(own or default_strategy, classifier, classifier_mode)
 
     # --- Banks -------------------------------------------------------------------------
 
@@ -207,6 +220,7 @@ class MemoryService:
                 default_strategy=meta.default_strategy or self.default_strategy,
                 rerank=self.rerank,
                 classifier=self.classifier,
+                classifier_mode=self.classifier_mode,
                 bank_id=bank_id,
             )
             self._banks[bank_id] = child
