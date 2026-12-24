@@ -22,6 +22,7 @@ from memory_lab.core.models import (
     RerankMode,
     SearchMode,
     StageInvalidationRequest,
+    VersionScope,
 )
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
@@ -707,8 +708,12 @@ def create_app(
         tag: str | None = Query(None),
         element_type: str | None = Query(None, pattern="^(text|table|code|list|caption)$"),
         language: str | None = Query(None),
+        versions: VersionScope = Query("latest"),
     ):
-        """Without ``bank_id`` every bank of the tenant is searched."""
+        """Without ``bank_id`` every bank of the tenant is searched.
+
+        ``versions=all`` also returns chunks of older document versions.
+        """
         _ctx, svc = resolve(request, "viewer")
         return svc.pipeline.search(
             q,
@@ -724,6 +729,7 @@ def create_app(
                 "bank_id": bank_id, "mime_type": mime_type, "tags": tag,
                 "element_type": element_type, "language": language,
             },
+            versions=versions,
         )
 
     # --- Phase 2 & 3: Agent Memory Foundation, Graph, Temporal Hierarchy & Advanced Strategies ---
@@ -1012,6 +1018,12 @@ def create_app(
         document_id: str | None = Query(None),
         temporal_bucket: str | None = Query(None),
         limit: int = Query(10, ge=1, le=50),
+        bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
+        mime_type: str | None = Query(None),
+        tag: str | None = Query(None),
+        element_type: str | None = Query(None, pattern="^(text|table|code|list|caption)$"),
+        language: str | None = Query(None),
+        versions: VersionScope = Query("latest"),
     ):
         _ctx, svc = resolve(request, "viewer")
         return svc.knowledge.search(
@@ -1022,6 +1034,11 @@ def create_app(
             document_id=document_id,
             temporal_bucket=temporal_bucket,
             limit=limit,
+            filters={
+                "bank_id": bank_id, "mime_type": mime_type, "tags": tag,
+                "element_type": element_type, "language": language,
+            },
+            versions=versions,
         )
 
     @app.get("/knowledge/atlas")

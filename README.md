@@ -101,7 +101,7 @@ uv run --no-sync pytest
 - `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","chunk_size":1200,"overlap":150,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
-- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank.
+- `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này).
 
 ### Cài đặt bật/tắt chiến lược
 
@@ -184,7 +184,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `GET /knowledge/atlas?source=all|documents|memory&n_clusters=...` chiếu embedding 2D (`SVD + kNN`), tự động phân cụm & gắn nhãn, mật độ KDE contours, Top-5 nearest neighbors và facet lọc chéo theo phong cách Apple Embedding Atlas.
 - `GET /knowledge/table?view=entities|relations|chunks|memories|timeline&q=...&source=all|documents|memory` API bảng dữ liệu có lọc & phân trang.
 - `GET /knowledge/graph?entity=...&source=all|documents|memory&include_cooccurrence=true` đồ thị tri thức hợp nhất từ cả tài liệu và bộ nhớ agent.
-- `GET /knowledge/search?q=...&scope=all|documents|memory&doc_mode=hybrid&memory_strategy=hybrid` tìm kiếm hợp nhất trả về tài liệu, ký ức, thực thể và quan hệ liên quan.
+- `GET /knowledge/search?q=...&scope=all|documents|memory&doc_mode=hybrid&memory_strategy=hybrid` tìm kiếm hợp nhất trả về tài liệu, ký ức, thực thể và quan hệ liên quan. Tài liệu lọc được theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`, `versions=latest|all`; `bank_id` cũng chọn bank ký ức.
 
 ### Experimentation (Phase 4) & Admin Security
 

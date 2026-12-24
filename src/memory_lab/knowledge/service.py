@@ -10,6 +10,7 @@ from memory_lab.core.models import (
     MemoryStrategyName,
     NormalizedDocument,
     SearchMode,
+    VersionScope,
 )
 from memory_lab.documents.enrichment.extractor import (
     PREDICATE_LABELS_VI,
@@ -23,7 +24,7 @@ from memory_lab.documents.enrichment.vi_tokenizer import (
 )
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.knowledge.topics import build_topic_map
-from memory_lab.memory.service import MemoryService
+from memory_lab.memory.service import MemoryBankNotFound, MemoryService
 from memory_lab.storage.filesystem.store import FileStore
 
 TableViewName = Literal["entities", "relations", "chunks", "memories", "timeline"]
@@ -1000,7 +1001,10 @@ class KnowledgeService:
         document_id: str | None = None,
         temporal_bucket: str | None = None,
         limit: int = 10,
+        filters: dict[str, str] | None = None,
+        versions: VersionScope = "latest",
     ) -> dict[str, Any]:
+        """``filters`` narrow documents by chunk metadata; ``bank_id`` also selects the memory bank."""
         started = time.perf_counter()
         docs_map = self._documents_map()
 
@@ -1037,9 +1041,13 @@ class KnowledgeService:
         document_hits: list[dict[str, Any]] = []
         if scope in ("all", "documents"):
             try:
-                hits = self.pipeline.search(query, limit, document_id=document_id, mode=doc_mode)
+                hits = self.pipeline.search(
+                    query, limit, document_id=document_id, mode=doc_mode, filters=filters, versions=versions
+                )
             except Exception:
-                hits = self.pipeline.search(query, limit, document_id=document_id, mode="sparse")
+                hits = self.pipeline.search(
+                    query, limit, document_id=document_id, mode="sparse", filters=filters, versions=versions
+                )
             for hit in hits:
                 doc = docs_map.get((hit.chunk.document_id, hit.chunk.version))
                 item = hit.model_dump()
@@ -1074,19 +1082,24 @@ class KnowledgeService:
 
         memory_hits: list[dict[str, Any]] = []
         if scope in ("all", "memory") and not document_id:
+            bank_id = (filters or {}).get("bank_id")
             try:
                 mhits = self.memory.search_memory(
                     query,
                     strategy=memory_strategy,
                     limit=limit,
                     temporal_bucket=temporal_bucket,
+                    bank_id=bank_id,
                 )
+            except MemoryBankNotFound:  # a bank can hold documents only
+                mhits = []
             except Exception:
                 mhits = self.memory.search_memory(
                     query,
                     strategy="zero_token",
                     limit=limit,
                     temporal_bucket=temporal_bucket,
+                    bank_id=bank_id,
                 )
             memory_hits = [hit.model_dump() for hit in mhits]
 
