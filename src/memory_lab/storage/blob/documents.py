@@ -3,6 +3,7 @@
     {prefix}/t/{tenant}/blobs/sha256/{ab}/{sha256}                      original file, deduplicated per tenant
     {prefix}/t/{tenant}/b/{bank}/docs/{doc}/v/{sha256}/meta.json        document metadata
     {prefix}/t/{tenant}/b/{bank}/docs/{doc}/v/{sha256}/runs/{run_id}/   manifest, parsed, chunks
+    {prefix}/t/{tenant}/sources/{source_id}.json                        web sources
 """
 
 from __future__ import annotations
@@ -87,6 +88,19 @@ class DocumentBlobs:
 
     def delete_run(self, doc: Document, run_id: str) -> None:
         self.delete_prefix(f"{self.version_prefix(doc)}/runs/{_segment(run_id)}")
+
+    def _source_key(self, source_id: str) -> str:
+        return f"{self.root}/sources/{_segment(source_id)}.json"
+
+    def put_source(self, source_id: str, data: bytes) -> None:
+        self.store.put(self._source_key(source_id), data, "application/json")
+
+    def delete_source(self, source_id: str) -> None:
+        self.store.delete(self._source_key(source_id))
+
+    def sources(self) -> dict[str, dict]:
+        keys = self.store.list(f"{self.root}/sources/")
+        return {key.rsplit("/", 1)[-1].removesuffix(".json"): json.loads(self.store.get(key)) for key in keys}
 
     def documents(self) -> list[Document]:
         """Every document version recorded in the bucket for this tenant."""

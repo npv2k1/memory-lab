@@ -1,12 +1,21 @@
 import logging
 import socket
+import threading
+import time
+from collections.abc import Callable
 from typing import Any
+from memory_lab.core.config import Settings
 from memory_lab.core.models import PipelineConfig
+from memory_lab.documents.web.crawler import WebCrawler
+from memory_lab.documents.web.fetcher import SafeFetcher
+from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
+from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry
 
 logger = logging.getLogger(__name__)
 REDIS_QUEUE_KEY = "mlab:jobs:queue"
+SCHEDULE_INTERVAL_S = 600  # how often a worker looks for periodic work that is due
 
 
 class JobQueue:
@@ -14,6 +23,8 @@ class JobQueue:
 
     def __init__(self, store: EnterpriseStore, *, redis_url: str = ""):
         self.store = store
+        self.fetcher_factory: Callable[[Settings], SafeFetcher] = SafeFetcher.from_settings
+        self.periodic: list[Callable[[TenantContextRegistry], Any]] = []
         self._redis: Any = None
         if redis_url.strip():
             try:
@@ -30,17 +41,24 @@ class JobQueue:
         version: str,
         config: PipelineConfig,
     ) -> dict[str, Any]:
-        job = self.store.create_job(
+        return self.enqueue(
             tenant_id,
             "document_process",
             {"document_id": document_id, "version": version, "config": config.model_dump()},
         )
+
+    def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        job = self.store.create_job(tenant_id, job_type, payload)
+        self.wake(job["id"])
+        return job
+
+    def wake(self, job_id: str) -> None:
+        """Tell workers waiting on Redis; without it they find the job on their next poll."""
         if self._redis is not None:
             try:
-                self._redis.lpush(REDIS_QUEUE_KEY, job["id"])
+                self._redis.lpush(REDIS_QUEUE_KEY, job_id)
             except Exception:
-                logger.warning("redis_job_push_failed", extra={"job_id": job["id"]})
-        return job
+                logger.warning("redis_job_push_failed", extra={"job_id": job_id})
 
     def execute_job(
         self,
@@ -54,6 +72,11 @@ class JobQueue:
         self.store.update_job(job_id, status="running", progress=25, worker_id=wid)
         try:
             tenant_services = registry.get(job["tenant_id"])
+            # Another process may have saved a new embedding provider since this one started.
+            EmbeddingSettingsService().apply_persisted_if_exists(
+                tenant_services.store, tenant_services.tenant_id, registry.settings.default_tenant_id,
+                tenant_services.pipeline, tenant_services.memory,
+            )
             if job["job_type"] == "document_process":
                 payload = job["payload"]
                 config = PipelineConfig.model_validate(payload["config"])
@@ -62,6 +85,16 @@ class JobQueue:
                 )
                 return self.store.update_job(
                     job_id, status="completed", progress=100, result=manifest, worker_id=wid
+                ) or job
+            if job["job_type"] == "web_crawl":
+                config = FeatureSettingsService(registry.settings).current(tenant_services.store).pipeline_config()
+                with self.fetcher_factory(registry.settings) as fetcher:
+                    summary = WebCrawler(tenant_services.pipeline, fetcher, config).crawl(
+                        job["payload"]["source_id"],
+                        lambda percent: self.store.update_job(job_id, status="running", progress=percent),
+                    )
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=summary, worker_id=wid
                 ) or job
             raise ValueError(f"Unsupported job_type: {job['job_type']}")
         except Exception as exc:
@@ -98,3 +131,28 @@ class JobQueue:
         if not claimed:
             return None
         return self.execute_job(claimed, registry, worker_id=wid)
+
+    def work(
+        self,
+        registry: TenantContextRegistry,
+        stop: threading.Event,
+        *,
+        worker_id: str | None = None,
+        poll_interval: float = 1.0,
+    ) -> None:
+        """Run queued jobs and due periodic work until ``stop`` is set. Several workers can run at once."""
+        next_schedule = 0.0
+        while not stop.is_set():
+            try:
+                if time.monotonic() >= next_schedule:
+                    next_schedule = time.monotonic() + SCHEDULE_INTERVAL_S
+                    for task in self.periodic:
+                        task(registry)
+                job = self.pop_and_execute(registry, worker_id=worker_id)
+            except Exception:  # e.g. the database is restarting: keep the worker alive
+                logger.exception("worker_loop_failed")
+                job = None
+            if job:
+                logger.info("worker_finished_job job_id=%s status=%s", job["id"], job["status"])
+            else:
+                stop.wait(poll_interval)

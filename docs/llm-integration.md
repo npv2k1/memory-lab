@@ -19,6 +19,7 @@ Memory Lab triển khai sẵn MCP server chuẩn JSON-RPC 2.0 với các tool:
 - `memory_get`: đọc chi tiết một ký ức theo `memory_id`.
 - `memory_delete`: xóa ký ức khỏi các chỉ mục hoạt động.
 - `document_search`, `document_chunk`, `document_list`, `document_get`: tìm và đọc tài liệu đã tải lên, có nguồn để trích dẫn.
+- `document_ingest_url`: nạp một trang web (và các trang nó liên kết tới) thành tài liệu, cần role `editor`.
 
 ### 1A. Chạy qua `stdio` (Claude Desktop, Cursor, Windsurf)
 

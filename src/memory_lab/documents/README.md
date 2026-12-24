@@ -3,6 +3,7 @@
 | Module | Input → output | Trách nhiệm |
 |---|---|---|
 | `ingestion` | filename + bytes → Document | Nhận dữ liệu, kiểm tra rỗng, dùng storage cho hash/version/raw persistence |
+| `web` | URL → Documents | Tải trang an toàn, trích Markdown, đi theo liên kết, cập nhật khi trang đổi |
 | `parsers` | raw file → ParsedDocument | Chuyển TXT/Markdown/mã nguồn hoặc Docling thành blocks trung gian; giữ native artifact sau adapter |
 | `normalization` | Document + ParsedDocument → NormalizedDocument | Gắn identity/version, kiểm tra block IDs, bảo toàn nội dung và provenance |
 | `chunkers` | NormalizedDocument → chunks | Heading/Code/Fixed/Hybrid strategy; giữ source block refs và gắn metadata |

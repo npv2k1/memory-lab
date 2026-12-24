@@ -1,10 +1,14 @@
+from functools import partial
 import json
 import sys
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
+from memory_lab.enterprise.jobs import JobQueue
+from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import tenant_blobs
+from memory_lab.enterprise.web_sources import WebSourceService
 from memory_lab.mcp.server import MCPServer
 from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
@@ -48,7 +52,10 @@ def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
     EmbeddingSettingsService().apply_persisted_if_exists(store, tenant, tenant, pipeline, memory)
     features = FeatureSettingsService(settings)
     features.apply(features.current(store), memory, pipeline)
-    return MCPServer(memory, pipeline)
+    # The crawl is queued here and runs in the API process or a worker that shares DATA_DIR.
+    queue = JobQueue(EnterpriseStore(settings.data_dir, settings.database_url), redis_url=settings.redis_url)
+    ingest_url = partial(WebSourceService(queue).create, pipeline, settings, created_by="mcp")
+    return MCPServer(memory, pipeline, ingest_url=ingest_url)
 
 
 def run_stdio(server: MCPServer | None = None) -> None:

@@ -7,7 +7,7 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-DocumentSource = Literal["upload", "mcp", "connector", "generated"]
+DocumentSource = Literal["upload", "mcp", "connector", "generated", "web"]
 
 
 class Block(BaseModel):
@@ -45,6 +45,17 @@ class Document(BaseModel):
     tags: list[str] = Field(default_factory=list)
     created_by: str | None = None
     created_at: str | None = None
+    # Pages fetched from the web
+    source_uri: str | None = None
+    source_id: str | None = None
+    fetched_at: str | None = None  # last time the page had this content
+    etag: str | None = None
+    last_modified: str | None = None
+
+    @property
+    def current_since(self) -> str:
+        """Orders versions: a web page can go back to content it had before."""
+        return self.fetched_at or self.created_at or ""
 
 
 class Chunk(BaseModel):
@@ -76,6 +87,7 @@ class Chunk(BaseModel):
     mime_type: str = ""
     tags: list[str] = Field(default_factory=list)
     source: DocumentSource = "upload"
+    source_uri: str | None = None
     created_at: str | None = None
     parser: str = ""
     parser_version: str = ""

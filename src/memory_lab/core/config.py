@@ -81,6 +81,13 @@ class Settings(BaseSettings):
     blob_cache_max_bytes: int = Field(default=2 * 1024**3, ge=0)  # local read cache for S3 originals
     metrics_enabled: bool = True
 
+    # --- Web sources ---
+    web_allow_private: bool = False  # true lets users fetch hosts on the private network
+    web_user_agent: str = "memory-lab-crawler/1.0"
+    # Run queued jobs and scheduled refreshes inside the API process.
+    # "auto" = only without Redis, where no separate worker is expected.
+    embedded_worker: Literal["auto", "on", "off"] = "auto"
+
     # --- Action log (request + outbound call trace for debugging) ---
     action_log_enabled: bool = True
     action_log_max_entries: int = 5000  # in-memory ring buffer size

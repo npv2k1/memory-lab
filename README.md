@@ -99,6 +99,8 @@ uv run --no-sync pytest
 - `DELETE /documents/{id}?version=...` xóa tài liệu (hoặc 1 version cụ thể), các run liên quan và dọn sạch Qdrant + BM25.
 - `GET /documents/{id}/versions/{version}/source` tải file gốc; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
 - `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","chunk_size":1200,"overlap":150,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
+- `POST /sources/web` JSON `{"url","max_depth":0,"max_pages":20,"refresh_interval_hours":null,"bank_id","tags"}` nạp một trang web, trả `202 {source, job}`; tải trang chạy trong worker. Gửi lại cùng URL và bank thì cập nhật tuỳ chọn và tải lại.
+- `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
 - `POST /runs/{id}/invalidate` JSON `{"stages":["parse"|"normalize"|"chunk"|"enrich"|"index"]}`.
 - `GET /search?q=...&limit=5&mode=dense|sparse|hybrid&dedupe=true&document_id=...&version=...&pipeline_run_id=...`; lọc thêm theo `bank_id`, `mime_type`, `tag`, `element_type`, `language`. Không truyền `bank_id` thì tìm trên mọi bank. Mặc định chỉ trả version mới nhất đã xử lý xong của mỗi tài liệu; `versions=all` trả cả version cũ (truyền `version` hoặc `pipeline_run_id` thì không áp giới hạn này).
@@ -140,6 +142,16 @@ File gốc, metadata và kết quả xử lý (manifest, parsed, chunks) lưu v�
 
 `BLOB_BACKEND=auto` dùng S3 khi đủ 4 biến ở bước 1; `local` hoặc `s3` để ép. Link có chữ ký dùng `S3_PUBLIC_ENDPOINT_URL` nếu trình duyệt không truy cập được endpoint nội bộ. S3 lỗi thì `/ready` báo `degraded` và upload trả `503`. Xoá tài liệu là xoá hẳn, chưa có thùng rác.
 
+
+#### Nạp trang web
+
+- Đi theo liên kết cùng host tới `max_depth` cấp (tối đa 3) và `max_pages` trang (tối đa 200). Mỗi trang là một tài liệu có `source_uri`, `source_id`, `fetched_at`.
+- Chỉ nhận HTML, PDF, Markdown, text; tối đa 5 MB mỗi trang, 1 request/giây/host, chờ 20 giây, tôn trọng `robots.txt`. Không chạy JavaScript.
+- Nội dung chính được trích ra Markdown bằng `trafilatura` (`uv sync --extra web`, image production đã có). Thiếu gói này thì lưu nguyên HTML cho Docling xử lý.
+- Cập nhật: trang không đổi thì bỏ qua, trang đổi tạo version mới, trang trả 404/410 hai lần liên tiếp thì xoá tài liệu. `refresh_interval_hours` (từ 1) đặt lịch tự cập nhật, quét 10 phút một lần.
+- Bảo mật: chỉ `http`/`https`, không gửi cookie, chặn địa chỉ mạng nội bộ và kiểm tra lại sau mỗi lần chuyển hướng (tối đa 5). `WEB_ALLOW_PRIVATE=true` tắt việc chặn, chỉ dùng khi mọi người dùng đều đáng tin. Kết nối đi thẳng, không qua `HTTP_PROXY`/`HTTPS_PROXY`.
+- `EMBEDDED_WORKER=auto` chạy job và lịch ngay trong API khi không có Redis; `on`/`off` để ép. `WEB_USER_AGENT` đổi tên crawler.
+
 ### Action Log (debug)
 
 Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memory`, `search`, `pipeline`, `mcp`) được ghi kèm `request_id` (lấy từ header `X-Request-ID` hoặc tự sinh, trả về trong response header), tenant, thời gian xử lý và lỗi. Log nằm trong ring buffer bộ nhớ và file `DATA_DIR/logs/actions.jsonl` (tự xoay vòng sang `.1`); text dài bị cắt ở 300 ký tự, khoá bí mật bị mask.
@@ -180,6 +192,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
   - `document_search` `{query, limit=8, mode=hybrid, bank, mime_type, tag, element_type, document_id, versions}` trả đoạn văn kèm tên file, tiêu đề, trang, điểm và `source_url` để trích dẫn.
   - `document_chunk` `{chunk_id}` trả một đoạn kèm đoạn trước và sau.
   - `document_list` `{bank, mime_type, tag, limit, offset}`; `document_get` `{document_id, version, limit, offset}` đọc mục lục, chủ đề và nội dung theo từng trang.
+  - `document_ingest_url` `{url, max_depth, max_pages, refresh_interval_hours, bank, tags}` nạp trang web như `POST /sources/web` (role `editor`).
   - `bank` bỏ trống thì lấy từ header `X-Memory-Bank`; không có cả hai thì dùng mọi bank.
 
 ### Knowledge Visualization & Unified Search (Bảng, Đồ thị & Tìm kiếm)
@@ -207,6 +220,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `apps/web` | Documents/Pipeline inspector, Memory Playground, Experimentation & Comparison UI |
 | `core` | Models, protocols, environment settings |
 | `documents/ingestion` | Nhận bytes, kiểm tra dữ liệu đầu vào và gọi raw storage |
+| `documents/web` | Tải trang web an toàn (chặn mạng nội bộ, robots, giới hạn tốc độ), trích nội dung chính, đi theo liên kết và cập nhật |
 | `documents/parsers` | Docling/text adapter → `ParsedDocument`; giữ page, bbox, heading và source refs |
 | `documents/normalization` | Gắn identity/version và kiểm tra block IDs |
 | `documents/chunkers` | Chia đoạn theo heading, code, cửa sổ ký tự hoặc Docling HybridChunker; gắn metadata cho từng chunk |

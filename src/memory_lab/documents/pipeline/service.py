@@ -458,8 +458,8 @@ class DocumentPipeline:
         for doc_id, ver in newest:
             metadata = self.store.path(f"documents/{doc_id}/{ver}/metadata.json")
             try:
-                # created_at has whole seconds, so the file time orders uploads within one second.
-                uploaded = (self.store.document(doc_id, ver).created_at or "", metadata.stat().st_mtime, ver)
+                # Timestamps have whole seconds, so the file time orders uploads within one second.
+                uploaded = (self.store.document(doc_id, ver).current_since, metadata.stat().st_mtime, ver)
             except FileNotFoundError:
                 uploaded = ("", 0.0, ver)
             versions[doc_id] = max(uploaded, versions.get(doc_id, uploaded))

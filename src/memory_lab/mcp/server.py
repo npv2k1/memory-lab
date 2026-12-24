@@ -1,7 +1,9 @@
 import json
+from collections.abc import Callable
 from typing import Any
 from memory_lab.core.models import Chunk
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.documents.web.sources import MAX_DEPTH, MAX_PAGES, WebSourceCreate
 from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.observability import action_log
 from memory_lab.memory.service import MemoryService
@@ -167,6 +169,31 @@ DOCUMENT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+# Listed only when the server can queue crawls.
+INGEST_URL_TOOL: dict[str, Any] = {
+    "name": "document_ingest_url",
+    "description": (
+        "Fetch a public web page (HTML, PDF, Markdown or text) and add it to the documents, optionally with pages it "
+        "links to on the same host. Runs in the background: call document_list or document_search a little later."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "http or https URL."},
+            "bank": {"type": "string", "description": "Bank id (default: X-Memory-Bank header or 'default')."},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "max_depth": {
+                "type": "integer", "minimum": 0, "maximum": MAX_DEPTH, "default": 0,
+                "description": "How many links to follow from the URL; 0 = this page only.",
+            },
+            "max_pages": {"type": "integer", "minimum": 1, "maximum": MAX_PAGES, "default": 20},
+            "refresh_interval_hours": {"type": "integer", "minimum": 1, "description": "Fetch again on a schedule."},
+        },
+        "required": ["url"],
+    },
+}
+IngestUrl = Callable[[WebSourceCreate], dict[str, Any]]
+
 
 def _int_arg(args: dict[str, Any], name: str, default: int, low: int, high: int) -> int:
     value = args.get(name)
@@ -197,11 +224,13 @@ class MCPServer:
         documents: DocumentPipeline | None = None,
         knowledge: KnowledgeService | None = None,
         *,
+        ingest_url: IngestUrl | None = None,
         server_name: str = "memory-lab",
         server_version: str = "0.3.0",
     ):
         self.memory = memory
         self.documents = documents
+        self.ingest_url = ingest_url
         self.knowledge = knowledge or (KnowledgeService(documents.store, documents, memory) if documents else None)
         self.tools = [*TOOL_DEFINITIONS, *(DOCUMENT_TOOL_DEFINITIONS if documents else [])]
         self.server_name = server_name
@@ -212,7 +241,10 @@ class MCPServer:
             return requested
         return DEFAULT_PROTOCOL_VERSION
 
-    def handle_message(self, message: dict[str, Any], *, default_bank: str | None = None) -> dict[str, Any] | None:
+    def handle_message(
+        self, message: dict[str, Any], *, default_bank: str | None = None, ingest_url: IngestUrl | None = None
+    ) -> dict[str, Any] | None:
+        ingest_url = ingest_url or self.ingest_url
         req_id = message.get("id")
         method = message.get("method")
         params = message.get("params") or {}
@@ -235,10 +267,10 @@ class MCPServer:
                 },
             )
         if method == "tools/list":
-            return self._result(req_id, {"tools": self.tools})
+            return self._result(req_id, {"tools": [*self.tools, *([INGEST_URL_TOOL] if ingest_url else [])]})
         if method == "tools/call":
             with action_log.span("mcp", f"tools/call:{params.get('name')}", arguments=params.get("arguments") or {}) as span:
-                response = self._handle_tool_call(req_id, params, default_bank=default_bank)
+                response = self._handle_tool_call(req_id, params, default_bank=default_bank, ingest_url=ingest_url)
                 result = response.get("result") or {}
                 if "error" in response or result.get("isError"):
                     span["mcp_error"] = (response.get("error") or {}).get("message") or (result.get("content") or [{}])[0].get("text")
@@ -247,7 +279,12 @@ class MCPServer:
         return self._error(req_id, -32601, f"Method not found: {method}")
 
     def _handle_tool_call(
-        self, req_id: Any, params: dict[str, Any], *, default_bank: str | None = None
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        *,
+        default_bank: str | None = None,
+        ingest_url: IngestUrl | None = None,
     ) -> dict[str, Any]:
         tool_name = params.get("name")
         args = params.get("arguments") or {}
@@ -293,6 +330,21 @@ class MCPServer:
             if tool_name == "memory_bank_list":
                 return self._tool_ok(req_id, [b.model_dump() for b in self.memory.list_banks()])
 
+            if ingest_url and tool_name == "document_ingest_url":
+                options = {k: v for k, v in args.items() if k != "bank" and v is not None}
+                queued = ingest_url(WebSourceCreate(**options, bank_id=bank))
+                source = queued["source"]
+                return self._tool_ok(
+                    req_id,
+                    {
+                        "source_id": source["id"],
+                        "url": source["root_url"],
+                        "bank": source["bank_id"],
+                        "status": source["status"],
+                        "job_id": queued["job"]["id"],
+                    },
+                )
+
             if self.documents and tool_name in self._DOCUMENT_TOOLS:
                 return self._tool_ok(req_id, self._DOCUMENT_TOOLS[tool_name](self, args, bank))
 
@@ -326,7 +378,7 @@ class MCPServer:
         """Latest upload of every document, newest first."""
         latest: dict[str, dict[str, Any]] = {}
         versions = [d for d in self.knowledge.documents_with_status() if not bank or d["bank_id"] == bank]
-        for doc in sorted(versions, key=lambda d: (d["created_at"] or "", d["updated_ts"]), reverse=True):
+        for doc in sorted(versions, key=lambda d: (d["fetched_at"] or d["created_at"] or "", d["updated_ts"]), reverse=True):
             latest.setdefault(doc["id"], {**doc, "version_count": 0})["version_count"] += 1
         return list(latest.values())
 

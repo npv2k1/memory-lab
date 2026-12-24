@@ -1,7 +1,10 @@
 import asyncio
 import hmac
 import json
+import threading
 import time
+from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
@@ -26,6 +29,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.documents.web.sources import WebSourceCreate, WebSourceStore, WebSourceUpdate
 from memory_lab.enterprise.auth import AuthContext, AuthService, Role
 from memory_lab.enterprise.embedding_settings import (
     EmbeddingSettingsService,
@@ -38,6 +42,7 @@ from memory_lab.enterprise.metrics import MetricsRegistry
 from memory_lab.enterprise.ratelimit import RateLimiter
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices, tenant_blobs
+from memory_lab.enterprise.web_sources import WebSourceService
 from memory_lab.experiments.service import ExperimentService
 from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
@@ -169,6 +174,7 @@ def create_app(
     auth_service = AuthService(settings, ent_store)
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
+    web_sources = WebSourceService(job_queue)
     feature_settings = FeatureSettingsService(settings)
     metrics = MetricsRegistry()
     action_log.configure(
@@ -178,7 +184,16 @@ def create_app(
         enabled=settings.action_log_enabled,
     )
 
-    app = FastAPI(title="Memory Lab Enterprise", version="0.3.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        """Small deployments have no worker container, so the API runs queued jobs in a thread."""
+        stop = threading.Event()
+        if settings.embedded_worker == "on" or (settings.embedded_worker == "auto" and not settings.redis_url):
+            threading.Thread(target=job_queue.work, args=(registry, stop), name="embedded-worker", daemon=True).start()
+        yield
+        stop.set()
+
+    app = FastAPI(title="Memory Lab Enterprise", version="0.3.0", lifespan=lifespan)
     app.state.registry = registry
     app.state.enterprise_store = ent_store
     app.state.job_queue = job_queue
@@ -188,7 +203,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -239,7 +254,7 @@ def create_app(
             response.headers[hk] = hv
 
         ctx: AuthContext | None = getattr(request.state, "auth_ctx", None)
-        if ctx is not None and request.method in {"POST", "PUT", "DELETE"} and request.url.path not in {"/auth/token"}:
+        if ctx is not None and request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path not in {"/auth/token"}:
             try:
                 ent_store.record_audit(
                     tenant_id=ctx.tenant_id,
@@ -584,6 +599,41 @@ def create_app(
             created_by=ctx.actor,
         )
 
+    # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
+
+    @app.post("/sources/web", status_code=202)
+    def create_web_source(request: Request, payload: WebSourceCreate):
+        """Same URL and bank again: updates the options and queues another crawl."""
+        ctx, svc = resolve(request, "editor")
+        payload.bank_id = payload.bank_id or request.headers.get("X-Memory-Bank")
+        return web_sources.create(svc.pipeline, settings, payload, created_by=ctx.actor)
+
+    @app.get("/sources")
+    def list_web_sources(request: Request):
+        _ctx, svc = resolve(request, "viewer")
+        return [source.public(pages=False) for source in WebSourceStore(svc.store).list()]
+
+    @app.get("/sources/{source_id}")
+    def get_web_source(request: Request, source_id: UUID):
+        _ctx, svc = resolve(request, "viewer")
+        return WebSourceStore(svc.store).get(str(source_id)).public()
+
+    @app.post("/sources/{source_id}/refresh", status_code=202)
+    def refresh_web_source(request: Request, source_id: UUID):
+        _ctx, svc = resolve(request, "editor")
+        return web_sources.refresh(svc.pipeline, str(source_id))
+
+    @app.patch("/sources/{source_id}")
+    def update_web_source(request: Request, source_id: UUID, payload: WebSourceUpdate):
+        """Partial update: only the fields sent change, from the next crawl on."""
+        _ctx, svc = resolve(request, "editor")
+        return web_sources.update(svc.pipeline, str(source_id), payload).public()
+
+    @app.delete("/sources/{source_id}")
+    def delete_web_source(request: Request, source_id: UUID, delete_documents: bool = Query(False)):
+        _ctx, svc = resolve(request, "editor")
+        return web_sources.delete(svc.pipeline, str(source_id), delete_documents=delete_documents)
+
     @app.delete("/documents/{identity}")
     def delete_document(request: Request, identity: str, version: str | None = Query(None)):
         _ctx, svc = resolve(request, "editor")
@@ -882,9 +932,13 @@ def create_app(
     def mcp_endpoint(request: Request, payload: dict[str, Any]):
         method = payload.get("method")
         tool_name = (payload.get("params") or {}).get("name") if method == "tools/call" else None
-        required: Role = "editor" if tool_name in {"memory_store", "memory_delete"} else "viewer"
-        _ctx, svc = resolve(request, required)
-        response = svc.mcp.handle_message(payload, default_bank=request.headers.get("X-Memory-Bank") or None)
+        required: Role = "editor" if tool_name in {"memory_store", "memory_delete", "document_ingest_url"} else "viewer"
+        ctx, svc = resolve(request, required)
+        response = svc.mcp.handle_message(
+            payload,
+            default_bank=request.headers.get("X-Memory-Bank") or None,
+            ingest_url=partial(web_sources.create, svc.pipeline, settings, created_by=ctx.actor),
+        )
         if response is None:
             # JSON-RPC notification (e.g. notifications/initialized): MCP Streamable HTTP
             # requires 202 Accepted with no body. JSONResponse(content=None) would emit
