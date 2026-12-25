@@ -1,0 +1,14 @@
+# Drive + UI Apple-style
+
+Hợp đồng: `docs/drive.md`. Design: canvas “Memory Lab · Thiết kế Apple-style”.
+
+- [ ] Backend 1: Drive lõi (mọi loại tệp, thư mục, phiên bản, danh sách, không gian)
+- [ ] Backend 2: xem trước, so sánh, giải nén, chép lời
+- [ ] Backend 3: quyền + thực thi trong tìm kiếm/Tri thức/MCP, hoạt động, trích dẫn
+- [ ] Web 0: nền (design system, tách index.astro, router, thanh bên, helper)
+- [ ] Web 1: Tệp (danh sách, lưới, tải lên, chia sẻ, trạng thái)
+- [ ] Web 2: xem trước theo loại tệp
+- [ ] Web 3: Hỏi, kết quả, ký ức
+- [ ] Web 4: Chỉ mục & metadata, chi tiết, nạp web, thùng rác
+- [ ] Web 5: Tri thức, cài đặt, màn nhà phát triển
+- [ ] Review + e2e + so ảnh với design + README

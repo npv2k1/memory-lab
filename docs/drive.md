@@ -1,0 +1,140 @@
+# Tệp (Drive): mô hình và API
+
+Tệp là kho file của nhóm, nhận mọi loại tệp. Luồng: **Tệp → Chỉ mục & metadata → Tri thức → Hỏi có trích dẫn**.
+
+Một tệp trong Drive chính là một `Document` đã có: cùng định danh, phiên bản, thùng rác, kho S3 và hạn mức. Drive thêm thư mục, chia sẻ và xem trước.
+
+## Khái niệm
+
+| Khái niệm | Ý nghĩa |
+|---|---|
+| Không gian | Một memory bank (`bank_id`). Thư mục và tệp luôn thuộc đúng một không gian. |
+| Thư mục | `Folder`, lồng nhau qua `parent_id`. `folder_id = null` là gốc không gian. |
+| Tệp tìm được | Loại đọc được (PDF, DOCX, Markdown, text, HTML, mã nguồn) và không quá `MAX_INDEX_BYTES`. |
+| Chỉ lưu trữ | Mọi tệp khác: có phiên bản, chia sẻ, xem trước, nhưng không vào tìm kiếm. |
+| Phiên bản hiện tại | Phiên bản active mới nhất theo `Document.current_since`. Số phiên bản đếm từ 1, cũ đến mới. |
+
+Quy tắc:
+
+- Tải cùng nội dung hai lần vào một không gian vẫn là một tệp (định danh theo hash). Nếu tệp đã có mà người tải không được xem, hệ thống tạo tệp mới với định danh khác, không tiết lộ tệp cũ.
+- Phiên bản mới thừa hưởng thư mục, nhãn và quyền của tệp.
+- Đổi tên không được đổi phần mở rộng. Thiếu phần mở rộng thì tự thêm.
+- Xoá thư mục: mọi tệp bên trong (đệ quy) vào thùng rác, bản ghi thư mục bị xoá. Khôi phục tệp có thư mục đã mất thì tệp về gốc không gian.
+- Trang web nạp về nằm trong thư mục “Trang web” của không gian; người dùng chuyển đi thì lần cập nhật sau giữ nguyên chỗ mới.
+
+## Quyền
+
+`AccessPolicy = {everyone: "edit" | "view" | "none", people: {<principal>: "edit" | "view"}}`
+
+- `principal` là chuỗi `actor` của `AuthContext` (API key: `key:{id}:{name}`; JWT: `sub`).
+- `access = null` là thừa hưởng: tệp → thư mục → thư mục cha → không gian. Không nơi nào đặt thì mọi người trong tenant có `edit`.
+- Tại nơi có chính sách đầu tiên: chủ sở hữu của nơi đó có `edit`; có tên trong `people` thì theo mục đó; còn lại theo `everyone`.
+- Chủ sở hữu tệp luôn có `edit` với tệp của mình. Vai trò `admin` luôn có `edit`. Vai trò `viewer` tối đa `view`.
+- Không có quyền xem: mọi API trả 404 như tệp không tồn tại, và tệp biến mất khỏi danh sách, tìm kiếm, đoạn trích, thực thể, đồ thị, chủ đề, atlas, run và công cụ MCP. Có `view` mà thử sửa: 403.
+- `index_enabled = false` (thư mục hoặc không gian): tệp vẫn xem được nhưng không xuất hiện trong tìm kiếm và Tri thức. `null` ở thư mục là thừa hưởng. Bật lại có hiệu lực ngay, không cần xử lý lại.
+- `AUTH_MODE=disabled`: mọi người đều là admin, nên quyền được lưu nhưng chưa có tác dụng.
+
+## API
+
+Mọi đường dẫn dùng xác thực và tenant như phần còn lại của API.
+
+| Lời gọi | Vai trò | Kết quả |
+|---|---|---|
+| `GET /drive/summary?bank_id=` | viewer | `Summary` (bỏ `bank_id` = mọi không gian) |
+| `GET /drive/settings` | viewer | `{transcription: bool, max_upload_bytes, max_index_bytes, backend: "local"\|"s3", auth_enabled: bool, me: Person, my_role}` |
+| `GET /drive/spaces` | viewer | `Space[]`; luôn có `default` |
+| `PATCH /drive/spaces/{bank_id}` | editor | body `{index_enabled}` → `Space` |
+| `GET /drive?bank_id=&folder_id=&recursive=&q=&kind=` | viewer | `Listing`. `q` lọc tên tệp không phân biệt hoa thường và dấu |
+| `GET /drive/folders?bank_id=` | viewer | `Folder[]` phẳng, mọi cấp |
+| `POST /drive/folders` | editor | body `{name, parent_id?, bank_id}` → 201 `Folder`. Trùng tên trong cùng cấp: 409 |
+| `PATCH /drive/folders/{id}` | editor | body một phần `{name?, parent_id?, index_enabled?}` → `Folder`. Chuyển vào chính nó hoặc thư mục con: 422 |
+| `DELETE /drive/folders/{id}` | editor | `{deleted: true, trashed_files: n, folders: n}` |
+| `POST /documents?folder_id=&bank_id=&tags=` | editor | như cũ, thêm `folder_id` (không gian lấy theo thư mục) |
+| `GET /drive/files/{id}` | viewer | `File` + `versions: FileVersion[]` (mới nhất trước) |
+| `PATCH /drive/files/{id}` | editor | body một phần `{filename?, folder_id?, tags?}` → `File` |
+| `POST /drive/files/{id}/versions` | editor | multipart `file` → 201 `File`; cùng phần mở rộng, khác thì 422 |
+| `GET /drive/files/{id}/preview?version=` | viewer | `Preview` |
+| `GET /drive/files/{id}/diff?from=&to=` | viewer | `{from, to, rows: [{type: "same"\|"add"\|"del"\|"skip", text, a, b}], truncated}`; tệp không phải text: 422 |
+| `GET /drive/files/{id}/activity` | viewer | `Activity[]` mới nhất trước |
+| `GET /drive/files/{id}/citations` | viewer | các tìm kiếm **của chính người gọi** có trả về tệp: `[{query, chunk_id, chunk_index, heading, at}]` |
+| `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp → 201 `{folder: Folder, files: n, skipped: [{name, reason}]}` |
+| `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
+| `GET /drive/members` | viewer | `Person[]` có `role` |
+| `GET /drive/{files\|folders\|spaces}/{id}/access` | viewer | `Sharing` |
+| `PUT /drive/{files\|folders\|spaces}/{id}/access` | editor | body `{access: AccessPolicy \| null}` → `Sharing` |
+| `POST /drive/trash/empty` | editor | xoá hẳn mọi tệp trong thùng rác mà người gọi được sửa → `{purged: n}` |
+| `GET /documents?status=trashed` | viewer | như cũ, thêm `trashed_at`, `chunk_count` |
+
+```ts
+type Kind = 'document' | 'code' | 'image' | 'video' | 'audio' | 'sheet' | 'archive' | 'design' | 'other';
+type Person = { principal: string; name: string; role?: 'viewer' | 'editor' | 'admin' };
+
+type File = {
+  id: string; version: string; filename: string; extension: string; // "pdf", không có dấu chấm
+  kind: Kind; mime_type: string; size_bytes: number;
+  owner: Person; created_at: string; modified_at: string; modified_by: Person;
+  bank_id: string; folder_id: string | null; path: { id: string; name: string }[]; // các thư mục cha, từ gốc
+  tags: string[]; source: string; source_uri: string | null;
+  version_number: number; version_count: number;
+  search: {
+    state: 'searchable' | 'processing' | 'failed' | 'not_indexed' | 'storage_only' | 'excluded';
+    // not_indexed: đọc được nhưng chưa xử lý; excluded: đã xử lý nhưng index_enabled tắt
+    chunk_count: number; entity_count: number; run_id: string | null;
+    progress: number; stage: string | null; stages: Record<string, string>;
+    error: string | null; updated_at: string | null;
+  };
+  auto_index: boolean; // client nên gọi /process ngay sau khi tải lên
+  my_access: 'edit' | 'view'; shared: boolean; // shared: có chính sách riêng
+};
+type FileVersion = { version: string; number: number; size_bytes: number; created_at: string; created_by: Person; current: boolean };
+
+type Folder = {
+  id: string; name: string; bank_id: string; parent_id: string | null; path: { id: string; name: string }[];
+  owner: Person; created_at: string;
+  file_count: number; kinds: Partial<Record<Kind, number>>; // đệ quy
+  index_enabled: boolean; my_access: 'edit' | 'view'; shared: boolean; shared_with: number;
+};
+type Space = {
+  bank_id: string; name: string; description: string; index_enabled: boolean;
+  file_count: number; bytes: number; my_access: 'edit' | 'view'; shared: boolean;
+};
+type Listing = {
+  space: Space; folder: Folder | null; folders: Folder[]; files: File[]; // files: sửa gần nhất trước
+  usage: { bytes: number; limit_bytes: number | null; trash_bytes: number; backend: 'local' | 's3' };
+};
+type Summary = {
+  files: number; indexed_files: number; storage_only_files: number; processing: number; failed: number;
+  chunks: number; entities: number; relations: number; memories: number; trash: number;
+  size_unit: 'tokens' | 'chars'; chunk_size: number; overlap: number;
+};
+type Sharing = {
+  target: { type: 'files' | 'folders' | 'spaces'; id: string; name: string; file_count: number };
+  owner: Person | null; access: AccessPolicy | null; // null = thừa hưởng
+  effective: AccessPolicy; inherited_from: { type: 'folders' | 'spaces'; id: string; name: string } | null;
+  people: (Person & { access: 'edit' | 'view' })[]; member_count: number; can_edit: boolean;
+};
+type Activity = {
+  at: string; actor: Person;
+  action: 'uploaded' | 'versioned' | 'renamed' | 'moved' | 'tagged' | 'shared' | 'indexed' | 'index_failed' | 'trashed' | 'restored' | 'transcribed';
+  detail: string; version: string | null;
+};
+
+type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: string; version: string } & (
+  | { type: 'pdf' | 'image' | 'video' | 'audio' }                       // nội dung lấy từ /source
+  | { type: 'text'; language: string | null; markdown: boolean; text: string; line_count: number; truncated: boolean }
+  | { type: 'sheet'; sheets: { name: string; rows: string[][]; row_count: number; column_count: number }[]; truncated: boolean }
+  | { type: 'archive'; entries: { path: string; dir: boolean; size: number }[]; file_count: number; total_size: number; truncated: boolean; extractable: boolean }
+  | { type: 'blocks'; blocks: { type: string; text: string }[] }         // DOCX, lấy từ lần đọc gần nhất
+  | { type: 'none'; reason: string }
+);
+```
+
+`GET /documents/{id}/versions/{v}/source` mở trong trình duyệt với PDF, text (trừ HTML), ảnh bitmap, video và âm thanh; hỗ trợ `Range`. SVG và HTML luôn tải về vì có thể chạy script.
+
+## Cấu hình
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `MAX_UPLOAD_BYTES` | 512 MB | Tệp lớn nhất được lưu |
+| `MAX_INDEX_BYTES` | 50 MB | Tệp lớn hơn chỉ lưu trữ |
+| `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY` | trống | API chép lời kiểu OpenAI (`POST /audio/transcriptions`); trống thì nút “Chép lời” tắt |
