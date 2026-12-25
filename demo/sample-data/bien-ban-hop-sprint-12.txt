@@ -1,0 +1,10 @@
+Biên bản họp Sprint 12 - Đội Dispatch
+
+Người tham dự: Minh Anh, Quốc Bảo, Thu Hà.
+
+Quyết định:
+- Chuyển cache vị trí tài xế từ Redis đơn lẻ sang Redis Cluster 3 node trước ngày 15/01.
+- Thu Hà viết thêm cảnh báo cho độ trễ consumer NATS vượt 10 giây.
+- Tạm hoãn tính năng gom đơn theo khu vực sang Sprint 13.
+
+Rủi ro: Redis Cluster cần đổi thư viện client trong Dispatch Service.
