@@ -15,6 +15,32 @@ DocumentSource = Literal["upload", "mcp", "connector", "generated", "web"]
 DocumentStatus = Literal["active", "trashed"]
 
 
+class AccessPolicy(BaseModel):
+    """Who may see and change a file, folder or space (docs/drive.md); None on the item = inherited."""
+
+    everyone: Literal["edit", "view", "none"] = "edit"
+    people: dict[str, Literal["edit", "view"]] = Field(default_factory=dict)  # keyed by AuthContext.actor
+
+
+class Folder(BaseModel):
+    id: str
+    bank_id: str
+    name: str
+    parent_id: str | None = None  # None = root of the space
+    created_by: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    access: AccessPolicy | None = None
+    index_enabled: bool | None = None  # None = inherited from the parent folder or the space
+
+
+class SpaceSettings(BaseModel):
+    """What Drive stores about one memory bank."""
+
+    bank_id: str
+    index_enabled: bool = True
+    access: AccessPolicy | None = None
+
+
 class Block(BaseModel):
     id: str
     text: str
@@ -52,6 +78,10 @@ class Document(BaseModel):
     created_at: str | None = None
     status: DocumentStatus = "active"
     purge_after: str | None = None  # when a trashed document is deleted for good
+    trashed_at: str | None = None
+    # Drive: the same on every version of a document.
+    folder_id: str | None = None  # None = root of the space
+    access: AccessPolicy | None = None
     # Pages fetched from the web
     source_uri: str | None = None
     source_id: str | None = None

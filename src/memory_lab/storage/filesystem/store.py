@@ -12,7 +12,7 @@ from typing import Any, BinaryIO, Literal
 from uuid import uuid4
 from memory_lab.core.models import Document, DocumentSource, DocumentStatus, utc_now_iso
 from memory_lab.storage.blob.documents import DocumentBlobs
-from memory_lab.storage.filesystem.mime import SUPPORTED_SUFFIXES, sniff_mime
+from memory_lab.storage.filesystem.mime import clean_filename, extension_of, sniff_mime
 
 CACHE_DIR = "cache/blobs"
 CHUNK_BYTES = 1024 * 1024
@@ -48,16 +48,21 @@ class FileStore:
             raise ValueError("Invalid artifact path")
         return result
 
-    def write(self, key: str, value: bytes | BinaryIO) -> None:
-        path = self.path(key)
+    @contextmanager
+    def _replacing(self, path: Path):
+        """A file to write into that takes the place of ``path`` only when the block succeeds."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+        temporary = path.with_name(f".tmp.{uuid4().hex}")  # the real name may already be as long as allowed
         try:
             with temporary.open("wb") as target:
-                shutil.copyfileobj(BytesIO(value) if isinstance(value, bytes) else value, target, CHUNK_BYTES)
+                yield target
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
+
+    def write(self, key: str, value: bytes | BinaryIO) -> None:
+        with self._replacing(self.path(key)) as target:
+            shutil.copyfileobj(BytesIO(value) if isinstance(value, bytes) else value, target, CHUNK_BYTES)
 
     def put(self, key: str, value: dict | list) -> None:
         self.write(key, json.dumps(value, ensure_ascii=False).encode())
@@ -87,8 +92,13 @@ class FileStore:
         source: DocumentSource = "upload",
         created_by: str | None = None,
         origin: dict[str, Any] | None = None,
+        folder_id: str | None = None,
     ) -> Document:
-        """``origin`` holds the web fields of ``Document``; they are refreshed when the content is already stored."""
+        """``origin`` holds the web fields of ``Document``; they are refreshed when the content is already stored.
+
+        ``folder_id`` places a new document. A new version of an existing one stays in its folder and
+        keeps its sharing, and its tags unless ``tags`` are given.
+        """
         stream = BytesIO(content) if isinstance(content, bytes) else content
         sha256, size, head = hashlib.sha256(), 0, b""
         while block := stream.read(CHUNK_BYTES):
@@ -102,28 +112,33 @@ class FileStore:
         identity = document_id or (
             content_hash if bank_id == "default" else digest(f"{bank_id}:{content_hash}".encode())
         )
-        suffix = Path(filename).suffix.lower()
-        if suffix not in SUPPORTED_SUFFIXES:
-            raise ValueError("Supported formats: PDF, DOCX, Markdown, text, HTML, code (py, js, ts, go, rs, java)")
+        filename = clean_filename(filename) or "document"
         with self.lock(identity):
-            for path in self.path(f"documents/{identity}").glob("*/metadata.json"):
-                if Document.model_validate_json(path.read_text()).bank_id != bank_id:
-                    raise ValueError("document_id already belongs to another bank")
+            existing = self.versions(identity)
+            if any(version.bank_id != bank_id for version in existing):
+                raise ValueError("document_id already belongs to another bank")
             key = f"documents/{identity}/{content_hash}"
             if self.path(f"{key}/metadata.json").exists():
                 doc = self.document(identity, content_hash)
                 self._repair_original(doc, stream)
                 return self.save_document(doc.model_copy(update=origin)) if origin else doc
+            tags = list(dict.fromkeys(t.strip() for t in tags or [] if t.strip()))
+            access = None
+            if existing:
+                current = ([v for v in existing if v.status == "active"] or existing)[-1]
+                folder_id, access, tags = current.folder_id, current.access, tags or current.tags
             doc = Document(
                 id=identity,
                 version=content_hash,
-                filename=Path(filename).name,
+                filename=filename,
                 content_hash=content_hash,
                 bank_id=bank_id,
                 mime_type=sniff_mime(filename, head),
                 size_bytes=size,
                 source=source,
-                tags=list(dict.fromkeys(t.strip() for t in tags or [] if t.strip())),
+                tags=tags,
+                folder_id=folder_id,
+                access=access,
                 created_by=created_by,
                 created_at=utc_now_iso(),
                 **(origin or {}),
@@ -131,7 +146,7 @@ class FileStore:
             self._check_limits(doc)
             if self.blobs:
                 return self.store_original(doc, stream)
-            self.write(f"{key}/raw{suffix}", stream)
+            self.write(f"{key}/raw{extension_of(filename).lower()}", stream)
             self.put(f"{key}/metadata.json", doc.model_dump())
             return doc
 
@@ -172,42 +187,75 @@ class FileStore:
             elif self.blobs:
                 self.blobs.put_original(doc.content_hash, content, doc.size_bytes or 0, doc.mime_type)
 
-    def save_document(self, doc: Document) -> Document:
-        """Rewrite the metadata of a stored version."""
+    def save_document(self, doc: Document, *, keep_order: bool = False) -> Document:
+        """Rewrite the metadata of a stored version.
+
+        The file time orders versions uploaded within the same second; ``keep_order`` leaves it as it was,
+        for changes that are not an upload (rename, move, trash).
+        """
         if self.blobs and doc.storage_key:
             self.blobs.put_metadata(doc)
-        self.put(f"documents/{doc.id}/{doc.version}/metadata.json", doc.model_dump())
+        key = f"documents/{doc.id}/{doc.version}/metadata.json"
+        before = self.path(key).stat() if keep_order else None
+        self.put(key, doc.model_dump())
+        if before:
+            os.utime(self.path(key), ns=(before.st_atime_ns, before.st_mtime_ns))
         return doc
+
+    def _ordered(self, paths) -> list[Document]:
+        """Documents of these metadata files, oldest version first (``Document.current_since``)."""
+        found = []
+        for path in paths:
+            try:
+                doc = Document.model_validate_json(path.read_text())
+                found.append((doc.current_since, path.stat().st_mtime_ns, doc.version, doc))
+            except FileNotFoundError:  # deleted since the listing
+                continue
+        return [row[-1] for row in sorted(found, key=lambda row: row[:-1])]
+
+    def versions(self, identity: str) -> list[Document]:
+        """Every stored version of one document, trashed ones included, oldest first."""
+        return self._ordered(self.path(f"documents/{identity}").glob("*/metadata.json"))
+
+    def files(self) -> dict[str, list[Document]]:
+        """``versions`` of every document, in one scan."""
+        grouped: dict[str, list[Document]] = {}
+        for doc in self._ordered(self.root.glob("documents/*/*/metadata.json")):
+            grouped.setdefault(doc.id, []).append(doc)
+        return grouped
 
     def document(self, identity: str, version: str) -> Document:
         return Document.model_validate(self.get(f"documents/{identity}/{version}/metadata.json"))
 
     def _local_raw_path(self, document: Document) -> Path:
-        return self.path(f"documents/{document.id}/{document.version}/raw{Path(document.filename).suffix.lower()}")
+        return self.path(f"documents/{document.id}/{document.version}/raw{extension_of(document.filename).lower()}")
 
     def raw_path(self, document: Document) -> Path:
         """Local path of the original; downloads it into the read cache when it lives in S3."""
         local = self._local_raw_path(document)
         if document.storage_key is None or local.exists():
             return local
-        cache_key = f"{CACHE_DIR}/{document.content_hash}{Path(document.filename).suffix.lower()}"
+        cache_key = f"{CACHE_DIR}/{document.content_hash}{extension_of(document.filename).lower()}"
         cached = self.path(cache_key)
         if cached.exists():
             os.utime(cached)
             return cached
         if self.blobs is None:
             raise RuntimeError("This document is stored in S3, but no S3 backend is configured (BLOB_BACKEND, S3_*)")
-        content = self.blobs.store.get(document.storage_key)
-        if digest(content) != document.content_hash:
-            raise RuntimeError("Stored object does not match the document hash")
-        self.write(cache_key, content)
+        sha256 = hashlib.sha256()
+        with self._replacing(cached) as target:
+            for block in self.blobs.store.stream(document.storage_key):
+                sha256.update(block)
+                target.write(block)
+            if sha256.hexdigest() != document.content_hash:
+                raise RuntimeError("Stored object does not match the document hash")
         self._evict_cache()
         return cached
 
     def _evict_cache(self) -> None:
         """Drop least recently used cached originals above the size limit."""
         entries = []
-        for path in self.path(CACHE_DIR).glob("[!.]*"):
+        for path in self.path(CACHE_DIR).glob("[!.]*"):  # not files still being written
             try:
                 entries.append((path, path.stat()))
             except FileNotFoundError:  # evicted by another process

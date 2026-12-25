@@ -13,9 +13,11 @@ from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.extract import extract
 from memory_lab.documents.web.fetcher import FetchError, FetchResult, SafeFetcher
 from memory_lab.documents.web.sources import WebPage, WebSource, WebSourceStore, normalize_url, web_document_id
+from memory_lab.storage.filesystem.folders import FolderStore
 
 logger = logging.getLogger(__name__)
 GONE_AFTER = 2  # 404/410 answers in a row before the document is deleted
+WEB_FOLDER = "Trang web"  # where new pages land; a page the user moved stays where it is
 
 
 class CrawlError(RuntimeError):
@@ -139,10 +141,15 @@ class WebCrawler:
             extracted = extract(result)
             if not extracted.content.strip():
                 raise FetchError("Page is empty")
+            identity = web_document_id(self.pipeline.tenant_id, source.bank_id, url)
+            folder_id = None
+            if not self.store.versions(identity):
+                folder_id = FolderStore(self.store).ensure(WEB_FOLDER, None, source.bank_id, source.created_by).id
             doc = self.store.ingest(
                 extracted.filename,
                 extracted.content,
-                web_document_id(self.pipeline.tenant_id, source.bank_id, url),
+                identity,
+                folder_id=folder_id,
                 bank_id=source.bank_id,
                 tags=source.tags,
                 source="web",

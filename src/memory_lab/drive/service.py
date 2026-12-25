@@ -1,0 +1,623 @@
+"""Drive: a file is a ``Document`` with all its versions; folders and spaces arrange and share them."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from datetime import datetime, timedelta
+from functools import cached_property
+from typing import Any, BinaryIO
+
+from memory_lab.core.models import Document, EnrichmentArtifact, Folder, SpaceSettings, utc_iso, utc_now_iso
+from memory_lab.documents.enrichment.extractor import fold_ascii
+from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.drive.models import MAX_NAME, Conflict
+from memory_lab.knowledge.service import KnowledgeService
+from memory_lab.memory.service import MemoryService, validate_bank_id
+from memory_lab.storage.filesystem.folders import FolderStore, name_key
+from memory_lab.storage.filesystem.mime import Kind, clean_filename, extension_of, file_kind, is_indexable
+from memory_lab.storage.filesystem.store import FileStore
+
+DEFAULT_SPACE = "default"
+Runs = tuple[dict | None, dict | None]  # newest run of a version, newest completed run
+
+
+def person(principal: str | None) -> dict[str, str]:
+    """``Person`` for an ``AuthContext.actor``."""
+    if principal is None:
+        return {"principal": "", "name": "Hệ thống"}
+    if principal == "local-dev":
+        return {"principal": principal, "name": "Bạn"}
+    parts = principal.split(":", 2)  # key:{id}:{name}
+    name = parts[2] if len(parts) == 3 and parts[0] == "key" else principal
+    return {"principal": principal, "name": name}
+
+
+def chain(folders: dict[str, Folder], folder_id: str | None) -> list[Folder]:
+    """The folder and its parents, root first. A missing or repeated parent ends the walk."""
+    found: list[Folder] = []
+    seen: set[str] = set()
+    while folder_id and folder_id not in seen and (folder := folders.get(folder_id)):
+        seen.add(folder_id)
+        found.append(folder)
+        folder_id = folder.parent_id
+    return found[::-1]
+
+
+def subtree(folders: dict[str, Folder], folder_id: str) -> set[str]:
+    """The ids of a folder and everything below it."""
+    return {f for f in folders if any(parent.id == folder_id for parent in chain(folders, f))}
+
+
+def _folder_name(name: str) -> str:
+    cleaned = clean_filename(name)
+    if not cleaned or cleaned != name.strip() or len(cleaned) > MAX_NAME:
+        raise ValueError("Tên thư mục không hợp lệ: không được chứa / \\ hoặc ký tự điều khiển")
+    return cleaned
+
+
+def _renamed(old: str, new: str) -> str:
+    """The new file name. The extension cannot change, and is added when it is left out."""
+    name = clean_filename(new)
+    if not name:
+        raise ValueError("Tên tệp không hợp lệ")
+    kept, given = extension_of(old), extension_of(name)
+    if not given:
+        return clean_filename(name + kept)
+    if given.lower() != kept.lower():
+        raise ValueError(f"Đổi tên không được đổi phần mở rộng ({kept or 'không có'})")
+    return name
+
+
+def _with_extension_of(name: str, filename: str) -> str:
+    """``name`` for a version whose extension differs: a rename must not lose its original."""
+    new, own = extension_of(name), extension_of(filename)
+    return name if new.lower() == own.lower() else name.removesuffix(new) + own
+
+
+def _fold(text: str) -> str:
+    return fold_ascii(text).casefold()
+
+
+class View:
+    """What one request reads from disk, each part once, and what the caller may see of it."""
+
+    def __init__(self, service: DriveService):
+        self.service = service
+        self.store = service.store
+
+    def visible(self, item: Document | Folder) -> bool:
+        """The one place that decides what listings, summaries, counts and the trash show."""
+        return True
+
+    @cached_property
+    def folders(self) -> dict[str, Folder]:
+        """Every folder, visible or not: paths and inheritance need them all."""
+        return self.service.records.folders()
+
+    @cached_property
+    def spaces(self) -> dict[str, SpaceSettings]:
+        return self.service.records.spaces()
+
+    @cached_property
+    def documents(self) -> dict[str, list[Document]]:
+        """Every version of every document, oldest first, trashed ones included."""
+        return self.store.files()
+
+    @cached_property
+    def files(self) -> dict[str, list[Document]]:
+        """The visible files: their active versions, oldest first, so the last one is current."""
+        active = {i: [d for d in docs if d.status == "active"] for i, docs in self.documents.items()}
+        return {i: docs for i, docs in active.items() if docs and self.visible(docs[-1])}
+
+    @cached_property
+    def runs(self) -> dict[tuple[str, str], Runs]:
+        found: dict[tuple[str, str], list] = {}
+        for path in self.store.path("runs").glob("*/manifest.json"):
+            try:
+                run = json.loads(path.read_text(encoding="utf-8"))
+                mtime = path.stat().st_mtime
+            except (OSError, ValueError):  # being deleted, or damaged
+                continue
+            namespace = (run.get("config") or {}).get("embedding_namespace")
+            if namespace and namespace != self.service.pipeline.namespace:  # search does not see it
+                continue
+            at = str(run.get("completed_at") or run.get("updated_at") or run.get("started_at") or "")
+            found.setdefault((run.get("document_id"), run.get("version")), []).append((at, mtime, run))
+        result = {}
+        for key, rows in found.items():
+            ordered = [run for *_order, run in sorted(rows, key=lambda row: row[:2])]
+            completed = [run for run in ordered if run.get("status") == "completed"]
+            result[key] = (ordered[-1], completed[-1] if completed else None)
+        return result
+
+    @cached_property
+    def kinds_by_folder(self) -> dict[str, Counter]:
+        """How many visible files of each kind every folder holds, subfolders included."""
+        counts: dict[str, Counter] = {}
+        for docs in self.files.values():
+            kind = file_kind(docs[-1].filename, docs[-1].mime_type)
+            for folder in chain(self.folders, self.folder_of(docs[-1])):
+                counts.setdefault(folder.id, Counter())[kind] += 1
+        return counts
+
+    def folder(self, folder_id: str) -> Folder:
+        folder = self.folders.get(folder_id)
+        if folder is None or not self.visible(folder):
+            raise FileNotFoundError(f"Folder not found: {folder_id}")
+        return folder
+
+    def folder_of(self, doc: Document) -> str | None:
+        """Where the file is; the root when its folder is gone."""
+        return doc.folder_id if doc.folder_id in self.folders else None
+
+    def parent_of(self, folder: Folder) -> str | None:
+        return folder.parent_id if folder.parent_id in self.folders else None
+
+    def space_index_enabled(self, bank_id: str) -> bool:
+        space = self.spaces.get(bank_id)
+        return space.index_enabled if space else True
+
+    def index_enabled(self, bank_id: str, folder_id: str | None) -> bool:
+        """The nearest folder that says so decides, else the space."""
+        for folder in reversed(chain(self.folders, folder_id)):
+            if folder.index_enabled is not None:
+                return folder.index_enabled
+        return self.space_index_enabled(bank_id)
+
+
+class DriveService:
+    def __init__(
+        self, store: FileStore, pipeline: DocumentPipeline, knowledge: KnowledgeService, memory: MemoryService
+    ):
+        self.store = store
+        self.pipeline = pipeline
+        self.knowledge = knowledge
+        self.memory = memory
+        self.records = FolderStore(store)
+
+    def view(self) -> View:
+        return View(self)
+
+    # --- Files --------------------------------------------------------------------------
+
+    def versions(self, identity: str) -> list[Document]:
+        """Active versions, oldest first."""
+        return [doc for doc in self.store.versions(identity) if doc.status == "active"]
+
+    def resolve_file(self, identity: str, version: str | None = None) -> Document:
+        """An active version of a file; ``None`` = the current one."""
+        versions = self.versions(identity)
+        found = [doc for doc in versions if version in (None, doc.version)]
+        if not found:
+            raise FileNotFoundError(f"File not found: {identity}")
+        return found[-1]
+
+    def file_view(self, doc: Document) -> dict[str, Any]:
+        """``File`` of the contract, describing this version."""
+        return self._file(self.view(), doc)
+
+    def file_detail(self, identity: str) -> dict[str, Any]:
+        """The current ``File`` and ``versions``, newest first."""
+        view = self.view()
+        versions = view.files.get(identity)
+        if not versions:
+            raise FileNotFoundError(f"File not found: {identity}")
+        current = versions[-1]
+        rows = [
+            {
+                "version": doc.version,
+                "number": number,
+                "size_bytes": self.store.raw_info(doc)[0],
+                "created_at": doc.created_at or "",
+                "created_by": person(doc.created_by),
+                "current": doc.version == current.version,
+            }
+            for number, doc in enumerate(versions, start=1)
+        ]
+        return {**self._file(view, current), "versions": rows[::-1]}
+
+    def _file(self, view: View, doc: Document) -> dict[str, Any]:
+        versions = view.files.get(doc.id)
+        if not versions:
+            raise FileNotFoundError(f"File not found: {doc.id}")
+        numbers = {v.version: number for number, v in enumerate(versions, start=1)}
+        first = min(view.documents[doc.id], key=lambda d: d.created_at or "")
+        newest_upload = max(v.created_at or "" for v in versions)
+        # A version that became current again (web page, same file uploaded) changed later than it was made.
+        reverted = (doc.created_at or "") < newest_upload
+        folder_id = view.folder_of(doc)
+        return {
+            "id": doc.id,
+            "version": doc.version,
+            "filename": doc.filename,
+            "extension": extension_of(doc.filename)[1:].lower(),
+            "kind": file_kind(doc.filename, doc.mime_type),
+            "mime_type": doc.mime_type,
+            "size_bytes": self.store.raw_info(doc)[0],
+            "owner": person(first.created_by),
+            "created_at": first.created_at or "",
+            "modified_at": doc.current_since if reverted else doc.created_at or "",
+            "modified_by": person(doc.created_by),
+            "bank_id": doc.bank_id,
+            "folder_id": folder_id,
+            "path": [{"id": f.id, "name": f.name} for f in chain(view.folders, folder_id)],
+            "tags": doc.tags,
+            "source": doc.source,
+            "source_uri": doc.source_uri,
+            "version_number": numbers.get(doc.version, len(versions)),
+            "version_count": len(versions),
+            "search": self._search_state(view, doc, folder_id),
+            "auto_index": is_indexable(doc, self.pipeline.max_index_bytes),
+            "my_access": "edit",
+            "shared": doc.access is not None,
+        }
+
+    def _search_state(self, view: View, doc: Document, folder_id: str | None) -> dict[str, Any]:
+        latest, completed = view.runs.get((doc.id, doc.version), (None, None))
+        status = latest.get("status") if latest else None
+        if status == "processing":
+            state, run = "processing", latest
+        elif completed:
+            state = "searchable" if view.index_enabled(doc.bank_id, folder_id) else "excluded"
+            run = completed
+        elif status == "failed":
+            state, run = "failed", latest
+        else:
+            state = "not_indexed" if is_indexable(doc, self.pipeline.max_index_bytes) else "storage_only"
+            run = None
+        shown = run or {}
+        counts = completed or {}
+        return {
+            "state": state,
+            "chunk_count": counts.get("chunk_count", 0),
+            "entity_count": (counts.get("enrichment_summary") or {}).get("entity_count", 0),
+            "run_id": shown.get("pipeline_run_id"),
+            "progress": shown.get("progress", 0),
+            "stage": shown.get("current_stage"),
+            "stages": shown.get("stages") or {},
+            # Also set when processing again failed and the older run is what search uses.
+            "error": latest.get("error_message") if status == "failed" else None,
+            "updated_at": shown.get("completed_at") or shown.get("updated_at") or shown.get("started_at"),
+        }
+
+    def update_file(self, identity: str, changes: dict[str, Any]) -> Document:
+        """Rename, move or retag a file: every version, trashed ones included."""
+        with self.store.lock(identity):
+            current = self.resolve_file(identity)
+            update: dict[str, Any] = {}
+            if changes.get("filename") is not None:
+                update["filename"] = _renamed(current.filename, changes["filename"])
+            if changes.get("tags") is not None:
+                update["tags"] = list(dict.fromkeys(t.strip() for t in changes["tags"] if t.strip()))
+            if "folder_id" in changes:
+                folder_id = changes["folder_id"] or None
+                if folder_id and self.folder(folder_id).bank_id != current.bank_id:
+                    raise ValueError("Thư mục thuộc không gian khác")
+                update["folder_id"] = folder_id
+            for doc in self.store.versions(identity):
+                own = dict(update)
+                if "filename" in own:
+                    own["filename"] = _with_extension_of(own["filename"], doc.filename)
+                changed = doc.model_copy(update=own)
+                if "filename" in own or "tags" in own:  # search results show both
+                    self.pipeline.sync_metadata(changed)  # indexes first: after an error, send it again
+                if changed != doc:
+                    self.store.save_document(changed, keep_order=True)
+        return self.resolve_file(identity)
+
+    def add_version(self, identity: str, filename: str, content: BinaryIO, created_by: str) -> Document:
+        """A new current version; it keeps the file's name, folder, sharing and tags."""
+        current = self.resolve_file(identity)
+        extension = extension_of(current.filename)
+        if extension_of(clean_filename(filename)).lower() != extension.lower():
+            raise ValueError(f"Phiên bản mới phải cùng phần mở rộng ({extension or 'không có'})")
+        doc = self.store.ingest(
+            current.filename, content, identity, bank_id=current.bank_id, created_by=created_by
+        )
+        if doc.status == "trashed":
+            self.pipeline.restore_document(doc.id, doc.version)
+            doc = self.store.document(doc.id, doc.version)
+        if self.resolve_file(identity).version != doc.version:  # the content of an older version
+            doc = self.store.save_document(doc.model_copy(update={"fetched_at": utc_now_iso()}))
+        return doc
+
+    def revive(self, doc: Document, folder_id: str | None) -> Document:
+        """A trashed file uploaded again leaves the trash, into the folder it was uploaded to."""
+        was_gone = not self.versions(doc.id)
+        self.pipeline.restore_document(doc.id, doc.version)
+        if was_gone:
+            self.update_file(doc.id, {"folder_id": folder_id})
+        return self.store.document(doc.id, doc.version)
+
+    # --- Folders ------------------------------------------------------------------------
+
+    def folders(self, bank_id: str | None = None) -> list[Folder]:
+        return self._folders(self.view(), bank_id)
+
+    def _folders(self, view: View, bank_id: str | None) -> list[Folder]:
+        found = (f for f in view.folders.values() if bank_id in (None, f.bank_id) and view.visible(f))
+        return sorted(found, key=lambda f: (f.bank_id, name_key(f.name), f.id))
+
+    def folder(self, folder_id: str) -> Folder:
+        return self.view().folder(folder_id)
+
+    def ancestors(self, folder_id: str | None) -> list[Folder]:
+        """The parents of a folder, root first, without the folder itself."""
+        return chain(self.records.folders(), folder_id)[:-1]
+
+    def folder_path(self, folder_id: str | None) -> list[Folder]:
+        """Root first, down to and including ``folder_id``."""
+        return chain(self.records.folders(), folder_id)
+
+    def _check_name_free(
+        self, view: View, name: str, parent_id: str | None, bank_id: str, folder_id: str | None = None
+    ) -> None:
+        wanted = (bank_id, parent_id, name_key(name))
+        for other in view.folders.values():
+            if other.id != folder_id and (other.bank_id, view.parent_of(other), name_key(other.name)) == wanted:
+                raise Conflict(f"Đã có thư mục “{name}” ở đây")
+
+    def _check_parent(self, view: View, parent_id: str | None, bank_id: str) -> None:
+        if parent_id and view.folder(parent_id).bank_id != bank_id:
+            raise ValueError("Thư mục cha thuộc không gian khác")
+
+    def create_folder(self, name: str, parent_id: str | None, bank_id: str, created_by: str | None) -> Folder:
+        name, bank_id, parent_id = _folder_name(name), validate_bank_id(bank_id), parent_id or None
+        with self.records.lock(bank_id):
+            view = self.view()
+            self._check_parent(view, parent_id, bank_id)
+            self._check_name_free(view, name, parent_id, bank_id)
+            return self.records.new(name, parent_id, bank_id, created_by)
+
+    def ensure_folder(self, name: str, parent_id: str | None, bank_id: str, created_by: str | None) -> Folder:
+        """The folder of this name at this place, made when it is missing."""
+        return self.records.ensure(_folder_name(name), parent_id, validate_bank_id(bank_id), created_by)
+
+    def update_folder(self, folder_id: str, changes: dict[str, Any]) -> Folder:
+        with self.records.lock(self.folder(folder_id).bank_id):
+            view = self.view()
+            folder = view.folder(folder_id)
+            name = folder.name if changes.get("name") is None else _folder_name(changes["name"])
+            parent_id = (changes["parent_id"] or None) if "parent_id" in changes else folder.parent_id
+            update: dict[str, Any] = {"name": name, "parent_id": parent_id}
+            if "index_enabled" in changes:
+                update["index_enabled"] = changes["index_enabled"]
+            if parent_id != folder.parent_id:
+                self._check_parent(view, parent_id, folder.bank_id)
+                if parent_id and parent_id in subtree(view.folders, folder_id):
+                    raise ValueError("Không thể chuyển thư mục vào chính nó hoặc thư mục con")
+            if (name, parent_id) != (folder.name, folder.parent_id):
+                self._check_name_free(view, name, parent_id, folder.bank_id, folder_id)
+            return self.records.save_folder(folder.model_copy(update=update))
+
+    def delete_folder(self, folder_id: str) -> dict[str, Any]:
+        """Trash every file inside, subfolders included, then delete the folders."""
+        with self.records.lock(self.folder(folder_id).bank_id):
+            folders = self.records.folders()
+            inside = subtree(folders, folder_id)
+            trashed = 0
+            for identity, docs in self.store.files().items():
+                active = [d for d in docs if d.status == "active"]
+                if active and active[-1].folder_id in inside:
+                    try:
+                        self.pipeline.trash_document(identity)
+                        trashed += 1
+                    except FileNotFoundError:  # purged meanwhile
+                        continue
+            # Deepest first: an interrupted delete leaves a whole tree that can be deleted again.
+            for inner in sorted(inside, key=lambda f: len(chain(folders, f)), reverse=True):
+                self.records.delete_folder(inner)
+        return {"deleted": True, "trashed_files": trashed, "folders": len(inside)}
+
+    def folder_view(self, folder: Folder) -> dict[str, Any]:
+        return self._folder(self.view(), folder)
+
+    def folder_views(self, bank_id: str | None = None) -> list[dict[str, Any]]:
+        view = self.view()
+        return [self._folder(view, folder) for folder in self._folders(view, bank_id)]
+
+    def _folder(self, view: View, folder: Folder) -> dict[str, Any]:
+        kinds = view.kinds_by_folder.get(folder.id, Counter())
+        parent_id = view.parent_of(folder)
+        return {
+            "id": folder.id,
+            "name": folder.name,
+            "bank_id": folder.bank_id,
+            "parent_id": parent_id,
+            "path": [{"id": f.id, "name": f.name} for f in chain(view.folders, folder.id)[:-1]],
+            "owner": person(folder.created_by),
+            "created_at": folder.created_at,
+            "file_count": sum(kinds.values()),
+            "kinds": dict(kinds),
+            "index_enabled": view.index_enabled(folder.bank_id, folder.id),
+            "my_access": "edit",
+            "shared": folder.access is not None,
+            "shared_with": len(folder.access.people) if folder.access else 0,
+        }
+
+    # --- Spaces -------------------------------------------------------------------------
+
+    def space_index_enabled(self, bank_id: str) -> bool:
+        return self.view().space_index_enabled(bank_id)
+
+    def index_enabled(self, bank_id: str, folder_id: str | None) -> bool:
+        """Whether files at this place belong to search and Knowledge."""
+        return self.view().index_enabled(bank_id, folder_id)
+
+    def _bank_ids(self, view: View) -> list[str]:
+        banks = {DEFAULT_SPACE, *(bank.id for bank in self.memory.list_banks()), *view.spaces}
+        banks.update(folder.bank_id for folder in view.folders.values() if view.visible(folder))
+        banks.update(docs[-1].bank_id for docs in view.files.values())
+        return sorted(banks, key=lambda bank: (bank != DEFAULT_SPACE, bank))
+
+    def spaces(self) -> list[dict[str, Any]]:
+        view = self.view()
+        return [self._space(view, bank_id) for bank_id in self._bank_ids(view)]
+
+    def space_view(self, bank_id: str) -> dict[str, Any]:
+        return self._space(self.view(), bank_id)
+
+    def _space(self, view: View, bank_id: str) -> dict[str, Any]:
+        bank = self.memory.get_bank(bank_id) if self.memory.bank_exists(bank_id) else None
+        files = [docs for docs in view.files.values() if docs[-1].bank_id == bank_id]
+        settings = view.spaces.get(bank_id)
+        return {
+            "bank_id": bank_id,
+            "name": bank.name if bank else bank_id,
+            "description": bank.description if bank else "",
+            "index_enabled": view.space_index_enabled(bank_id),
+            "file_count": len(files),
+            "bytes": sum(self.store.raw_info(doc)[0] for docs in files for doc in docs),
+            "my_access": "edit",
+            "shared": bool(settings and settings.access),
+        }
+
+    def update_space(self, bank_id: str, index_enabled: bool) -> dict[str, Any]:
+        validate_bank_id(bank_id)
+        with self.records.lock(bank_id):
+            view = self.view()
+            if bank_id not in self._bank_ids(view):
+                raise FileNotFoundError(f"Space not found: {bank_id}")
+            settings = view.spaces.get(bank_id) or SpaceSettings(bank_id=bank_id)
+            self.records.save_space(settings.model_copy(update={"index_enabled": index_enabled}))
+        return self.space_view(bank_id)
+
+    # --- Listing and counts -------------------------------------------------------------
+
+    def listing(
+        self,
+        bank_id: str | None = None,
+        folder_id: str | None = None,
+        *,
+        recursive: bool = False,
+        q: str = "",
+        kind: Kind | None = None,
+    ) -> dict[str, Any]:
+        """One folder, or the root of a space. ``q`` and ``kind`` narrow the files."""
+        view = self.view()
+        folder = view.folder(folder_id) if folder_id else None
+        if folder:
+            if bank_id not in (None, folder.bank_id):
+                raise FileNotFoundError(f"Folder not found in this space: {folder_id}")
+            bank_id = folder.bank_id
+        bank_id = validate_bank_id(bank_id or DEFAULT_SPACE)
+        # None = no limit on the place.
+        places = {folder_id} if not recursive else subtree(view.folders, folder_id) if folder_id else None
+        wanted = _fold(q.strip())
+        files = []
+        for docs in view.files.values():
+            current = docs[-1]
+            if current.bank_id != bank_id:
+                continue
+            if places is not None and view.folder_of(current) not in places:
+                continue
+            if wanted not in _fold(current.filename):
+                continue
+            if kind and file_kind(current.filename, current.mime_type) != kind:
+                continue
+            files.append(self._file(view, current))
+        children = [
+            f for f in view.folders.values()
+            if f.bank_id == bank_id and view.parent_of(f) == folder_id and view.visible(f)
+        ]
+        return {
+            "space": self._space(view, bank_id),
+            "folder": self._folder(view, folder) if folder else None,
+            "folders": [self._folder(view, f) for f in sorted(children, key=lambda f: (name_key(f.name), f.id))],
+            "files": sorted(files, key=lambda f: (f["modified_at"], f["filename"]), reverse=True),
+            "usage": self._usage(view),
+        }
+
+    def _usage(self, view: View) -> dict[str, Any]:
+        """Bytes of the whole tenant, as the quota counts them: trash included, equal S3 objects once."""
+        everything: dict[str, int] = {}
+        trash: dict[str, int] = {}
+        for docs in view.documents.values():
+            for doc in docs:
+                key = doc.storage_key or f"{doc.id}/{doc.version}"
+                everything[key] = self.store.raw_info(doc)[0]
+                if doc.status == "trashed":
+                    trash[key] = everything[key]
+        limits = self.store.limits()
+        return {
+            "bytes": sum(everything.values()),
+            "limit_bytes": int(limits["max_storage_bytes"]) if limits else None,
+            "trash_bytes": sum(trash.values()),
+            "backend": "s3" if self.store.blobs else "local",
+        }
+
+    def summary(self, bank_id: str | None = None) -> dict[str, int]:
+        """Counts for one space, or all of them. The chunk sizes are added by the API."""
+        view = self.view()
+        files = [
+            self._file(view, docs[-1]) for docs in view.files.values() if bank_id in (None, docs[-1].bank_id)
+        ]
+        states = Counter(f["search"]["state"] for f in files)
+        searchable = [f["search"] for f in files if f["search"]["state"] == "searchable"]
+        entities, relations = self._graph_counts([s["run_id"] for s in searchable])
+        banks = [bank.id for bank in self.memory.list_banks() if bank_id in (None, bank.id)]
+        trashed = [
+            identity for identity, docs in view.documents.items()
+            if bank_id in (None, docs[-1].bank_id) and view.visible(docs[-1])
+            and any(doc.status == "trashed" for doc in docs)
+        ]
+        return {
+            "files": len(files),
+            "indexed_files": states["searchable"],
+            "storage_only_files": states["storage_only"],
+            "processing": states["processing"],
+            "failed": states["failed"],
+            "chunks": sum(s["chunk_count"] for s in searchable),
+            "entities": entities,
+            "relations": relations,
+            "memories": sum(len(self.memory.bank(bank).records.list()) for bank in banks),
+            "trash": len(trashed),
+        }
+
+    def _graph_counts(self, run_ids: list[str]) -> tuple[int, int]:
+        """Distinct entities and relations of the runs search uses."""
+        entities: set[str] = set()
+        relations: set[tuple[str, str, str]] = set()
+        for run_id in run_ids:
+            try:
+                found = EnrichmentArtifact.model_validate(self.store.get(f"runs/{run_id}/enriched.json"))
+            except FileNotFoundError:  # processed without enrichment, or invalidated
+                continue
+            entities.update(e.normalized_name for e in found.entities)
+            relations.update((r.subject, r.predicate, r.object) for r in found.relations)
+        return len(entities), len(relations)
+
+    # --- Trash --------------------------------------------------------------------------
+
+    def trashed_documents(self) -> list[dict[str, Any]]:
+        """``GET /documents?status=trashed``: each version with ``trashed_at`` and ``chunk_count``."""
+        view = self.view()
+        rows = [
+            row for row in self.knowledge.documents_with_status("trashed")
+            if (docs := view.documents.get(row["id"])) and view.visible(docs[-1])
+        ]
+        for row in rows:
+            _latest, completed = view.runs.get((row["id"], row["version"]), (None, None))
+            row["chunk_count"] = completed.get("chunk_count", 0) if completed else 0
+            if not row["trashed_at"] and row["purge_after"]:  # trashed before the time was recorded
+                trashed_at = datetime.fromisoformat(row["purge_after"]) - timedelta(days=self.pipeline.trash_days)
+                row["trashed_at"] = utc_iso(trashed_at)
+        return rows
+
+    def empty_trash(self) -> int:
+        """Delete every trashed version for good; returns how many files were affected."""
+        view = self.view()
+        purged: set[str] = set()
+        for identity, docs in view.documents.items():
+            if not view.visible(docs[-1]):
+                continue
+            for doc in docs:
+                if doc.status != "trashed":
+                    continue
+                try:
+                    self.pipeline.delete_document(identity, doc.version, only_trashed=True)
+                    purged.add(identity)
+                except FileNotFoundError:  # restored or deleted meanwhile
+                    continue
+        return len(purged)

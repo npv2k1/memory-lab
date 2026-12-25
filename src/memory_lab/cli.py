@@ -2,9 +2,10 @@
 
 import argparse
 import gzip
-import io
+import hashlib
 import json
 import sys
+from pathlib import Path
 
 from memory_lab.core.config import Settings
 from memory_lab.core.contracts import BlobStore
@@ -12,7 +13,8 @@ from memory_lab.core.models import Document
 from memory_lab.enterprise.tenant_registry import tenant_blobs
 from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.mime import sniff_mime
-from memory_lab.storage.filesystem.store import FileStore, digest
+from memory_lab.storage.filesystem.folders import FolderStore
+from memory_lab.storage.filesystem.store import FileStore
 
 
 def _open_store(settings: Settings, blob_store: BlobStore, tenant_id: str) -> FileStore:
@@ -34,34 +36,36 @@ def migrate_blobs(settings: Settings, blob_store: BlobStore, *, delete_local: bo
             if path is None:
                 counts["skipped"] += 1
                 continue
-            if not path.exists() or digest(content := path.read_bytes()) != doc.content_hash:
+            if not path.exists() or _sha256(path) != doc.content_hash:
                 print(f"{tenant_id}: {doc.filename} ({doc.id}): original missing or damaged", file=sys.stderr)
                 counts["failed"] += 1
                 continue
-            store.store_original(
-                doc.model_copy(
-                    update={
-                        "mime_type": doc.mime_type or sniff_mime(doc.filename, content),
-                        "size_bytes": len(content),
-                    }
-                ),
-                io.BytesIO(content),
-            )
+            with path.open("rb") as content:  # originals can be large: never read one whole
+                mime_type = doc.mime_type or sniff_mime(doc.filename, content.read(1024 * 1024))
+                content.seek(0)
+                update = {"mime_type": mime_type, "size_bytes": path.stat().st_size}
+                store.store_original(doc.model_copy(update=update), content)
             if delete_local:
                 path.unlink()
             counts["migrated"] += 1
+        FolderStore(store).copy_to_blobs()
     return counts
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def reindex_catalog(settings: Settings, blob_store: BlobStore) -> dict[str, int]:
-    """Rebuild document metadata, web sources and finished runs in DATA_DIR from the bucket.
+    """Rebuild document metadata, Drive folders, web sources and finished runs in DATA_DIR from the bucket.
 
     Restored runs are marked ``invalidated``: processing the document again with the same config
     reuses the stored parse and chunks, and only embeds and indexes.
     """
     prefix = "/".join(p for p in (settings.s3_prefix.strip("/"), "t") if p) + "/"
     tenants = sorted({key.removeprefix(prefix).split("/", 1)[0] for key in blob_store.list(prefix)})
-    counts = {"documents": 0, "runs": 0, "sources": 0}
+    counts = {"documents": 0, "runs": 0, "sources": 0, "folders": 0, "spaces": 0}
     for tenant_id in tenants:
         store = _open_store(settings, blob_store, tenant_id)
         assert store.blobs is not None
@@ -69,6 +73,8 @@ def reindex_catalog(settings: Settings, blob_store: BlobStore) -> dict[str, int]
             if not store.path(f"sources/{source_id}.json").exists():
                 store.put(f"sources/{source_id}.json", source)
                 counts["sources"] += 1
+        for name, restored in FolderStore(store).restore_from_blobs().items():
+            counts[name] += restored
         for doc in store.blobs.documents():
             key = f"documents/{doc.id}/{doc.version}/metadata.json"
             if not store.path(key).exists():

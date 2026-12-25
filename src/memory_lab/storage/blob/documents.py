@@ -4,6 +4,7 @@
     {prefix}/t/{tenant}/b/{bank}/docs/{doc}/v/{sha256}/meta.json        document metadata
     {prefix}/t/{tenant}/b/{bank}/docs/{doc}/v/{sha256}/runs/{run_id}/   manifest, parsed, chunks
     {prefix}/t/{tenant}/sources/{source_id}.json                        web sources
+    {prefix}/t/{tenant}/drive/{folders|spaces}/{id}.json                Drive folders and space settings
 """
 
 from __future__ import annotations
@@ -101,6 +102,19 @@ class DocumentBlobs:
 
     def sources(self) -> dict[str, dict]:
         keys = self.store.list(f"{self.root}/sources/")
+        return {key.rsplit("/", 1)[-1].removesuffix(".json"): json.loads(self.store.get(key)) for key in keys}
+
+    def _record_key(self, kind: str, record_id: str) -> str:
+        return f"{self.root}/drive/{_segment(kind)}/{_segment(record_id)}.json"
+
+    def put_record(self, kind: str, record_id: str, data: bytes) -> None:
+        self.store.put(self._record_key(kind, record_id), data, "application/json")
+
+    def delete_record(self, kind: str, record_id: str) -> None:
+        self.store.delete(self._record_key(kind, record_id))
+
+    def records(self, kind: str) -> dict[str, dict]:
+        keys = self.store.list(f"{self.root}/drive/{_segment(kind)}/")
         return {key.rsplit("/", 1)[-1].removesuffix(".json"): json.loads(self.store.get(key)) for key in keys}
 
     def originals(self) -> dict[str, datetime]:

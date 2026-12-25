@@ -1,7 +1,6 @@
 import asyncio
 import hmac
 import json
-import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -12,6 +11,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from apps.api import drive
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
@@ -56,6 +56,7 @@ from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
+from memory_lab.storage.filesystem.mime import is_inline
 from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded
 from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
@@ -587,6 +588,8 @@ def create_app(
     def documents(request: Request, status: DocumentStatus = "active"):
         """``status=trashed`` lists the trash; ``purge_after`` tells when each entry is deleted for good."""
         _ctx, svc = resolve(request, "viewer")
+        if status == "trashed":
+            return svc.drive.trashed_documents()
         return svc.knowledge.documents_with_status(status)
 
     @app.get("/documents/{identity}/versions/{version}/detail")
@@ -601,16 +604,15 @@ def create_app(
         document_id: UUID | None = None,
         bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
         tags: list[str] = Query(default=[], max_length=20),
+        folder_id: str | None = Query(None),
     ):
-        """``bank_id`` falls back to the X-Memory-Bank header, then ``default``."""
+        """``bank_id`` falls back to the X-Memory-Bank header, then ``default``; a folder decides its own."""
         ctx, svc = resolve(request, "editor")
-        size = file.file.seek(0, os.SEEK_END)
-        file.file.seek(0)
-        if size > settings.max_upload_bytes:
-            raise HTTPException(413, "File exceeds MAX_UPLOAD_BYTES")
-        if not size:
-            raise HTTPException(422, "File is empty")
-        bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
+        drive.check_upload(file, settings)
+        if folder_id:
+            bank = svc.drive.folder(folder_id).bank_id
+        else:
+            bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
         doc = svc.ingestion.ingest(
             file.filename or "document.txt",
             file.file,  # spooled to disk above 1 MB, so a large upload is never held in memory
@@ -618,10 +620,10 @@ def create_app(
             bank_id=validate_bank_id(bank),
             tags=tags,
             created_by=ctx.actor,
+            folder_id=folder_id or None,
         )
         if doc.status == "trashed":  # the same file again takes it out of the trash
-            svc.pipeline.restore_document(doc.id, doc.version)
-            doc = svc.store.document(doc.id, doc.version)
+            doc = svc.drive.revive(doc, folder_id)
         return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
@@ -678,7 +680,7 @@ def create_app(
     def source(
         request: Request, identity: str, version: str, presign: bool = Query(False), download: bool = Query(False)
     ):
-        """The original file, opened in the browser when it is a PDF or text and ``download`` is not set.
+        """The original file, opened in the browser unless it could run scripts or ``download`` is set.
 
         ``presign=true`` redirects to a short-lived S3 link when the file is in S3.
         """
@@ -686,16 +688,14 @@ def create_app(
         doc = svc.store.document(identity, version)
         if doc.status == "trashed":
             raise FileNotFoundError(f"Document is in the trash: {identity}")
-        # HTML would run its scripts on this origin, so it is only ever downloaded.
-        viewable = doc.mime_type == "application/pdf" or (
-            doc.mime_type.startswith("text/") and doc.mime_type != "text/html"
-        )
-        inline = viewable and not download
+        inline = is_inline(doc.mime_type) and not download
         if presign and blob_store and doc.storage_key:
-            return RedirectResponse(
-                blob_store.presign_get(doc.storage_key, settings.s3_presign_ttl_s, doc.filename, inline=inline),
-                status_code=307,
+            charset = "; charset=utf-8" if doc.mime_type.startswith("text/") else ""
+            url = blob_store.presign_get(
+                doc.storage_key, settings.s3_presign_ttl_s, doc.filename, inline=inline,
+                content_type=f"{doc.mime_type or 'application/octet-stream'}{charset}",
             )
+            return RedirectResponse(url, status_code=307)
         return FileResponse(
             svc.store.raw_path(doc),
             filename=doc.filename,
@@ -1160,6 +1160,10 @@ def create_app(
     ):
         _ctx, svc = resolve(request, "viewer")
         return svc.atlas.build_atlas(source=source, n_clusters=n_clusters, limit=limit)
+
+    # --- Drive; further Drive modules (previews, sharing, activity) register here ---
+
+    drive.register(app, resolve, settings=settings, feature_settings=feature_settings)
 
     return app
 
