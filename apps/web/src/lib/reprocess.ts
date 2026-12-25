@@ -1,0 +1,95 @@
+/** "Xử lý lại với tuỳ chọn" dialog, shared by the index list and the document detail. */
+import { apiFetch } from './core/api';
+import { dialogButton, openDialog } from './ui/dialog';
+import { toast } from './ui/toast';
+
+/** Default chunk size and overlap of each unit. */
+export const DEFAULT_SIZES: Record<string, [number, number]> = { tokens: [512, 64], chars: [1200, 150] };
+
+export type ProcessConfig = { parser: string; chunker: string; size_unit: string; chunk_size: number; overlap: number };
+
+const FIELDS = `
+  <div class="ds-field">
+    <label class="ds-field__label" for="rp-parser">Trình đọc tài liệu</label>
+    <select id="rp-parser" name="parser" class="ds-select">
+      <option value="auto">Tự chọn theo loại tệp</option>
+      <option value="docling">Docling (PDF, DOCX, cấu trúc bảng &amp; mục lục)</option>
+      <option value="text">Văn bản thuần (TXT, Markdown, mã nguồn)</option>
+    </select>
+  </div>
+  <div class="ds-field">
+    <label class="ds-field__label" for="rp-chunker">Cách chia đoạn</label>
+    <select id="rp-chunker" name="chunker" class="ds-select">
+      <option value="auto">Tự chọn theo loại tệp</option>
+      <option value="heading">Theo tiêu đề (Markdown, HTML)</option>
+      <option value="code">Theo hàm / class (mã nguồn)</option>
+      <option value="fixed">Độ dài cố định theo ranh giới câu</option>
+      <option value="hybrid">Theo cấu trúc tài liệu (yêu cầu Docling)</option>
+    </select>
+  </div>
+  <div class="ds-field">
+    <label class="ds-field__label" for="rp-size-unit">Đơn vị kích thước đoạn</label>
+    <select id="rp-size-unit" name="size_unit" class="ds-select">
+      <option value="tokens">Token</option>
+      <option value="chars">Ký tự</option>
+    </select>
+  </div>
+  <div class="ds-field">
+    <label class="ds-field__label" for="rp-size">Kích thước đoạn</label>
+    <input id="rp-size" name="chunk_size" class="ds-input" type="number" min="100" max="10000" required />
+  </div>
+  <div class="ds-field">
+    <label class="ds-field__label" for="rp-overlap">Phần chồng lấp</label>
+    <input id="rp-overlap" name="overlap" class="ds-input" type="number" min="0" max="9999" required />
+  </div>`;
+
+/** Starts from the current settings. null when dismissed or when they cannot be read. */
+export async function askReprocessOptions(filename: string): Promise<ProcessConfig | null> {
+  let saved: any;
+  try {
+    saved = (await apiFetch('/settings/features')).settings;
+  } catch (err) {
+    toast(`Không thể đọc cài đặt xử lý: ${(err as Error).message}`, 'err');
+    return null;
+  }
+
+  const form = document.createElement('form');
+  form.id = 'reprocess-form';
+  form.className = 'ml-dialog__form';
+  form.innerHTML = FIELDS;
+  const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
+  for (const name of ['parser', 'chunker', 'size_unit', 'chunk_size', 'overlap']) field(name).value = String(saved[name]);
+  field('chunker').addEventListener('change', () => {
+    if (field('chunker').value === 'hybrid') field('parser').value = 'docling';
+  });
+  field('size_unit').addEventListener('change', () => {
+    const [size, overlap] = DEFAULT_SIZES[field('size_unit').value];
+    field('chunk_size').value = String(size);
+    field('overlap').value = String(overlap);
+  });
+
+  let result: ProcessConfig | null = null;
+  const dialog = openDialog({
+    id: 'reprocess-modal',
+    title: 'Xử lý lại với tuỳ chọn',
+    subtitle: `Tài liệu: ${filename}`,
+    body: form,
+    footer: [
+      dialogButton('Huỷ', { id: 'btn-cancel-reprocess', onClick: () => dialog.close() }),
+      dialogButton('Bắt đầu xử lý', { variant: 'primary', type: 'submit', form: form.id }),
+    ],
+  });
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    result = {
+      parser: field('parser').value,
+      chunker: field('chunker').value,
+      size_unit: field('size_unit').value,
+      chunk_size: Number(field('chunk_size').value),
+      overlap: Number(field('overlap').value),
+    };
+    dialog.close('ok');
+  });
+  await dialog.closed;
+  return result;
+}

@@ -1,0 +1,48 @@
+<section id="screen-dev-eval" class="screen screen-wide" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Thử nghiệm &amp; Đánh giá (Eval)</h1>
+      <p class="page-subtitle">Tạo bộ dữ liệu kiểm thử, đo Recall@K, MRR, nDCG@K và so sánh các cấu hình truy xuất.</p>
+    </div>
+  </div>
+
+  <div class="form-grid-2" style="margin-bottom:20px;">
+    <form id="eval-dataset-form" class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+      <strong>1. Tạo bộ dữ liệu đánh giá</strong>
+      <input id="eval-ds-name" class="input" placeholder="Tên dataset (VD: Bộ câu hỏi quy trình)" required />
+      <textarea id="eval-ds-cases" class="textarea" rows="5" placeholder='[{"query": "PostgreSQL", "relevant_substrings": ["PostgreSQL"]}]' required></textarea>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn btn-sm" id="btn-eval-sample">Điền mẫu</button>
+        <button type="submit" class="btn btn-primary btn-sm">Tạo dataset</button>
+      </div>
+    </form>
+
+    <form id="eval-run-form" class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+      <strong>2. Chạy đánh giá</strong>
+      <input id="eval-run-name" class="input" placeholder="Tên lần chạy (VD: Hybrid RRF v1)" required />
+      <select id="eval-run-dataset" class="select" required></select>
+      <div class="form-grid-2">
+        <select id="eval-run-target" class="select">
+          <option value="documents">Tài liệu</option>
+          <option value="memory">Ký ức</option>
+        </select>
+        <select id="eval-run-mode" class="select">
+          <option value="hybrid">Hybrid</option>
+          <option value="dense">Dense</option>
+          <option value="sparse">Sparse</option>
+          <option value="graph">Graph</option>
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">Chạy benchmark</button>
+    </form>
+  </div>
+
+  <div class="card card-pad">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+      <strong>Báo cáo đánh giá</strong>
+      <button type="button" class="btn btn-sm" id="btn-eval-compare">So sánh các báo cáo đã chọn</button>
+    </div>
+    <div id="eval-reports-list"></div>
+    <div id="eval-compare-out" style="margin-top:14px;"></div>
+  </div>
+</section>

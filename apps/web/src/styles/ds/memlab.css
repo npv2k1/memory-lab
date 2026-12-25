@@ -1,0 +1,278 @@
+/* Memory Lab app layer on top of the Apple-style Design System (bundle.css + tokens.css).
+   Only layout and a few app parts the kit has no class for. Every colour, radius and type value is a token. */
+
+/* ---------- Shell ---------- */
+.ml-root {
+  min-height: 100vh;
+  display: flex;
+  align-items: stretch;
+  background-color: var(--pageBg);
+  color: var(--systemPrimary);
+  font: var(--font-body);
+}
+
+.ml-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ml-content {
+  width: 100%;
+  max-width: 1040px;
+  margin-inline: auto;
+  padding: 32px 40px 48px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+/* ---------- Sidebar ---------- */
+/* Two classes: must beat the kit's off-canvas sidebar under 768px; ours collapses into a top bar under 720px. */
+.ml-root .ds-sidebar {
+  position: sticky;
+  inset-block: 0 auto;
+  inset-inline-start: auto;
+  block-size: 100vh;
+  block-size: 100dvh;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition: none;
+  box-shadow: none;
+  background-color: var(--navSidebarBG);
+  gap: 18px;
+  z-index: 10;
+}
+
+.ml-sidebar__head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ml-sidebar__body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 18px; }
+.ml-sidebar .ml-menu-toggle { display: none; }
+
+/* Brand row in the sidebar */
+.ml-brand { display: flex; align-items: center; gap: 10px; padding-inline: 6px; color: inherit; }
+.ml-brand:hover { text-decoration: none; }
+.ml-brand__mark {
+  width: 30px; height: 30px; border-radius: var(--radius-small);
+  background-color: var(--keyColor); color: var(--systemPrimary-onDark);
+  display: grid; place-items: center; font: var(--font-title-3-emphasized);
+}
+.ml-brand__text { display: flex; flex-direction: column; gap: 1px; }
+
+.ml-side-search {
+  inline-size: 100%;
+  display: flex; align-items: center; gap: 8px;
+  min-height: 32px; padding: 6px 10px;
+  border-radius: var(--radius-small);
+  background-color: var(--systemQuinary);
+  color: var(--systemSecondary);
+  text-align: start;
+}
+.ml-side-search span:not(.ds-kbd) { flex: 1; }
+
+.ml-nav-group { display: flex; flex-direction: column; gap: 6px; }
+.ml-nav-group .ds-nav-list { list-style: none; margin: 0; padding: 0; }
+.ml-count { margin-inline-start: auto; font: var(--font-subhead); color: var(--systemSecondary); }
+.ml-nav-item[aria-current="page"] .ml-count { color: var(--keyColor); }
+
+.ml-conn {
+  margin-top: auto;
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 10px 0;
+  border-top: var(--keyline-border-style);
+  font: var(--font-callout);
+  color: var(--systemSecondary);
+}
+.ml-conn__dot { width: 8px; height: 8px; border-radius: var(--radius-pill); background-color: var(--systemGray); }
+.ml-conn__dot.is-ok { background-color: var(--systemGreen); }
+.ml-conn__dot.is-err { background-color: var(--systemRed); }
+
+/* The file preview uses the whole window. */
+.ml-root.is-bare .ml-sidebar { display: none; }
+
+/* ---------- Shared parts from the design ---------- */
+/* Matched words in search results: key colour tint, not a yellow marker */
+.ml-hit {
+  background-color: rgba(var(--keyColor-rgb), 0.14);
+  color: inherit;
+  border-radius: 3px;
+  padding-inline: 1px;
+  font-weight: 600;
+}
+
+/* Grouped "inset" list card used for documents, memories, settings */
+.ml-group {
+  background-color: var(--pageBG);
+  border-radius: var(--radius-large);
+  border: var(--keyline-border-style);
+  box-shadow: var(--shadow-small);
+  overflow: hidden;
+}
+.ml-row {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 16px;
+  border-block-end: var(--keyline-border-style);
+  text-decoration: none; color: inherit;
+}
+.ml-row:last-child { border-block-end: none; }
+a.ml-row:hover, a.ds-btn:hover { text-decoration: none; }
+
+/* File type tile: like an app icon but for a document */
+.ml-filetile {
+  flex: 0 0 auto;
+  width: 28px; height: 28px; border-radius: var(--radius-small);
+  display: inline-grid; place-items: center;
+  font: var(--font-caption-2-emphasized); letter-spacing: 0.04em;
+  background-color: var(--systemQuinary); color: var(--systemSecondary);
+  box-shadow: inset 0 0 0 0.5px var(--systemQuaternary);
+}
+.ml-filetile--md { width: 36px; height: 36px; border-radius: var(--radius-medium); }
+.ml-tone-red { color: var(--systemRed); }
+.ml-tone-teal { color: var(--systemTeal); }
+.ml-tone-indigo { color: var(--systemIndigo); }
+.ml-tone-pink { color: var(--systemPink); }
+.ml-tone-green { color: var(--systemGreen); }
+.ml-tone-brown { color: var(--systemBrown); }
+.ml-tone-purple { color: var(--systemPurple); }
+
+.ml-section-label {
+  font: var(--font-footnote-emphasized);
+  color: var(--systemSecondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin: 0;
+  padding-inline: 4px;
+}
+
+.ml-pill-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 30px; padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background-color: var(--shelfBG);
+  color: var(--systemPrimary);
+  font: var(--font-callout-emphasized);
+  border: none;
+}
+.ml-pill-btn[aria-pressed="true"] { background-color: var(--keyColor); color: var(--systemPrimary-onDark); }
+
+.ml-glass {
+  background-color: var(--material-header);
+  -webkit-backdrop-filter: var(--material-blur-standard);
+  backdrop-filter: var(--material-blur-standard);
+  border-block-end: var(--keyline-border-style);
+}
+
+/* 4-step pipeline bar: Tệp, Chỉ mục, Tri thức, Hỏi */
+.ml-pipeline { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); box-shadow: none; flex: 0 0 auto; }
+.ml-pipeline__step {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 12px 14px;
+  color: inherit;
+  border-inline-end: var(--keyline-border-style);
+}
+.ml-pipeline__step:last-child { border-inline-end: none; }
+.ml-pipeline__step:hover { text-decoration: none; background-color: var(--systemQuinary); }
+.ml-pipeline__dot {
+  flex: 0 0 auto;
+  width: 24px; height: 24px; border-radius: var(--radius-pill);
+  display: grid; place-items: center;
+  font: var(--font-callout-emphasized);
+  background-color: var(--systemQuinary); color: var(--systemSecondary);
+}
+.ml-pipeline__text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ml-pipeline__title { font: var(--font-body-emphasized); }
+.ml-pipeline__meta { font: var(--font-callout); color: var(--systemSecondary); }
+.ml-pipeline__step[aria-current="step"] { background-color: rgba(var(--keyColor-rgb), 0.08); }
+.ml-pipeline__step[aria-current="step"] .ml-pipeline__dot { background-color: var(--keyColor); color: var(--systemPrimary-onDark); }
+.ml-pipeline__step[aria-current="step"] .ml-pipeline__title { color: var(--keyColor); }
+
+/* Drive: drawn thumbnails and the preview page */
+.ml-thumb {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--radius-medium);
+  background-color: var(--systemQuinary);
+  overflow: hidden;
+  display: flex; align-items: flex-end; justify-content: center;
+  padding-top: 14px;
+}
+.ml-thumb__page {
+  width: 58%; height: 88%;
+  background-color: var(--pageBG);
+  border-radius: 4px 4px 0 0;
+  box-shadow: 0 0 0 0.5px var(--systemQuaternary), var(--shadow-small);
+  padding: 10px 9px; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 5px;
+}
+.ml-thumb__line { height: 3px; border-radius: 2px; background-color: var(--systemQuaternary); }
+.ml-thumb__line--title { height: 5px; width: 60%; background-color: var(--systemTertiary); }
+.ml-thumb__badge { position: absolute; left: 8px; top: 8px; }
+.ml-page {
+  /* Paper of a previewed page stays white in both themes. */
+  background-color: var(--paperBG);
+  color: var(--systemPrimary-onLight);
+  box-shadow: 0 0 0 0.5px var(--systemQuaternary), var(--shadow-medium);
+  border-radius: 4px;
+}
+.ml-chunk-mark {
+  position: relative;
+  border-radius: var(--radius-xsmall);
+  background-color: rgba(var(--keyColor-rgb), 0.08);
+  box-shadow: inset 0 0 0 1px rgba(var(--keyColor-rgb), 0.35);
+  padding: 6px 10px; margin-inline: -10px;
+}
+.ml-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 20px; }
+.ml-page .ml-thumb__line { background-color: var(--systemQuaternary); }
+.ml-page .ml-thumb__line--title { background-color: var(--systemTertiary-onLight); }
+
+/* ---------- Overlays ---------- */
+/* Toasts and menus are popovers so they stay above a modal dialog; undo the browser's popover box. */
+.ds-toast-region[popover] {
+  inset: auto 20px 20px auto;
+  inline-size: min(360px, calc(100vw - 32px));
+  block-size: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+}
+.ds-toast__action { align-self: center; flex-shrink: 0; }
+
+.ds-menu__panel[popover] {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  overflow-y: auto;
+  max-block-size: calc(100dvh - 16px);
+  color: inherit;
+}
+.ds-menu__panel[popover] .ds-menu__item:hover:not(:disabled) { text-decoration: none; }
+
+.ml-dialog__form { display: flex; flex-direction: column; gap: 12px; }
+
+/* ---------- Small screens ---------- */
+@media (max-width: 719.98px) {
+  .ml-root { flex-direction: column; }
+  .ml-root .ds-sidebar {
+    inline-size: 100%;
+    block-size: auto;
+    max-block-size: 100dvh;
+    gap: 12px;
+    padding-block: 10px;
+    border-inline-end: none;
+    border-block-end: var(--keyline-border-style);
+    background-color: var(--mobileNavigationBG);
+    z-index: 20;
+  }
+  .ml-sidebar .ml-menu-toggle { display: inline-flex; }
+  .ml-sidebar .ml-sidebar__body { display: none; }
+  .ml-sidebar.is-open .ml-sidebar__body { display: flex; }
+  .ml-content { padding: 20px var(--bodyGutter) 32px; }
+  .ml-pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ml-pipeline__step:nth-child(2n) { border-inline-end: none; }
+  .ml-pipeline__step:nth-child(-n + 2) { border-block-end: var(--keyline-border-style); }
+}

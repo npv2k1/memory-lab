@@ -1,0 +1,22 @@
+<section id="screen-dev-atlas" class="screen screen-wide" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Embedding Atlas (Chế độ nhà phát triển)</h1>
+      <p class="page-subtitle">Chiếu 2D không gian vector embedding kèm phân cụm và mật độ phục vụ gỡ lỗi truy xuất.</p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <select id="dev-atlas-source" class="filter-select">
+        <option value="all">Tất cả nguồn</option>
+        <option value="documents">Tài liệu</option>
+        <option value="memory">Ký ức</option>
+      </select>
+      <button type="button" class="btn btn-sm" id="btn-dev-atlas-reload">Tải lại bản đồ</button>
+    </div>
+  </div>
+
+  <div class="atlas-dev-canvas-wrap">
+    <canvas id="dev-atlas-canvas"></canvas>
+    <div id="dev-atlas-tooltip" class="viz-tooltip" hidden></div>
+  </div>
+  <div id="dev-atlas-selected" class="card card-pad" style="margin-top:14px;" hidden></div>
+</section>

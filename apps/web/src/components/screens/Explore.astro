@@ -1,0 +1,125 @@
+<section id="screen-explore" class="screen screen-wide" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Khám phá</h1>
+      <p class="page-subtitle" id="explore-subtitle">Kho tri thức của bạn đang nói về những chủ đề nào?</p>
+    </div>
+    <div class="segmented" role="tablist" aria-label="Chế độ khám phá">
+      <button type="button" class="is-active" data-explore-view="topics">Bản đồ chủ đề</button>
+      <button type="button" data-explore-view="ego">Đồ thị thực thể</button>
+      <button type="button" data-explore-view="table">Bảng thực thể</button>
+    </div>
+  </div>
+
+  <!-- 4a. Bản đồ chủ đề (Treemap) -->
+  <div id="explore-view-topics">
+    <div class="explore-toolbar">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="chip is-active" data-topic-source="all">Tất cả nguồn</button>
+        <button type="button" class="chip" data-topic-source="documents">Chỉ tài liệu</button>
+        <button type="button" class="chip" data-topic-source="memory">Chỉ ký ức</button>
+      </div>
+      <span id="topic-summary-meta" style="font-size:13px;color:var(--ink-muted);"></span>
+    </div>
+
+    <div class="topic-layout">
+      <div id="topic-treemap-container" class="treemap-box"></div>
+      <aside id="topic-detail-panel" class="topic-detail-panel">
+        <div class="empty-state" style="padding:28px 12px;">
+          <div class="empty-title">Chọn một chủ đề trên bản đồ</div>
+          <p class="empty-sub">Bấm vào một ô chủ đề để xem các đoạn văn tiêu biểu và thực thể chính trong chủ đề đó.</p>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 4b. Đồ thị thực thể (Ego Graph) -->
+  <div id="explore-view-ego" hidden>
+    <div class="ego-controls">
+      <form id="ego-search-form" style="display:flex;gap:8px;flex:1;min-width:260px;max-width:440px;">
+        <input id="ego-entity-input" class="input" list="ego-entity-datalist" placeholder="Chọn hoặc nhập tên thực thể (VD: PostgreSQL, Alice)…" />
+        <datalist id="ego-entity-datalist"></datalist>
+        <button type="submit" class="btn btn-primary btn-sm">Xem liên kết</button>
+      </form>
+
+      <select id="ego-type-filter" class="filter-select" aria-label="Lọc loại thực thể">
+        <option value="">Loại: Tất cả</option>
+        <option value="person">Người</option>
+        <option value="organization">Tổ chức</option>
+        <option value="technology">Công nghệ</option>
+        <option value="location">Địa điểm</option>
+        <option value="concept">Khái niệm</option>
+      </select>
+
+      <button type="button" class="btn btn-sm" id="btn-ego-depth" data-depth="1">Mở rộng bước 2</button>
+
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-secondary);cursor:pointer;">
+        <input type="checkbox" id="ego-show-cooccur" />
+        <span id="ego-cooccur-label">Hiện liên kết cùng ngữ cảnh (≥ 3 lần)</span>
+      </label>
+    </div>
+
+    <div id="ego-suggestions" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:14px;"></div>
+
+    <div class="ego-layout">
+      <div class="ego-stage-card">
+        <div id="ego-stage" class="ego-stage-inner">
+          <div class="empty-state" style="padding-top:160px;">
+            <div class="empty-title">Chọn một thực thể để xem mối liên kết xung quanh</div>
+            <p class="empty-sub">Đồ thị chỉ tập trung vào tối đa 15 thực thể liên quan trực tiếp để luôn rõ ràng và dễ đọc.</p>
+          </div>
+        </div>
+        <div id="ego-tooltip" class="viz-tooltip" hidden></div>
+        <div class="ego-zoom-bar">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-ego-zoom-in" title="Phóng to">+</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-ego-zoom-out" title="Thu nhỏ">−</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-ego-reset" title="Đặt lại góc nhìn">Đặt lại</button>
+        </div>
+      </div>
+
+      <aside id="ego-inspector" class="topic-detail-panel">
+        <div class="empty-state" style="padding:28px 12px;">
+          <div class="empty-title">Thông tin quan hệ</div>
+          <p class="empty-sub">Chọn một thực thể phía trên hoặc bấm vào bất kỳ nút nào trên đồ thị để xem chi tiết chứng cứ.</p>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 4c. Bảng thực thể -->
+  <div id="explore-view-table" hidden>
+    <div class="explore-toolbar">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1;">
+        <input id="ent-table-q" class="input" style="max-width:280px;" type="search" placeholder="Tìm thực thể hoặc câu chứng cứ…" />
+        <select id="ent-table-type" class="filter-select">
+          <option value="">Loại: Tất cả</option>
+          <option value="person">Người</option>
+          <option value="organization">Tổ chức</option>
+          <option value="technology">Công nghệ</option>
+          <option value="location">Địa điểm</option>
+          <option value="concept">Khái niệm</option>
+        </select>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-secondary);cursor:pointer;">
+          <input type="checkbox" id="ent-table-clean" checked />
+          <span>Ẩn thực thể ít xuất hiện (&lt; 2 lần hoặc 1 âm tiết)</span>
+        </label>
+      </div>
+      <span id="ent-table-count" style="font-size:13px;color:var(--ink-muted);"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Thực thể</th>
+            <th>Loại</th>
+            <th>Số lần nhắc</th>
+            <th>Liên kết</th>
+            <th>Chứng cứ (trích nguyên văn)</th>
+          </tr>
+        </thead>
+        <tbody id="ent-table-body"></tbody>
+      </table>
+    </div>
+  </div>
+</section>

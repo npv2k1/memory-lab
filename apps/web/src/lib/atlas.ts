@@ -161,6 +161,9 @@ export class EmbeddingAtlasCanvas {
     this.onBrushChange = callbacks.onBrushChange;
     this.onClusterClick = callbacks.onClusterClick;
     this.bindEvents();
+    new MutationObserver(() => {
+      if (this.payload) this.draw();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
   public setData(payload: AtlasPayload) {
@@ -240,18 +243,19 @@ export class EmbeddingAtlasCanvas {
     };
   }
 
+  /** Theme colour of the design system; the canvas is redrawn when the theme changes. */
+  private token(name: string): string {
+    return getComputedStyle(this.canvas).getPropertyValue(name).trim();
+  }
+
   private draw() {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // Subtle scientific paper backdrop
-    ctx.fillStyle = "#fbfbf9";
-    ctx.fillRect(0, 0, this.width, this.height);
-
     // Subtle axis crosshairs at origin
     const origin = this.worldToScreen(0, 0);
     ctx.save();
-    ctx.strokeStyle = "rgba(15, 23, 42, 0.05)";
+    ctx.strokeStyle = this.token("--labelDivider");
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, origin.y);
@@ -433,7 +437,7 @@ export class EmbeddingAtlasCanvas {
       ctx.fill();
 
       ctx.lineWidth = isSelected ? 2.4 : 1.4;
-      ctx.strokeStyle = isSelected ? "#14171a" : "#ffffff";
+      ctx.strokeStyle = this.token(isSelected ? "--systemPrimary" : "--pageBG");
       ctx.stroke();
       ctx.restore();
     }
@@ -470,7 +474,7 @@ export class EmbeddingAtlasCanvas {
       by = Math.max(8, Math.min(this.height - h - 8, by));
       this.labelBoxes.push({ clusterId: cluster.id, x: bx, y: by, w, h });
 
-      ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+      ctx.fillStyle = this.token("--pageBG");
       ctx.strokeStyle = clusterColor(cluster.id);
       ctx.lineWidth = 1.1;
       ctx.beginPath();
@@ -478,7 +482,7 @@ export class EmbeddingAtlasCanvas {
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = "#14171a";
+      ctx.fillStyle = this.token("--systemPrimary");
       ctx.fillText(text, bx + w / 2, by + h / 2 + 0.5);
     }
     ctx.restore();

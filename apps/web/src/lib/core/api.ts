@@ -1,0 +1,208 @@
+/** HTTP access to the API: connection settings, fetch, upload, originals and pipeline runs. No UI here. */
+import type { RunManifest } from './types';
+
+export class ApiError extends Error {
+  /** `status` 0 means the server could not be reached. */
+  constructor(public status: number, public detail: string) {
+    super(detail);
+    this.name = 'ApiError';
+  }
+}
+
+// ---------- Connection ----------
+const ENDPOINT_KEY = 'mlab_api_endpoint';
+const TENANT_KEY = 'mlab_tenant_id';
+let apiKey = ''; // kept in memory only, never written to storage
+
+export type Connection = { endpoint: string; tenant: string; apiKey: string };
+
+export function getConnection(): Connection {
+  return { endpoint: localStorage.getItem(ENDPOINT_KEY) || '/api', tenant: localStorage.getItem(TENANT_KEY) || '', apiKey };
+}
+
+export function setConnection(next: Connection): void {
+  localStorage.setItem(ENDPOINT_KEY, next.endpoint.trim() || '/api');
+  localStorage.setItem(TENANT_KEY, next.tenant.trim());
+  apiKey = next.apiKey.trim();
+}
+
+export function apiBase(): string {
+  return getConnection().endpoint.trim().replace(/\/$/, '');
+}
+
+export function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const { tenant } = getConnection();
+  if (tenant) headers['X-Tenant-ID'] = tenant;
+  if (!apiKey) return headers;
+  if (apiKey.toLowerCase().startsWith('bearer ')) headers['Authorization'] = apiKey;
+  else headers['X-API-Key'] = apiKey;
+  return headers;
+}
+
+/** Plain links, <img> and EventSource cannot send headers, so they only work when this is false. */
+export function hasAuth(): boolean {
+  return Object.keys(authHeaders()).length > 0;
+}
+
+// ---------- Requests ----------
+/** FastAPI puts the reason in `detail`: a string, or a list of validation errors. */
+function errorDetail(body: string, status: number): string {
+  try {
+    const { detail } = JSON.parse(body);
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) return detail.map((item) => item.msg ?? JSON.stringify(item)).join('; ');
+  } catch {
+    // not JSON: show the body itself
+  }
+  return body || `HTTP ${status}`;
+}
+
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(url, { ...init, headers: { ...authHeaders(), ...(init?.headers as Record<string, string> | undefined) } });
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    throw new ApiError(0, 'Không kết nối được máy chủ');
+  }
+  if (!res.ok) throw new ApiError(res.status, errorDetail(await res.text(), res.status));
+  return res;
+}
+
+export async function apiFetch<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await request(apiBase() + path, init);
+  if (res.status === 204) return null as T;
+  return res.json();
+}
+
+export function jsonBody(method: string, body: unknown): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
+
+export type UploadOptions = { onProgress?: (loaded: number, total: number) => void; signal?: AbortSignal };
+
+/** Multipart upload of one file as field `file`. XMLHttpRequest, because fetch cannot report upload progress. */
+export function uploadFile<T = any>(path: string, file: File, { onProgress, signal }: UploadOptions = {}): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const aborted = () => new DOMException('Đã huỷ tải lên', 'AbortError');
+    if (signal?.aborted) return reject(aborted());
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', apiBase() + path);
+    for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
+    if (onProgress) xhr.upload.onprogress = (ev) => ev.lengthComputable && onProgress(ev.loaded, ev.total);
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) return reject(new ApiError(xhr.status, errorDetail(xhr.responseText, xhr.status)));
+      try {
+        resolve(JSON.parse(xhr.responseText));
+      } catch {
+        reject(new ApiError(xhr.status, 'Máy chủ trả về dữ liệu không đọc được'));
+      }
+    };
+    xhr.onerror = () => reject(new ApiError(0, 'Không kết nối được máy chủ'));
+    xhr.onabort = () => reject(aborted());
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+    const form = new FormData();
+    form.append('file', file);
+    xhr.send(form);
+  });
+}
+
+// ---------- Originals ----------
+/** URL of an original file (not HTML-escaped). */
+export function sourceHref(docId: string, version: string, download = false): string {
+  const path = `/documents/${encodeURIComponent(docId)}/versions/${encodeURIComponent(version)}/source`;
+  return apiBase() + path + (download ? '?download=true' : '');
+}
+
+/**
+ * URL usable in <img>, <video> or <iframe>. With auth set the file is fetched first and a blob: URL returned:
+ * pass it to URL.revokeObjectURL when the element goes away.
+ */
+export async function blobUrl(docId: string, version: string): Promise<string> {
+  if (!hasAuth()) return sourceHref(docId, version);
+  return URL.createObjectURL(await (await request(sourceHref(docId, version))).blob());
+}
+
+/**
+ * Open (new tab) or save the file behind `url`. Without auth the browser follows the URL itself;
+ * with auth the file is fetched with the headers first. Call it directly from a click.
+ */
+export async function openUrl(url: string, { newTab = false, filename = '' } = {}): Promise<void> {
+  const direct = !hasAuth();
+  const tab = newTab ? window.open('', '_blank') : null; // before any await, or it is blocked as a pop-up
+  try {
+    const [path, hash] = url.split('#');
+    let target = url;
+    if (!direct) target = URL.createObjectURL(await (await request(path)).blob()) + (hash ? `#${hash}` : '');
+    if (tab) {
+      tab.location.href = target;
+    } else {
+      const link = document.createElement('a');
+      link.href = target;
+      link.download = filename || (direct ? '' : 'document');
+      link.click();
+    }
+    if (!direct) window.setTimeout(() => URL.revokeObjectURL(target.split('#')[0]), 60000);
+  } catch (err) {
+    tab?.close();
+    throw err;
+  }
+}
+
+export function openSource(
+  docId: string,
+  version: string,
+  { download = false, page, filename }: { download?: boolean; page?: number; filename?: string } = {},
+): Promise<void> {
+  const url = sourceHref(docId, version, download) + (page != null ? `#page=${page}` : '');
+  return openUrl(url, { newTab: !download, filename });
+}
+
+// ---------- Pipeline runs ----------
+const FINISHED = ['completed', 'failed', 'invalidated'];
+
+export type RunHandlers = {
+  update: (manifest: RunManifest) => void;
+  done: (manifest: RunManifest) => void;
+  error?: (error: unknown) => void;
+};
+
+/** Follow a run until it finishes: server-sent events, or polling when auth headers are needed. Returns stop(). */
+export function watchRun(runId: string, { update, done, error }: RunHandlers): () => void {
+  const path = `/runs/${encodeURIComponent(runId)}`;
+  let stopped = false;
+  const receive = (manifest: RunManifest) => {
+    update(manifest);
+    if (!FINISHED.includes(manifest.status)) return false;
+    done(manifest);
+    return true;
+  };
+
+  if (!hasAuth() && typeof EventSource !== 'undefined') {
+    const events = new EventSource(`${apiBase()}${path}/events`);
+    events.onmessage = (ev) => {
+      if (receive(JSON.parse(ev.data))) events.close();
+    };
+    events.onerror = () => {
+      events.close();
+      error?.(new ApiError(0, 'Mất kết nối khi theo dõi tiến độ'));
+    };
+    return () => events.close();
+  }
+
+  (async () => {
+    for (let attempt = 0; !stopped; attempt++) {
+      try {
+        if (receive(await apiFetch<RunManifest>(`${path}/manifest`))) return;
+      } catch (err) {
+        error?.(err);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt < 100 ? 500 : 2000));
+    }
+  })();
+  return () => {
+    stopped = true;
+  };
+}

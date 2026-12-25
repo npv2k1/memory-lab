@@ -1,0 +1,40 @@
+<section id="screen-doc-detail" class="screen" hidden>
+  <!-- Document Reading Detail View -->
+  <div id="docs-detail-view">
+    <div class="page-header">
+      <div>
+        <a class="btn btn-ghost btn-sm" id="btn-back-docs" href="#/chi-muc" style="margin-bottom:8px;padding-left:0;">← Quay lại danh sách tài liệu</a>
+        <h1 class="page-title" id="doc-detail-title">Chi tiết tài liệu</h1>
+        <p class="page-subtitle" id="doc-detail-meta"></p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <span id="doc-detail-links" style="display:contents;"></span>
+        <a id="doc-detail-download" class="btn btn-sm" href="#" download data-source-link>Tải xuống</a>
+        <button type="button" class="btn btn-sm" id="doc-detail-reprocess">Xử lý lại</button>
+      </div>
+    </div>
+
+    <div id="doc-detail-dev-bar" class="dev-inline-bar" style="margin-bottom:18px;" hidden>
+      <span id="doc-detail-dev-meta" style="font-family:var(--font-mono);font-size:12px;"></span>
+      <a class="btn btn-sm" id="btn-open-in-inspector" href="#/dev/pipeline">Mở trong Pipeline Inspector</a>
+    </div>
+
+    <div class="doc-detail-layout">
+      <aside class="doc-detail-aside">
+        <div class="aside-card">
+          <h3 class="aside-title">Mục lục</h3>
+          <div id="doc-detail-toc" class="toc-list"></div>
+        </div>
+        <div class="aside-card">
+          <h3 class="aside-title">Chủ đề chính</h3>
+          <div id="doc-detail-topics" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+        <div class="aside-card">
+          <h3 class="aside-title">Thực thể nổi bật</h3>
+          <div id="doc-detail-entities" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+      </aside>
+      <div id="doc-detail-chunks" class="doc-prose-stream"></div>
+    </div>
+  </div>
+</section>

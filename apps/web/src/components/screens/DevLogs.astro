@@ -1,0 +1,45 @@
+<section id="screen-dev-logs" class="screen screen-wide" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Action Log</h1>
+      <p class="page-subtitle">Theo dõi request API và các lời gọi bên trong (embedding, Qdrant, memory, pipeline, MCP) theo request_id để debug.</p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <label style="display:flex;gap:6px;align-items:center;font-size:13px;color:var(--ink-secondary);">
+        <input type="checkbox" id="logs-auto" /> Tự làm mới
+      </label>
+      <button type="button" class="btn btn-sm" id="btn-logs-refresh">Làm mới</button>
+      <button type="button" class="btn btn-sm btn-danger" id="btn-logs-clear">Xoá log</button>
+    </div>
+  </div>
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+    <select id="logs-kind" class="filter-select">
+      <option value="">Mọi loại</option>
+      <option value="http">http</option>
+      <option value="embedding">embedding</option>
+      <option value="qdrant">qdrant</option>
+      <option value="memory">memory</option>
+      <option value="search">search</option>
+      <option value="pipeline">pipeline</option>
+      <option value="mcp">mcp</option>
+    </select>
+    <select id="logs-status" class="filter-select">
+      <option value="">Mọi trạng thái</option>
+      <option value="ok">ok</option>
+      <option value="error">error</option>
+    </select>
+    <input id="logs-q" class="input" style="max-width:260px;" placeholder="Tìm trong log (path, model, lỗi…)" />
+    <input id="logs-request-id" class="input" style="max-width:200px;font-family:var(--font-mono);" placeholder="request_id" />
+    <span id="logs-meta" style="font-size:12px;color:var(--ink-muted);"></span>
+  </div>
+
+  <div class="card" style="overflow:auto;">
+    <table class="data-table action-log-table">
+      <thead>
+        <tr><th>Thời gian</th><th>Loại</th><th>Action</th><th>Trạng thái</th><th style="text-align:right;">ms</th><th>request_id</th><th>Chi tiết</th></tr>
+      </thead>
+      <tbody id="logs-tbody"></tbody>
+    </table>
+  </div>
+</section>

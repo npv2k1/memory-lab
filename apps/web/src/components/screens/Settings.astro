@@ -1,0 +1,227 @@
+<section id="screen-settings" class="screen" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Cài đặt</h1>
+      <p class="page-subtitle">Bật tắt rerank, decision và các chiến lược; cấu hình embedding, kết nối máy chủ và chế độ nhà phát triển.</p>
+    </div>
+  </div>
+
+  <div class="settings-stack">
+    <!-- Developer Mode Toggle -->
+    <div class="card card-pad">
+      <div class="switch-row">
+        <div>
+          <div style="font-weight:700;font-size:15px;">Chế độ nhà phát triển</div>
+          <p class="page-subtitle" style="margin-top:3px;">
+            Hiển thị thêm công cụ kỹ thuật: Pipeline Inspector (xem artifact &amp; invalidate), Embedding Atlas 2D, Thử nghiệm &amp; Eval, và tuỳ chọn Dense / Sparse / Hybrid.
+          </p>
+        </div>
+        <label class="toggle-switch" aria-label="Bật chế độ nhà phát triển">
+          <input type="checkbox" id="dev-mode-toggle" />
+          <span class="toggle-track"></span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Embedding Provider Settings -->
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:700;font-size:15px;">Nhà cung cấp Embedding</div>
+          <div id="emb-active-summary" class="page-subtitle" style="margin-top:2px;">Đang tải cấu hình hiện tại…</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="chip" data-emb-preset="ollama">Ollama</button>
+          <button type="button" class="chip" data-emb-preset="openai">OpenAI</button>
+          <button type="button" class="chip" data-emb-preset="lmstudio">LM Studio</button>
+          <button type="button" class="chip" data-emb-preset="openrouter">OpenRouter</button>
+        </div>
+      </div>
+
+      <form id="emb-settings-form" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="emb-provider">Nhà cung cấp</label>
+            <select id="emb-provider" class="select">
+              <option value="ollama">Ollama (Local)</option>
+              <option value="openai">OpenAI</option>
+              <option value="lmstudio">LM Studio</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="custom">OpenAI-Compatible tuỳ chỉnh</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="emb-model">Tên Model</label>
+            <input id="emb-model" class="input" placeholder="nomic-embed-text" required />
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label" for="emb-base-url">API Base URL</label>
+          <input id="emb-base-url" class="input" placeholder="http://ollama:11434/v1" required />
+        </div>
+
+        <div>
+          <label class="field-label" for="emb-api-key">API Key (để trống nếu giữ nguyên hoặc chạy local)</label>
+          <input id="emb-api-key" class="input" type="password" placeholder="sk-..." />
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn" id="btn-emb-test">Kiểm tra kết nối</button>
+          <button type="submit" class="btn btn-primary">Lưu &amp; Áp dụng</button>
+          <span id="emb-test-result" style="font-size:13px;color:var(--ink-secondary);"></span>
+        </div>
+      </form>
+    </div>
+
+    <!-- Feature switches: rerank, classifier, strategies, chunking -->
+    <div class="card card-pad">
+      <div style="font-weight:700;font-size:15px;">Tìm kiếm, ký ức &amp; xử lý tài liệu</div>
+      <div id="feat-summary" class="page-subtitle" style="margin:2px 0 14px;">Đang tải…</div>
+      <form id="feat-form" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="feat-reranker">Rerank kết quả tìm kiếm Hybrid</label>
+            <select id="feat-reranker" class="select" data-feature="reranker">
+              <option value="none">Tắt</option>
+              <option value="feature">Theo đặc trưng (chạy nội bộ)</option>
+              <option value="cross_encoder">Cross-encoder (gọi provider)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-classifier">Decision: phân loại ký ức khi lưu</label>
+            <select id="feat-classifier" class="select" data-feature="memory_classifier">
+              <option value="off">Tắt</option>
+              <option value="rule">Luật từ khoá (chạy nội bộ)</option>
+              <option value="decisions">Decisions API (gọi provider)</option>
+            </select>
+          </div>
+        </div>
+        <p id="feat-key-warning" class="page-subtitle" role="status" hidden></p>
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="feat-search-mode">Cách tìm tài liệu</label>
+            <select id="feat-search-mode" class="select" data-feature="search_mode">
+              <option value="hybrid">Hybrid (vector + từ khoá)</option>
+              <option value="dense">Chỉ vector</option>
+              <option value="sparse">Chỉ từ khoá (BM25)</option>
+              <option value="graph">Chỉ đồ thị thực thể</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-memory-strategy">Chiến lược ký ức</label>
+            <select id="feat-memory-strategy" class="select" data-feature="memory_strategy">
+              <option value="hybrid">Hybrid</option>
+              <option value="vector">Vector</option>
+              <option value="graph">Graph</option>
+              <option value="zero_token">Zero-token</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-top-n">Số kết quả đưa vào rerank</label>
+            <input id="feat-top-n" class="input" type="number" min="1" max="200" required data-feature="rerank_top_n" />
+          </div>
+          <div>
+            <label class="field-label" for="feat-mmr">Giảm trùng lặp MMR (0–1, để trống = tắt)</label>
+            <input id="feat-mmr" class="input" type="number" min="0" max="1" step="0.05" placeholder="Tắt" data-feature="mmr_lambda" />
+          </div>
+          <div>
+            <label class="field-label" for="feat-parser">Trình đọc tài liệu</label>
+            <select id="feat-parser" class="select" data-feature="parser">
+              <option value="auto">Tự chọn theo loại tệp</option>
+              <option value="docling">Docling</option>
+              <option value="text">Văn bản thuần</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-chunker">Cách chia đoạn</label>
+            <select id="feat-chunker" class="select" data-feature="chunker">
+              <option value="auto">Tự chọn theo loại tệp</option>
+              <option value="heading">Theo tiêu đề</option>
+              <option value="hybrid">Theo cấu trúc Docling</option>
+              <option value="code">Theo hàm / class</option>
+              <option value="fixed">Độ dài cố định</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-size-unit">Đơn vị kích thước đoạn</label>
+            <select id="feat-size-unit" class="select" data-feature="size_unit">
+              <option value="tokens">Token</option>
+              <option value="chars">Ký tự</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="feat-size">Kích thước đoạn</label>
+            <input id="feat-size" class="input" type="number" min="100" max="10000" required data-feature="chunk_size" />
+          </div>
+          <div>
+            <label class="field-label" for="feat-overlap">Phần chồng lấp</label>
+            <input id="feat-overlap" class="input" type="number" min="0" max="9999" required data-feature="overlap" />
+          </div>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:600;">Thêm tiêu đề vào embedding</div>
+            <p class="page-subtitle">Embed mỗi đoạn kèm tên tài liệu và mục chứa nó. Nội dung hiển thị không đổi.</p>
+          </div>
+          <label class="toggle-switch" aria-label="Thêm tiêu đề vào embedding">
+            <input type="checkbox" id="feat-contextual" data-feature="contextual_header" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:600;">Trích thực thể từ tài liệu</div>
+            <p class="page-subtitle">Lấy thực thể, quan hệ và mốc thời gian cho màn hình Khám phá.</p>
+          </div>
+          <label class="toggle-switch" aria-label="Trích thực thể từ tài liệu">
+            <input type="checkbox" id="feat-enrich" data-feature="enrich" />
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <p class="page-subtitle">Tìm kiếm và ký ức đổi ngay. Cách đọc và chia đoạn áp dụng cho lần xử lý tài liệu tiếp theo.</p>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="submit" class="btn btn-primary" id="btn-feat-save" disabled>Lưu &amp; Áp dụng</button>
+          <button type="button" class="btn" id="btn-feat-reset" disabled>Về mặc định của máy chủ</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Original file storage (read-only: configured with BLOB_BACKEND and S3_*) -->
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:700;font-size:15px;">Kho tệp gốc</div>
+          <div id="storage-summary" class="page-subtitle" role="status" style="margin-top:2px;">Đang tải…</div>
+          <div id="storage-usage" class="page-subtitle" style="margin-top:6px;"></div>
+        </div>
+        <button type="button" class="btn" id="btn-storage-check">Kiểm tra lại</button>
+      </div>
+    </div>
+
+    <!-- API & Workspace Connection -->
+    <div class="card card-pad">
+      <div style="font-weight:700;font-size:15px;margin-bottom:4px;">Kết nối API &amp; Workspace</div>
+      <p class="page-subtitle" style="margin-bottom:14px;">Cài đặt một lần cho địa chỉ máy chủ API, mã không gian làm việc (Tenant) và khoá xác thực.</p>
+      <form id="api-conn-form" style="display:flex;flex-direction:column;gap:14px;">
+        <div class="form-grid-2">
+          <div>
+            <label class="field-label" for="api-endpoint">API Endpoint</label>
+            <input id="api-endpoint" class="input" value="/api" />
+          </div>
+          <div>
+            <label class="field-label" for="tenant-id">Tenant / Workspace</label>
+            <input id="tenant-id" class="input" placeholder="default" />
+          </div>
+        </div>
+        <div>
+          <label class="field-label" for="api-key">API Key hoặc Bearer Token (tuỳ chọn)</label>
+          <input id="api-key" class="input" type="password" placeholder="mlab_... hoặc Bearer ..." />
+        </div>
+        <div>
+          <button type="submit" class="btn btn-primary">Lưu kết nối &amp; đồng bộ</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,60 @@
+<section id="screen-memory" class="screen" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Ký ức</h1>
+      <p class="page-subtitle">Ghi chú nhanh thông tin quan trọng và xem lại theo dòng thời gian.</p>
+    </div>
+  </div>
+
+  <form id="memory-form" class="memory-composer">
+    <textarea id="memory-input" class="textarea" rows="3" placeholder="Ghi nhớ điều gì đó… (VD: Cuộc họp với đội vận hành thống nhất chuyển PostgreSQL sang cụm riêng vào tháng 12)" required></textarea>
+    <div class="composer-actions">
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-mem-opts">Tuỳ chọn ▾</button>
+      <button type="submit" class="btn btn-primary">Lưu ký ức</button>
+    </div>
+
+    <div id="memory-options-panel" class="composer-options" hidden>
+      <div>
+        <label class="field-label" for="mem-opt-session">Phiên (Session)</label>
+        <input id="mem-opt-session" class="input" value="default" placeholder="default" />
+      </div>
+      <div>
+        <label class="field-label" for="mem-opt-tags">Nhãn (phân cách bằng dấu phẩy)</label>
+        <input id="mem-opt-tags" class="input" placeholder="hạ tầng, quyết định" />
+      </div>
+      <div>
+        <label class="field-label" for="mem-opt-role">Vai trò</label>
+        <select id="mem-opt-role" class="select">
+          <option value="user" selected>Người dùng</option>
+          <option value="assistant">Trợ lý</option>
+          <option value="system">Hệ thống</option>
+        </select>
+      </div>
+      <div id="mem-opt-strategy-wrap" hidden>
+        <label class="field-label" for="mem-opt-strategy">Chiến lược (Nhà phát triển)</label>
+        <select id="mem-opt-strategy" class="select">
+          <option value="hybrid" selected>Hybrid</option>
+          <option value="vector">Vector</option>
+          <option value="graph">Graph</option>
+          <option value="zero_token">Zero-token</option>
+        </select>
+      </div>
+    </div>
+  </form>
+
+  <div class="memory-filters">
+    <input id="mem-filter-q" class="input" style="max-width:280px;" type="search" placeholder="Lọc nhanh ký ức…" />
+    <select id="mem-filter-session" class="filter-select">
+      <option value="">Phiên: Tất cả</option>
+    </select>
+    <select id="mem-filter-tag" class="filter-select">
+      <option value="">Nhãn: Tất cả</option>
+    </select>
+    <select id="mem-filter-entity" class="filter-select">
+      <option value="">Thực thể: Tất cả</option>
+    </select>
+    <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-mem-filters" hidden>Xoá bộ lọc</button>
+  </div>
+
+  <div id="memory-timeline"></div>
+</section>

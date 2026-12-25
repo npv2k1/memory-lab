@@ -1,0 +1,104 @@
+<section id="screen-ask" class="screen" hidden>
+  <div id="ask-hero" class="ask-hero">
+    <h1 class="ask-heading">Bạn muốn tìm gì trong kho tri thức?</h1>
+    <p class="ask-sub">Tìm kiếm hợp nhất trên toàn bộ tài liệu và ký ức đã lưu, kèm đoạn trích nguyên văn.</p>
+
+    <form id="ask-form" class="ask-search-box" role="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="ask-input" class="ask-input" type="search" autocomplete="off" placeholder="Đặt câu hỏi hoặc gõ từ khóa… (VD: quy trình nạp nguyên liệu, cấu hình PostgreSQL)" />
+      <span class="kbd-hint">⌘K</span>
+      <button type="submit" class="btn btn-primary btn-sm">Tìm kiếm</button>
+    </form>
+
+    <div class="ask-filters">
+      <button type="button" class="chip is-active" data-ask-scope="all">Tất cả</button>
+      <button type="button" class="chip" data-ask-scope="documents">Tài liệu</button>
+      <button type="button" class="chip" data-ask-scope="memory">Ký ức</button>
+
+      <select id="ask-time-filter" class="filter-select" aria-label="Lọc theo thời gian">
+        <option value="">Thời gian: Tất cả</option>
+      </select>
+
+      <select id="ask-doc-filter" class="filter-select" aria-label="Lọc theo tài liệu cụ thể">
+        <option value="">Tài liệu: Tất cả</option>
+      </select>
+
+      <select id="ask-type-filter" class="filter-select" aria-label="Lọc theo loại file">
+        <option value="">Loại file: Tất cả</option>
+      </select>
+
+      <select id="ask-tag-filter" class="filter-select" aria-label="Lọc theo nhãn">
+        <option value="">Nhãn: Tất cả</option>
+      </select>
+
+      <select id="ask-bank-filter" class="filter-select" aria-label="Lọc theo ngân hàng">
+        <option value="">Bank: Tất cả</option>
+      </select>
+    </div>
+
+    <!-- Only visible in Developer Mode -->
+    <div id="ask-dev-controls" class="dev-inline-bar" hidden>
+      <strong>Chế độ nhà phát triển:</strong>
+      <label>
+        Tài liệu:
+        <select id="ask-dev-doc-mode" class="filter-select">
+          <option value="hybrid" selected>Hybrid (RRF)</option>
+          <option value="dense">Dense Vector</option>
+          <option value="sparse">Sparse BM25</option>
+          <option value="graph">Đồ thị thực thể</option>
+        </select>
+      </label>
+      <label>
+        Ký ức:
+        <select id="ask-dev-mem-strategy" class="filter-select">
+          <option value="hybrid" selected>Hybrid</option>
+          <option value="vector">Vector</option>
+          <option value="graph">Graph</option>
+          <option value="zero_token">Zero-token</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <!-- Idle State: Recent Documents & Recent Memories -->
+  <div id="ask-idle">
+    <div class="ask-recent-grid">
+      <div>
+        <div class="recent-col-title">
+          <span>Tài liệu gần đây</span>
+          <a class="btn btn-ghost btn-sm" id="btn-goto-docs-from-ask" href="#/chi-muc">Xem tất cả →</a>
+        </div>
+        <div id="ask-recent-docs" class="recent-list"></div>
+      </div>
+      <div>
+        <div class="recent-col-title">
+          <span>Ký ức gần đây</span>
+          <a class="btn btn-ghost btn-sm" id="btn-goto-mem-from-ask" href="#/ky-uc">Xem tất cả →</a>
+        </div>
+        <div id="ask-recent-memories" class="recent-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Search Results -->
+  <div id="ask-results-wrap" hidden>
+    <div class="ask-results-meta">
+      <span id="ask-results-summary"></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-ask">Xoá tìm kiếm</button>
+    </div>
+    <div id="ask-results-list" class="ask-results-list"></div>
+  </div>
+
+  <!-- Right-hand reading drawer for results -->
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="reading-drawer" class="reading-drawer" aria-label="Xem đầy đủ đoạn trích" hidden>
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title" id="drawer-title">Chi tiết kết quả</div>
+        <div id="drawer-subtitle" style="font-size:12px;color:var(--ink-muted);"></div>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-close-drawer" aria-label="Đóng">✕</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+</section>

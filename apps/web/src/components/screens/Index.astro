@@ -1,0 +1,91 @@
+<section id="screen-docs" class="screen" hidden>
+  <!-- Document List View -->
+  <div id="docs-list-view">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Tài liệu</h1>
+        <p class="page-subtitle">Thả tài liệu vào để hệ thống tự động đọc, chia đoạn và lập chỉ mục trong nền.</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="btn" id="btn-toggle-web-form" aria-expanded="false" aria-controls="web-source-form">Thêm từ URL</button>
+        <button type="button" class="btn btn-primary" id="btn-pick-files">
+          + Tải tài liệu lên
+        </button>
+      </div>
+    </div>
+
+    <form id="web-source-form" class="card card-pad" style="margin-bottom:16px;" hidden>
+      <label class="field-label" for="web-url">Địa chỉ trang web</label>
+      <div style="display:flex;gap:8px;">
+        <input id="web-url" class="input" type="url" required maxlength="2048" placeholder="https://example.com/docs" />
+        <button type="submit" class="btn btn-primary" style="flex-shrink:0;">Nạp trang</button>
+      </div>
+      <div class="composer-options">
+        <div>
+          <label class="field-label" for="web-depth">Đi theo liên kết cùng trang web</label>
+          <select id="web-depth" class="select">
+            <option value="0">Chỉ trang này</option>
+            <option value="1">Sâu 1 cấp</option>
+            <option value="2">Sâu 2 cấp</option>
+            <option value="3">Sâu 3 cấp</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="web-max-pages">Số trang tối đa</label>
+          <input id="web-max-pages" class="input" type="number" min="1" max="200" value="20" required />
+        </div>
+        <div>
+          <label class="field-label" for="web-interval">Tự cập nhật</label>
+          <select id="web-interval" class="select">
+            <option value="">Chỉ khi bấm cập nhật</option>
+            <option value="1">Mỗi giờ</option>
+            <option value="24">Mỗi ngày</option>
+            <option value="168">Mỗi tuần</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="web-bank">Ngân hàng (bank)</label>
+          <input id="web-bank" class="input" placeholder="default" autocomplete="off" list="known-banks" />
+        </div>
+        <div>
+          <label class="field-label" for="web-tags">Nhãn, cách nhau bằng dấu phẩy</label>
+          <input id="web-tags" class="input" placeholder="hướng dẫn, api" autocomplete="off" />
+        </div>
+      </div>
+    </form>
+
+    <div id="doc-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả tài liệu vào đây hoặc bấm để chọn tệp">
+      <input id="doc-file-input" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.html,.py,.js,.jsx,.ts,.tsx,.go,.rs,.java" />
+      <div class="dropzone-icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      </div>
+      <div class="dropzone-title">Kéo thả tài liệu vào đây, hoặc bấm để chọn tệp</div>
+      <div class="dropzone-sub">Hỗ trợ PDF, DOCX, Markdown, TXT, HTML và mã nguồn (py, js, ts, go, rs, java). Tài liệu sẽ tự động được xử lý ngay sau khi tải lên.</div>
+    </div>
+
+    <div class="composer-options" style="border-top:0;margin:-8px 0 20px;">
+      <div>
+        <label class="field-label" for="upload-bank">Tải lên vào ngân hàng (bank)</label>
+        <input id="upload-bank" class="input" placeholder="default" autocomplete="off" list="known-banks" />
+      </div>
+      <div>
+        <label class="field-label" for="upload-tags">Gắn nhãn, cách nhau bằng dấu phẩy</label>
+        <input id="upload-tags" class="input" placeholder="hướng dẫn, api" autocomplete="off" />
+      </div>
+      <datalist id="known-banks"></datalist>
+    </div>
+
+    <div id="web-sources" hidden>
+      <h2 class="aside-title" style="margin-bottom:8px;">Nguồn web</h2>
+      <div id="web-sources-list" class="doc-list" style="margin-bottom:20px;"></div>
+    </div>
+
+    <div id="docs-source-filter" class="ask-filters" style="justify-content:flex-start;margin-bottom:12px;" hidden>
+      <button type="button" class="chip is-active" data-docs-source="">Tất cả</button>
+      <button type="button" class="chip" data-docs-source="upload">Tải lên</button>
+      <button type="button" class="chip" data-docs-source="web">Từ web</button>
+        </div>
+
+    <div id="docs-list" class="doc-list"></div>
+  </div>
+</section>

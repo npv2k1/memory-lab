@@ -1,0 +1,20 @@
+<section id="screen-dev-pipeline" class="screen screen-wide" hidden>
+  <div class="page-header">
+    <div>
+      <h1 class="page-title">Pipeline Inspector</h1>
+      <p class="page-subtitle">Kiểm tra các phiên xử lý tài liệu, xem artifact từng giai đoạn và vô hiệu hóa stage cache.</p>
+    </div>
+    <button type="button" class="btn btn-sm" id="btn-dev-refresh-runs">Làm mới</button>
+  </div>
+
+  <div class="topic-layout">
+    <div id="dev-runs-list" class="doc-list"></div>
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <strong id="dev-artifact-title">Chọn một artifact để kiểm tra</strong>
+        <span id="dev-artifact-meta" style="font-size:12px;color:var(--ink-muted);"></span>
+      </div>
+      <pre id="dev-artifact-viewer" class="code-box">Bấm vào manifest / normalized / chunks / enriched ở danh sách bên trái.</pre>
+    </div>
+  </div>
+</section>
