@@ -1,8 +1,9 @@
 /** Tệp: one space or folder of the team's Drive, with search, filters, upload and the info panel. */
-import { ApiError } from '../core/api';
+import { ApiError, onIdentityChange } from '../core/api';
 import { $, $input, delegate, esc } from '../core/dom';
 import { formatNumber } from '../core/format';
 import { links, navigate, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { getSpace, refreshSummary, setSpace, subscribe } from '../core/store';
 import { driveApi, type DriveFile, type DriveSettings, type Folder, type Kind, type Listing, type SearchState, type Sharing, type Space } from '../core/types';
 import { icon } from '../ui/icons';
@@ -55,6 +56,13 @@ const sharings = new Map<string, Sharing | string | null>();
 const written = new Map<string, string>();
 const thumbs = createThumbs(() => [$('drive-body'), $('drive-panel')]);
 let versionTarget: DriveFile | null = null;
+/** Counts connection changes: answers asked for by an earlier one are dropped. */
+let identity = 0;
+/** What the next drawing of this visit still owes: focus after opening a folder, the saved scroll. */
+let focusOnArrival = false;
+let scrollOnArrival = false;
+/** A row about to go, and the rows that may take the focus then: those after it, else before it. */
+let leavingRow: { id: string; next: string[] } | null = null;
 let uploader: ReturnType<typeof createUploader>;
 let sourceSwitch: ReturnType<typeof createSwitch>;
 
@@ -83,7 +91,51 @@ function context(): ActionContext {
       input.click();
     },
     info: (id) => select(id),
+    leaving,
   };
+}
+
+// ---------- Focus ----------
+const rowKeys = () => [...$('drive-body').querySelectorAll<HTMLElement>('a[data-fk]')].map((a) => a.dataset.fk!);
+const inBody = (key: string) => $('drive-body').querySelector<HTMLElement>(`[data-fk="${CSS.escape(key)}"]`);
+const focusLost = () => !document.activeElement || document.activeElement === document.body;
+
+/** The title of the place. The grid has none: there the first thing in it, else the list itself. */
+function focusPlace() {
+  const title = $('drive-title');
+  const target = title.offsetParent
+    ? title
+    : ($('drive-body').querySelector<HTMLElement>('a[data-fk], button') ?? $('drive-view-slot').querySelector<HTMLElement>('[aria-checked="true"]'));
+  target?.focus({ preventScroll: true });
+}
+
+function leaving(id: string) {
+  const keys = rowKeys();
+  const at = keys.findIndex((key) => key.endsWith(`:${id}`));
+  if (at >= 0) leavingRow = { id, next: [...keys.slice(at + 1), ...keys.slice(0, at).reverse()] };
+}
+
+/** Once the row has gone from the drawing, its neighbour takes the focus it held. */
+function refocus() {
+  if (!leavingRow || rowKeys().some((key) => key.endsWith(`:${leavingRow!.id}`))) return;
+  const { next } = leavingRow;
+  leavingRow = null;
+  if (!focusLost()) return; // the user is somewhere else by now
+  const neighbour = next.map(inBody).find(Boolean);
+  if (neighbour) neighbour.focus();
+  else focusPlace();
+}
+
+/** The place of this visit is drawn (or cannot be). */
+function arrived() {
+  if (focusOnArrival) {
+    focusOnArrival = false;
+    if (focusLost() || document.activeElement!.closest('#drive-body, #drive-crumbs, #drive-bar-crumbs')) focusPlace();
+  }
+  if (scrollOnArrival) {
+    scrollOnArrival = false;
+    restoreScroll();
+  }
 }
 
 /** Something changed on the server. */
@@ -114,14 +166,18 @@ function write(id: string, html: string): boolean {
   return true;
 }
 
-function showSkeleton() {
+/** Drop the listing and everything drawn from it. */
+function clearPlace(body: string) {
   data = null;
-  write('drive-body', skeletonHtml());
+  write('drive-body', body);
   write('drive-panel', '');
   write('drive-alert', '');
   $('drive-panel').hidden = true;
+  $('screen-drive').classList.remove('has-panel');
   $('drive-content-search').hidden = true;
 }
+
+const showSkeleton = () => clearPlace(skeletonHtml());
 
 /** `silent` keeps what is on screen until the answer is there. */
 async function load({ silent = false } = {}) {
@@ -148,26 +204,35 @@ async function load({ silent = false } = {}) {
   // A folder link may lead into another space: the rest of the app follows.
   if (folderId && next.listing.space.bank_id !== bank()) setSpace(next.listing.space.bank_id);
   render();
+  arrived();
   loadPlaceSharing();
   schedulePoll();
 }
 
 function loadFailed(err: unknown, silent: boolean) {
-  if (silent && data) {
+  // Refused: what is on screen may belong to someone else by now, so it does not stay.
+  const refused = err instanceof ApiError && (err.status === 401 || err.status === 403);
+  if (silent && data && !refused) {
     if (!pollFailed) toast(`Không cập nhật được danh sách: ${(err as Error).message}`, 'err');
     pollFailed = true;
     pollTimer = window.setTimeout(() => load({ silent: true }), POLL_MS * 3);
     return;
   }
-  data = null;
+  sharings.clear();
   resetHead();
   const missing = folderId && err instanceof ApiError && err.status === 404;
-  write(
-    'drive-body',
+  clearPlace(
     missing
       ? emptyState({ title: 'Không tìm thấy thư mục', description: 'Thư mục đã bị xoá hoặc bạn không có quyền xem.', iconName: 'folder', action: { label: 'Về Tệp', href: links.drive() } })
       : errorState('Không tải được danh sách tệp', err, { retry: true }),
   );
+  arrived();
+}
+
+/** These act on a listing; without one, filters and view switches are hidden too. */
+function enableHead(on: boolean) {
+  for (const id of ['drive-search', 'drive-share', 'drive-sort']) $<HTMLButtonElement>(id).disabled = !on;
+  $('screen-drive').classList.toggle('no-listing', !on);
 }
 
 /** Nothing is known about the place: the title and actions of the previous one must not stay. */
@@ -176,9 +241,27 @@ function resetHead() {
   $('drive-title').textContent = 'Tệp';
   $('drive-title').title = '';
   $('drive-subtitle').textContent = '';
-  $('drive-source').hidden = true;
-  $('drive-members').hidden = true;
+  for (const id of ['drive-space', 'drive-source', 'drive-members']) $(id).hidden = true;
   for (const id of ['drive-upload', 'drive-new-folder']) $<HTMLButtonElement>(id).disabled = true;
+  enableHead(false);
+}
+
+/** Endpoint, tenant or key changed: nothing read or queued for the previous one may stay. */
+function forget() {
+  identity++;
+  seq++;
+  for (const timer of [pollTimer, searchTimer, changeTimer]) window.clearTimeout(timer);
+  changeTimer = 0;
+  uploader.reset();
+  sharings.clear();
+  processing = pollFailed = largest = false;
+  query = kind = status = '';
+  selected = null;
+  versionTarget = leavingRow = null;
+  $input('drive-search').value = '';
+  showSkeleton();
+  resetHead();
+  if (visible) load();
 }
 
 function schedulePoll() {
@@ -196,11 +279,15 @@ async function loadSharing(type: 'files' | 'folders' | 'spaces', id: string, the
   const key = `${type}/${id}`;
   if (sharings.has(key)) return then();
   sharings.set(key, null);
+  const asked = identity;
+  let answer: Sharing | string;
   try {
-    sharings.set(key, await driveApi.sharing(type, id));
+    answer = await driveApi.sharing(type, id);
   } catch (err) {
-    sharings.set(key, (err as Error).message);
+    answer = (err as Error).message;
   }
+  if (asked !== identity) return;
+  sharings.set(key, answer);
   if (visible && data) then();
 }
 
@@ -242,6 +329,7 @@ function render() {
     button.disabled = !writable;
     button.title = writable ? '' : 'Bạn chỉ có quyền xem';
   }
+  enableHead(true);
   $('drive-source').hidden = false;
   sourceSwitch.set((folder ?? space).index_enabled);
   (sourceSwitch.el as HTMLButtonElement).disabled = !writable;
@@ -254,6 +342,7 @@ function render() {
   renderMembers();
   renderPanel();
   renderContentSearch();
+  refocus();
 }
 
 function renderFilters() {
@@ -370,8 +459,18 @@ function markSelected() {
 
 function select(id: string | null) {
   selected = id;
+  // Kept with the history entry, so Back and reload come back to the same row.
+  history.replaceState({ ...history.state, driveRow: id }, '');
   markSelected();
   renderPanel();
+}
+
+/** Closing the panel hands the focus back to the row it described. */
+function closePanel() {
+  const id = selected;
+  const held = focusLost() || $('drive-panel').contains(document.activeElement);
+  select(null);
+  if (id && held) inBody(`file:${id}`)?.focus();
 }
 
 // ---------- Upload ----------
@@ -422,7 +521,7 @@ async function onDrop(ev: DragEvent) {
 // ---------- Events ----------
 /** On the window: a mouse click on a row leaves the focus on the page itself. */
 function onEscape(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && !ev.defaultPrevented && selected && !document.querySelector('dialog[open], .ds-menu__panel')) select(null);
+  if (ev.key === 'Escape' && !ev.defaultPrevented && selected && !document.querySelector('dialog[open], .ds-menu__panel')) closePanel();
 }
 
 function clearFilters() {
@@ -585,7 +684,7 @@ function bindEvents() {
     ev.preventDefault();
     openFolderMenu(element.querySelector<HTMLElement>('[data-folder-more]')!, { x: ev.clientX, y: ev.clientY });
   });
-  delegate(root, 'click', '[data-panel-close]', () => select(null));
+  delegate(root, 'click', '[data-panel-close]', closePanel);
   delegate(root, 'click', '[data-panel-share]', () => share('files', selected!, context()));
 }
 
@@ -640,6 +739,7 @@ export function init() {
   $('drive-source').append(sourceSwitch.el);
   uploader = createUploader({ maxBytes: () => data?.settings.max_upload_bytes ?? 0, changed: changedSoon });
   bindEvents();
+  onIdentityChange(forget);
   subscribe(() => {
     if (visible && data && !folderId && data.listing.space.bank_id !== bank()) load();
   });
@@ -654,6 +754,11 @@ export function show(route: Route) {
   }
   visible = true;
   const moved = next !== folderId;
+  // A folder or breadcrumb link is about to be redrawn away under the focus.
+  focusOnArrival = moved && Boolean(document.activeElement?.closest('#drive-body, #drive-crumbs, #drive-bar-crumbs'));
+  scrollOnArrival = true;
+  leavingRow = null;
+  const row: string | null = history.state?.driveRow ?? null;
   if (moved) {
     folderId = next;
     query = '';
@@ -663,7 +768,14 @@ export function show(route: Route) {
     largest = false;
     $input('drive-search').value = '';
   }
+  selected = row ?? selected;
   sharings.clear();
+  // A listing of this very place is still drawn: the scroll can go back before the reload answers.
+  if (!moved && data && (folderId || data.listing.space.bank_id === bank())) {
+    markSelected();
+    renderPanel();
+    arrived();
+  }
   // Coming back to the same place keeps it on screen while it reloads.
   load({ silent: !moved });
 }

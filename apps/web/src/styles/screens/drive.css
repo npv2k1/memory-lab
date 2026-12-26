@@ -35,6 +35,7 @@
 #drive-head-view > #drive-view-controls { display: contents; }
 #drive-head-view .ml-drive__source { grid-column: 1 / -1; justify-self: end; }
 #drive-alert:empty { display: none; }
+#screen-drive.no-listing #drive-filters, #screen-drive.no-listing #drive-view-controls, #screen-drive.no-listing #drive-view-slot { display: none; }
 .ml-drive__toolrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
 .ml-drive__filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .ml-drive__state.is-on { background-color: var(--keyColor); color: var(--systemPrimary-onDark); }

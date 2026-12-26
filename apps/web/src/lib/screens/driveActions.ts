@@ -16,6 +16,8 @@ export type ActionContext = {
   changed: () => void;
   pickVersion: (file: DriveFile) => void;
   info: (fileId: string) => void;
+  /** A file or folder is about to leave the list: the screen keeps the focus next to it. */
+  leaving: (id: string) => void;
 };
 
 const folderIcon = icon('folder', { size: 16 });
@@ -92,6 +94,7 @@ async function editTags(file: DriveFile, ctx: ActionContext) {
 
 async function trashFile(file: DriveFile, ctx: ActionContext) {
   const path = `/documents/${encodeURIComponent(file.id)}`;
+  ctx.leaving(file.id);
   try {
     await apiFetch(path, { method: 'DELETE' });
   } catch (err) {
@@ -106,6 +109,7 @@ async function trashFile(file: DriveFile, ctx: ActionContext) {
 async function moveFile(file: DriveFile, ctx: ActionContext) {
   const target = await pickFolder({ name: file.filename, bankId: file.bank_id, spaceName: ctx.spaceName, current: file.folder_id });
   if (target === undefined) return;
+  ctx.leaving(file.id);
   await change('Không di chuyển được', () => driveApi.updateFile(file.id, { folder_id: target }), ctx, `Đã di chuyển “${file.filename}”`);
 }
 
@@ -177,6 +181,7 @@ async function moveFolder(folder: Folder, ctx: ActionContext) {
     moving: folder.id,
   });
   if (target === undefined) return;
+  ctx.leaving(folder.id);
   await change('Không di chuyển được', () => driveApi.updateFolder(folder.id, { parent_id: target }), ctx, `Đã di chuyển “${folder.name}”`);
 }
 
@@ -192,6 +197,7 @@ async function deleteFolder(folder: Folder, ctx: ActionContext) {
   });
   if (!confirmed) return;
   let trashed = 0;
+  ctx.leaving(folder.id);
   try {
     trashed = (await driveApi.deleteFolder(folder.id)).trashed_files;
   } catch (err) {
@@ -306,7 +312,8 @@ export async function emptyTrash(ctx: ActionContext): Promise<void> {
   if (!confirmed) return;
   try {
     const { purged } = await driveApi.emptyTrash();
-    toast(`Đã xoá hẳn ${formatNumber(purged)} tệp`, 'ok');
+    if (purged) toast(`Đã xoá hẳn ${formatNumber(purged)} tệp`, 'ok');
+    else toast('Không có tệp nào được xoá hẳn.', 'err');
   } catch (err) {
     return fail('Không dọn được thùng rác', err);
   }

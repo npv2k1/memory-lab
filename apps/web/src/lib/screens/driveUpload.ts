@@ -74,6 +74,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
   const items: Item[] = [];
   let running = 0;
   let panel: HTMLElement | null = null;
+  let generation = 0; // counts reset(): work started before it stops
 
   const unfinished = () => items.filter((item) => item.status === 'waiting' || item.status === 'uploading');
 
@@ -118,6 +119,18 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
     }
   }
 
+  /** The connection changed: what is queued belongs to the previous one and must not be sent. */
+  function reset() {
+    const stopped = unfinished().length;
+    generation++;
+    for (const item of items.splice(0)) {
+      item.controller.abort();
+      item.row.remove();
+    }
+    if (panel) panel.hidden = true;
+    if (stopped) toast(`Đã huỷ ${stopped} tệp đang tải lên vì kết nối đã đổi`, 'info');
+  }
+
   function renderHead() {
     const targets = new Set(items.map((item) => item.target));
     const where = targets.size === 1 ? ` vào ${[...targets][0]}` : '';
@@ -158,6 +171,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
   }
 
   function set(item: Item, status: Status, note = '') {
+    if (status !== 'waiting' && !items.includes(item)) return; // dropped by reset()
     item.status = status;
     item.note = note;
     renderRow(item);
@@ -223,6 +237,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
 
   /** After the bytes are stored: start indexing when the server says to, and say what will happen. */
   async function finish(item: Item, fileId: string, existed: boolean) {
+    if (item.controller.signal.aborted) return;
     changed();
     let file: DriveFile;
     try {
@@ -245,6 +260,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
   }
 
   function add({ files, folders }: Dropped, target: UploadTarget) {
+    const born = generation;
     const made = new Map<string, Promise<string>>();
 
     /** The folder for a dropped path below the target, created once; an existing one of that name is reused. */
@@ -261,6 +277,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
     }
     async function makeFolder(dirs: string[]): Promise<string> {
       const parent = await folderFor(dirs.slice(0, -1));
+      if (born !== generation) throw new DOMException('Đã huỷ tải lên', 'AbortError');
       const name = dirs[dirs.length - 1];
       try {
         return (await driveApi.createFolder({ name, parent_id: parent, bank_id: target.bankId })).id;
@@ -295,7 +312,9 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
     }
     // Folders with no file in them are part of the tree too.
     for (const dirs of folders) {
-      folderFor(dirs).then(changed, (err) => toast(`Không tạo được thư mục “${dirs.join('/')}”: ${err.message}`, 'err'));
+      folderFor(dirs).then(changed, (err) => {
+        if (born === generation) toast(`Không tạo được thư mục “${dirs.join('/')}”: ${err.message}`, 'err');
+      });
     }
     pump();
   }
@@ -308,5 +327,5 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
     pump();
   }
 
-  return { add, addVersion };
+  return { add, addVersion, reset };
 }
