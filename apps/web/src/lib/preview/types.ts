@@ -1,0 +1,43 @@
+/** What the preview screen and its viewers share. */
+import type { DriveFileDetail, Preview } from '../core/types';
+
+/** One chunk of GET /documents/{id}/versions/{v}/detail. */
+export type Chunk = {
+  id: string;
+  index: number;
+  text: string;
+  heading: string;
+  page: number | null;
+  line_start: number | null;
+  element_type: string;
+  symbol: string | null;
+  entities: { id: string; name: string }[];
+};
+
+export type DocDetail = {
+  chunks: Chunk[];
+  top_entities: { id: string; name: string; mentions: number }[];
+};
+
+export type PreviewOf<T extends Preview['type']> = Extract<Preview, { type: T }>;
+
+export type Host = {
+  file: DriveFileDetail;
+  version: string;
+  stage: HTMLElement; // the middle area, empty when the viewer starts
+  rail: HTMLElement; // page thumbnails, hidden unless the viewer shows it
+  tools: HTMLElement; // centre of the top bar
+  actions: HTMLElement; // viewer buttons at the right of the top bar
+  meta: (parts: string[]) => void; // extra words under the file name
+};
+
+export type VersionRef = { version: string; number: number };
+
+/** Each viewer drops its own late results after destroy(). */
+export type Viewer = {
+  setChunks?: (chunks: Chunk[]) => void;
+  select?: (chunk: Chunk | null) => void; // highlight and scroll to it
+  zoom?: (step: 1 | -1 | 0) => void; // 0 = back to fit
+  compare?: (from: VersionRef, to: VersionRef) => void; // text files only
+  destroy?: () => void;
+};
