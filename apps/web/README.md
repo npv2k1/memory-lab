@@ -25,15 +25,21 @@
 - types: kiểu theo `docs/drive.md` (`File` tên là `DriveFile`); `driveApi.{summary, settings, spaces, updateSpace, listing, folders, createFolder, updateFolder, deleteFolder, upload, file, updateFile,
   uploadVersion, preview, diff, activity, citations, extract, transcribe, members, sharing, setSharing, emptyTrash, trashed}`; `upload(file, {folder_id, bank_id, tags, onProgress, signal})`.
 - format: `formatBytes`, `formatNumber`, `formatRelativeTime(isoHoặcGiây)`, `formatDate/Time/DateTime`, `fileTypeMeta(ext) → {label, tone}`, `extensionOf`, `splitTags`.
-- store: `getSpace/setSpace(bankId|null)`, `getSummary()` (có thể null hoặc thiếu trường), `refreshSummary()` (gọi sau khi thêm/xoá dữ liệu), `subscribe(fn) → bỏ đăng ký`, `isDevMode/setDevMode`.
+- store: `getSpace/setSpace(bankId|null)`, `getSummary()` (số liệu TOÀN kho, không theo không gian đang chọn; có thể null hoặc thiếu trường), `refreshSummary()` (gọi sau khi thêm/xoá dữ liệu), `getSummaryError()`, `subscribe(fn) → bỏ đăng ký`, `isDevMode/setDevMode`.
+- Đổi địa chỉ máy chủ, tenant hoặc khoá: `onIdentityChange(fn) → bỏ đăng ký` (api). Màn nào giữ cache phải xoá trong đó; `store` tự xoá số liệu.
+  Mất/có lại mạng: `onConnectionChange(fn(ok))`, `probeHealth()`; chấm trạng thái ở sidebar tự cập nhật.
+- scroll: `restoreScroll()`: gọi một lần sau khi nội dung của route đã vẽ xong. Chỉ trả lại vị trí cũ khi Back/Forward/tải lại; đi mới thì đã ở đầu trang.
+  `history.state` là của chung: ghi phải giữ phần đang có, `history.replaceState({ ...history.state, chon }, '')`.
+- Màu chữ: chữ màu chính dùng `var(--keyColor-text)`, chữ trạng thái `--system{Red,Green,Orange,Purple}-text` (đạt WCAG AA); `--keyColor`/`--system*` chỉ để tô nền, icon, chấm.
 - theme: `getTheme()`, `setTheme('auto'|'light'|'dark')` (localStorage `mlab_theme`). dom: `$`, `$input`, `$select`, `esc` (bắt buộc với dữ liệu), `delegate(root, type, selector, fn)`, `setSelectValue`.
 
 ## ui/
 - `openDialog({title, subtitle?, body?: string|Node, footer?: HTMLElement[], id?}) → {el, body, close(result), closed: Promise<string>}`; `dialogButton(label, {variant, type, form, id, onClick})`.
 - `confirmDialog({title, message, confirmLabel, cancelLabel?, destructive?}) → Promise<boolean>`; `promptDialog({title, label, value?, placeholder?, confirmLabel?}) → Promise<string|null>`.
-- `openMenu(anchor, [{label, onSelect?, href?, destructive?, disabled?} | 'divider']) → close()`; gọi lại cùng anchor thì đóng.
+- `openMenu(anchor, [{label, onSelect?, href?, destructive?, disabled?} | 'divider']) → close()`; gọi lại cùng anchor thì đóng. Menu đi theo nút khi cuộn/đổi cỡ, đóng khi nút ra khỏi khung nhìn.
 - `toast(message, 'info'|'ok'|'err', {title?, action?: {label, onClick}, duration?})`.
 - `createSegmented({label, options: {value, label, icon?}[], value, onChange}) → {el, value, set(v)}`; `createSwitch({label, checked, onChange}) → {el, checked, set(on)}`.
-- `fileTile(extension, 'sm'|'md')`, `icon(name, {size, className})`, `emptyState({title, description?, iconName?, action?: {label, href}})`, `errorState(title, error, {retry})` (tự gắn `[data-retry]`), `skeleton(rows)`: đều trả chuỗi HTML.
+- `fileTile(extension, 'sm'|'md')`, `icon(name, {size, className})`, `emptyState({title, description?, iconName?, action?: {label, href}})`, `errorState(title, error, {retry})` (tự gắn `[data-retry]`; 401 hiện "Cần đăng nhập" + link Cài đặt, 403 hiện chữ tiếng Việt, không in `detail`), `skeleton(rows)`: đều trả chuỗi HTML.
+- `openShareDialog('files'|'folders'|'spaces', id) → Promise<boolean>`; `openWebSheet({source?, bank?, banks, onSaved})`.
 - `mountPipelineBar(container, 'tep'|'chiMuc'|'triThuc'|'hoi')`: gọi một lần trong `init`. `citationLinks(chunk, page)`.
 - Xử lý tài liệu: `startProcessing(docId, version, filename, config?)`, `trackRun(runId, docId, version)`, `onRunChange(fn)`; `askReprocessOptions(filename)`.

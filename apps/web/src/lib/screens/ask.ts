@@ -1,13 +1,13 @@
 /** Hỏi: one search over files and memories. The address holds the question and the filters. */
-import { ApiError, apiFetch } from '../core/api';
+import { ApiError, onIdentityChange, probeHealth } from '../core/api';
 import { $, $input, $select, delegate } from '../core/dom';
-import { links, navigate, type Route } from '../core/router';
+import { currentRoute, links, navigate, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { getSpace, isDevMode } from '../core/store';
-import { checkHealth } from '../shell';
 import { openWebSheet } from '../ui/webSheet';
 import {
-  connectionKey,
   hasFilters,
+  identityKey,
   loadCatalog,
   queryHref,
   readQuery,
@@ -26,11 +26,9 @@ let abort: AbortController | null = null;
 let unwatch: (() => void) | null = null;
 let query: Query = readQuery({ name: 'ask', query: new URLSearchParams() });
 let catalog: Catalog | null = null;
-let catalogKey = '';
 let items: Item[] = [];
 let response: SearchResponse | null = null;
 let selected = '';
-let offline = false; // the sidebar was told the server is gone
 let drawer: ReturnType<typeof mountDrawer>;
 let renderFilters: () => void = () => {};
 
@@ -45,11 +43,38 @@ function select(key: string): void {
   }
 }
 
+// The selected result is kept with the history entry, so Back returns to it.
+type Pick = { key: string; open: boolean; hash: string };
+
+function savePick(key: string, open: boolean): void {
+  const known = savedPick();
+  if (known?.key === key && known.open === open) return; // browsers limit how often history is written
+  history.replaceState({ ...history.state, askPick: { key, open, hash: location.hash } }, '');
+}
+
+/** null when this entry has no pick, or one made for another question. */
+function savedPick(): Pick | null {
+  const pick: Pick | undefined = history.state?.askPick;
+  return pick?.hash === location.hash ? pick : null;
+}
+
 function openItem(key: string, options?: { focus?: boolean }): void {
   const item = items.find((i) => i.key === key);
   if (!item) return;
   select(key);
   drawer.open(item, query.q, options);
+  savePick(key, true);
+}
+
+/** First results of a search: what this history entry had selected, else the first one. */
+function selectInitial(): void {
+  const pick = savedPick();
+  const again = pick && items.find((i) => i.key === pick.key);
+  if (again) {
+    if (pick.open) openItem(again.key);
+    else select(again.key);
+  } else if (items.length && !drawer.isNarrow) openItem(items[0].key);
+  else if (items.length) select(items[0].key);
 }
 
 // ---------- Layout ----------
@@ -81,15 +106,10 @@ function showStatus(text: string, busy = false): void {
   $('ask-spinner').hidden = !busy;
 }
 
-/** A proxy in front of a stopped API answers 5xx, so ask /health before blaming the search. */
+/** A proxy in front of a stopped API answers 5xx, so /health decides between that and a broken search. */
 async function isOffline(error: unknown): Promise<boolean> {
-  if (error instanceof ApiError && error.status === 0) return true;
-  try {
-    await apiFetch('/health');
-    return false;
-  } catch {
-    return true;
-  }
+  if (!(error instanceof ApiError)) return false;
+  return error.status === 0 || (error.status >= 500 && !(await probeHealth()));
 }
 
 async function runSearch(current: number): Promise<void> {
@@ -105,24 +125,23 @@ async function runSearch(current: number): Promise<void> {
   const dev: Record<string, string> = isDevMode()
     ? { doc_mode: $select('ask-dev-doc-mode').value, memory_strategy: $select('ask-dev-mem-strategy').value }
     : {};
+  const asked = query.q;
+  const identity = identityKey();
   try {
     const found = await search(query, dev, abort.signal);
     if (current !== seq) return;
-    if (offline) checkHealth();
-    offline = false;
     response = found;
     items = rank(found);
-    rememberQuestion(query.q);
+    identity.then((who) => rememberQuestion(who, asked));
     renderResults();
-    if (items.length && !drawer.isNarrow) openItem(items[0].key);
-    else if (items.length) select(items[0].key);
+    selectInitial();
+    restoreScroll();
   } catch (error) {
     if (current !== seq || (error as Error).name === 'AbortError') return;
-    offline = await isOffline(error);
+    const offline = await isOffline(error);
     if (current !== seq) return;
     showStatus('');
     $('ask-results-list').innerHTML = errorHtml(error as Error, offline);
-    if (offline) checkHealth();
   }
 }
 
@@ -166,21 +185,46 @@ function onListKey(ev: KeyboardEvent): void {
   const next = list[Math.min(target, list.length - 1)];
   next.focus();
   if (drawer.isOpen) openItem(next.dataset.resKey!);
-  else select(next.dataset.resKey!);
+  else {
+    select(next.dataset.resKey!);
+    savePick(next.dataset.resKey!, false);
+  }
 }
 
 function onEscape(ev: KeyboardEvent): void {
   if (ev.key !== 'Escape' || ev.defaultPrevented || document.querySelector('dialog[open], [role="menu"]')) return;
   if (drawer.isOpen) {
     ev.preventDefault();
-    drawer.close();
+    drawer.dismiss();
   } else if ($('ask-results-list').contains(document.activeElement)) {
     $input('ask-input').focus();
   }
 }
 
+/** Another server, tenant or key: nothing loaded before may still be on the page. */
+function forgetData(): void {
+  seq++;
+  abort?.abort();
+  drawer.close();
+  catalog = null;
+  response = null;
+  items = [];
+  selected = '';
+  for (const id of ['ask-results-list', 'ask-onboarding', 'drawer-title', 'drawer-subtitle', 'drawer-body', 'drawer-foot']) {
+    $(id).textContent = '';
+  }
+  showStatus('');
+  renderHome(null);
+  // Changed from another tab while this screen is open: load it again.
+  if (!$('screen-ask').hidden) show(currentRoute());
+}
+
 export function init() {
-  drawer = mountDrawer((key) => card(key)?.focus({ preventScroll: true }));
+  drawer = mountDrawer(
+    (key) => card(key)?.focus({ preventScroll: true }),
+    (key) => savePick(key, false),
+  );
+  onIdentityChange(forgetData);
   renderFilters = mountFilters(() => ({ query, catalog }), (next) => apply(next));
 
   $('ask-form').addEventListener('submit', (ev) => {
@@ -218,7 +262,7 @@ export function init() {
 
   delegate($('ask-idle'), 'click', '[data-ask]', (button) => ask(button.dataset.ask!));
   delegate($('ask-idle'), 'click', '[data-forget]', () => {
-    forgetQuestions();
+    forgetQuestions(catalog?.identity ?? '');
     renderHome(catalog);
     $input('ask-input').focus();
   });
@@ -235,9 +279,6 @@ export async function show(route: Route) {
   query = readQuery(route);
   // Text being typed on the home page survives a filter change.
   if (query.q || previous.q) $input('ask-input').value = query.q;
-  // Lists cached from another server or tenant must not be drawn.
-  if (connectionKey() !== catalogKey) catalog = null;
-  catalogKey = connectionKey();
   abort?.abort();
   drawer.close();
   selected = '';
@@ -250,6 +291,7 @@ export async function show(route: Route) {
   const loading = refreshCatalog(current);
   if (query.q) await runSearch(current);
   await loading;
+  if (!query.q && current === seq) restoreScroll();
 }
 
 export function hide() {

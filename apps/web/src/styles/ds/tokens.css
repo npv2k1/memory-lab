@@ -11,6 +11,15 @@
   --keyColor-pressed: #005cd7;
   --keyColor-disabled: rgba(0, 122, 255, 0.35);
   --keyColor-rgb: 0, 122, 255;
+  /* The key and status colours when they are TEXT (WCAG AA on white, grey and their own tints).
+     The colours above and the --system* ones stay for fills, icons and dots. */
+  --keyColor-text: #005ebc;
+  --systemRed-text: #b80018;
+  --systemGreen-text: #116b27;
+  --systemOrange-text: #8a4b00;
+  --systemPurple-text: #7d2aab;
+  /* Fill under white text on a destructive button. */
+  --destructiveBG: #d70015;
 }
 
 :root[data-theme='dark'] {
@@ -19,6 +28,12 @@
   --keyColor-pressed: #38b2ff;
   --keyColor-disabled: rgba(10, 132, 255, 0.5);
   --keyColor-rgb: 10, 132, 255;
+  --keyColor-text: #52a8ff;
+  --systemRed-text: #ff7a72;
+  --systemGreen-text: #32d74b;
+  --systemOrange-text: #ff9f0a;
+  --systemPurple-text: #d28bfa;
+  --destructiveBG: #d70015;
 }
 
 :root,

@@ -1,20 +1,30 @@
 /** Everything around the screens: sidebar counts and connection state, mobile menu, global shortcuts. */
-import { apiFetch, hasAuth, openUrl } from './core/api';
+import { hasAuth, onConnectionChange, onIdentityChange, openUrl, probeHealth } from './core/api';
 import { $, $input, delegate } from './core/dom';
 import { formatNumber } from './core/format';
 import { currentRoute, links, navigate } from './core/router';
 import { getSummary, isDevMode, subscribe } from './core/store';
 import { toast } from './ui/toast';
 
-export async function checkHealth(): Promise<void> {
-  let ok = true;
-  try {
-    await apiFetch('/health');
-  } catch {
-    ok = false;
-  }
+const RETRY_MS = 10_000;
+let retryTimer: number | undefined;
+let connected = true;
+
+function renderConnection(ok: boolean) {
+  connected = ok;
   $('conn-dot').className = `ml-conn__dot ${ok ? 'is-ok' : 'is-err'}`;
   $('conn-label').textContent = ok ? 'Đã kết nối API' : 'Mất kết nối API';
+  scheduleRetry();
+}
+
+/** While the server is down and someone is looking, ask again now and then. */
+function scheduleRetry() {
+  window.clearInterval(retryTimer);
+  if (!connected && !document.hidden) retryTimer = window.setInterval(probeHealth, RETRY_MS);
+}
+
+export async function checkHealth(): Promise<void> {
+  renderConnection(await probeHealth());
 }
 
 function renderSidebar() {
@@ -44,6 +54,12 @@ function focusSearch() {
 export function initShell(): void {
   subscribe(renderSidebar);
   renderSidebar();
+  onConnectionChange(renderConnection);
+  onIdentityChange(checkHealth);
+  document.addEventListener('visibilitychange', () => {
+    if (!connected && !document.hidden) probeHealth();
+    scheduleRetry();
+  });
   checkHealth();
 
   $('btn-nav-menu').addEventListener('click', () => setMenuOpen(!$('sidebar').classList.contains('is-open')));

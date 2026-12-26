@@ -54,7 +54,6 @@ function showRoute(route: Route) {
       if (link.dataset.screen === next.nav) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     }
-    window.scrollTo({ top: 0, behavior: 'instant' });
     active = next;
   }
   setMenuOpen(false);

@@ -1,10 +1,11 @@
 /** The result area of the Hỏi screen: ranked passages, and the loading, empty and error states. */
-import { apiBase } from '../core/api';
+import { ApiError, apiBase } from '../core/api';
 import { esc } from '../core/dom';
 import { formatNumber } from '../core/format';
 import { links } from '../core/router';
 import { fileTile } from '../ui/fileTile';
 import { icon } from '../ui/icons';
+import { errorState } from '../ui/states';
 import { effectiveScope, hasFilters, type DocumentHit, type MemoryHit, type Query, type SearchResponse } from './askData';
 import { excerpt, highlight, memoryTime } from './askText';
 
@@ -125,6 +126,10 @@ export function noResultHtml(query: Query, filterNames: string[]): string {
 
 /** `offline`: the server did not answer at all, which is not the same as refusing the search. */
 export function errorHtml(error: Error, offline: boolean): string {
+  // Not signed in or not allowed: the shared block says it in Vietnamese and where to go.
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    return errorState('Không thể tìm kiếm', error, { retry: true });
+  }
   const title = offline ? 'Không kết nối được máy chủ' : 'Không thể tìm kiếm';
   const description = offline ? `API ở ${apiBase()} không phản hồi. Câu hỏi của bạn vẫn còn trong ô tìm kiếm.` : error.message;
   return `<div class="ds-alert ds-alert--error" role="alert">

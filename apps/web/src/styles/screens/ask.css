@@ -117,7 +117,7 @@
 .ask-cite {
   flex: 0 0 auto; min-inline-size: 18px; padding-inline: 4px; block-size: 18px; box-sizing: border-box;
   border-radius: var(--radius-pill); display: grid; place-items: center;
-  font: var(--font-caption-2-emphasized); background-color: rgba(var(--keyColor-rgb), 0.12); color: var(--keyColor);
+  font: var(--font-caption-2-emphasized); background-color: rgba(var(--keyColor-rgb), 0.12); color: var(--keyColor-text, var(--keyColor));
 }
 .ask .relevance-bars { display: inline-flex; align-items: flex-end; gap: 2px; block-size: 12px; flex: 0 0 auto; }
 .ask-bar-step { inline-size: 3px; border-radius: 2px; background-color: var(--systemQuaternary); }
@@ -156,7 +156,7 @@
 .ask-drawer__section { --ds-gap: 8px; }
 .ask-drawer__section .ml-section-label { padding: 0; }
 .ask-drawer button.ds-chip { border: none; cursor: pointer; }
-.ask-drawer button.ds-chip:hover { color: var(--keyColor); background-color: rgba(var(--keyColor-rgb), 0.12); }
+.ask-drawer button.ds-chip:hover { color: var(--keyColor-text, var(--keyColor)); background-color: rgba(var(--keyColor-rgb), 0.12); }
 .ask-adjacent {
   display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;
   padding: 12px 14px; border-radius: var(--radius-medium); background-color: var(--systemQuinary);
@@ -167,7 +167,7 @@
   font: var(--font-callout); line-height: 1.55; color: var(--systemSecondary); overflow-wrap: anywhere;
 }
 .ask-adjacent.is-expanded p { display: block; white-space: pre-wrap; }
-.ask-adjacent__more { align-self: flex-start; padding: 0; font: var(--font-callout-emphasized); color: var(--keyColor); }
+.ask-adjacent__more { align-self: flex-start; padding: 0; font: var(--font-callout-emphasized); color: var(--keyColor-text, var(--keyColor)); }
 
 @media (max-width: 1179.98px) {
   .ask-backdrop:not([hidden]) { display: block; position: fixed; inset: 0; z-index: 30; background-color: var(--modalScrimColor); }

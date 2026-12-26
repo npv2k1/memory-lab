@@ -1,15 +1,16 @@
 /** Ký ức: write a memory, read the timeline of one bank, filter it, delete from it. */
-import { apiFetch, jsonBody } from '../core/api';
+import { ApiError, apiFetch, jsonBody, onIdentityChange } from '../core/api';
 import { $, $input, $select, delegate, esc } from '../core/dom';
 import { splitTags } from '../core/format';
-import { links, navigate, type Route } from '../core/router';
+import { currentRoute, links, navigate, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { getSpace, isDevMode, refreshSummary } from '../core/store';
 import { confirmDialog, promptDialog } from '../ui/dialog';
 import { icon } from '../ui/icons';
 import { openMenu } from '../ui/menu';
 import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
-import { connectionKey, memoryHref, type MemoryRecord } from './askData';
+import { memoryHref, type MemoryRecord } from './askData';
 import { shorten } from './askText';
 import { canEdit, DEFAULT_BANK, loadBanks, openBankMenu, type Banks } from './memoryBanks';
 import { entityKey, markClipped, timelineHtml } from './memoryView';
@@ -28,8 +29,8 @@ let seq = 0; // a newer load makes older answers stale
 let bankId = DEFAULT_BANK;
 let banks: Banks | null = null;
 let records: MemoryRecord[] = [];
-let shown = ''; // connection and bank of `records`
-let loadError = '';
+let shown = ''; // bank of `records`; '' after the identity changed
+let loadError: Error | null = null;
 const active: Record<FilterKey, Option | null> = { session: null, tag: null, entity: null };
 const expanded = new Set<string>();
 
@@ -42,6 +43,9 @@ function matches(record: MemoryRecord, needle: string): boolean {
   const text = `${record.content} ${record.session_id} ${record.tags.join(' ')} ${record.entities.map((e) => e.name).join(' ')}`;
   return text.toLowerCase().includes(needle);
 }
+
+/** Not signed in or not allowed: nothing of the bank may be shown or changed. */
+const denied = () => loadError instanceof ApiError && (loadError.status === 401 || loadError.status === 403);
 
 const hasFilter = () => Boolean($input('mem-filter-q').value.trim() || active.session || active.tag || active.entity);
 
@@ -85,8 +89,9 @@ function renderPills(): void {
 /** What the composer and the header say about the current bank and choices. */
 function renderChrome(): void {
   const editable = canEdit(banks, bankId);
-  $('memory-form').hidden = banks !== null && !editable;
-  $('mem-readonly').hidden = banks === null || editable;
+  $('memory-form').hidden = denied() || (banks !== null && !editable);
+  $('mem-readonly').hidden = denied() || banks === null || editable;
+  $<HTMLButtonElement>('mem-bank').disabled = banks === null;
   $('mem-bank-label').textContent = `Bank: ${shorten(bankId, 24)}`;
   $('mem-bank').title = `Bank: ${bankId}`;
   const session = $input('mem-opt-session').value.trim() || 'default';
@@ -96,14 +101,14 @@ function renderChrome(): void {
 }
 
 // ---------- Loading ----------
-async function load(): Promise<void> {
+/** False when a newer load took over. */
+async function load(): Promise<boolean> {
   const current = ++seq;
-  const target = `${connectionKey()}|${bankId}`;
-  if (target !== shown) {
-    shown = target;
+  if (bankId !== shown) {
+    shown = bankId;
     records = [];
     banks = null;
-    loadError = '';
+    loadError = null;
     expanded.clear();
     $('memory-timeline').innerHTML = skeleton(3);
     renderChrome();
@@ -114,16 +119,34 @@ async function load(): Promise<void> {
     const list = loadedBanks.memory.includes(bankId)
       ? await apiFetch<MemoryRecord[]>(`/memory/records?limit=${LIMIT}&bank_id=${encodeURIComponent(bankId)}`)
       : [];
-    if (current !== seq) return;
+    if (current !== seq) return false;
     banks = loadedBanks;
     records = list;
-    loadError = '';
+    loadError = null;
   } catch (err) {
-    if (current !== seq) return;
-    loadError = (err as Error).message;
+    if (current !== seq) return false;
+    loadError = err as Error;
+    if (denied()) {
+      records = [];
+      banks = null;
+    }
   }
   renderChrome();
   renderTimeline();
+  return true;
+}
+
+function forgetData(): void {
+  seq++;
+  shown = '';
+  records = [];
+  banks = null;
+  loadError = null;
+  expanded.clear();
+  for (const key of Object.keys(active) as FilterKey[]) active[key] = null;
+  $('memory-timeline').textContent = '';
+  // Changed from another tab while this screen is open: load it again.
+  if (!$('screen-memory').hidden) show(currentRoute());
 }
 
 function selectBank(id: string): void {
@@ -259,6 +282,7 @@ function openSessionMenu(): void {
 }
 
 export function init() {
+  onIdentityChange(forgetData);
   $('memory-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
     save();
@@ -291,7 +315,7 @@ export function init() {
 
   const timeline = $('memory-timeline');
   delegate(timeline, 'click', '[data-retry]', () => {
-    loadError = '';
+    loadError = null;
     timeline.innerHTML = skeleton(3);
     load();
   });
@@ -316,7 +340,7 @@ export function show(route: Route) {
   $('mem-opt-strategy-wrap').hidden = !isDevMode();
   renderChrome();
   renderPills();
-  load();
+  load().then((current) => current && restoreScroll());
 }
 
 export function hide() {

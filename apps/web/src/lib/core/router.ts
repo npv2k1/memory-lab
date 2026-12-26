@@ -1,4 +1,5 @@
 /** Hash router: the address is the only record of which screen is open. */
+import { enterEntry, startScroll } from './scroll';
 
 export type ScreenName =
   | 'ask' | 'drive' | 'filePreview' | 'index' | 'docDetail' | 'explore' | 'memory' | 'trash' | 'settings'
@@ -84,6 +85,7 @@ export function currentRoute(): Route {
 function dispatch(): void {
   const route = parseRoute(location.hash);
   if (!route) return navigate(links.ask(), { replace: true });
+  enterEntry();
   onRoute(route);
 }
 
@@ -92,12 +94,17 @@ function dispatch(): void {
  * `replace` keeps the history entry (filters, redirects).
  */
 export function navigate(href: string, { replace = false } = {}): void {
-  if (href !== location.hash) history[replace ? 'replaceState' : 'pushState'](null, '', href);
+  if (href !== location.hash) {
+    // A replaced entry is still the same entry: keep its state (scroll mark, selection).
+    if (replace) history.replaceState(history.state, '', href);
+    else history.pushState(null, '', href);
+  }
   dispatch();
 }
 
 export function startRouter(handler: (route: Route) => void): void {
   onRoute = handler;
+  startScroll();
   // Fires for <a href="#/..."> clicks and for back/forward; navigate() does not trigger it.
   window.addEventListener('hashchange', dispatch);
   if (!location.hash) history.replaceState(null, '', links.ask());

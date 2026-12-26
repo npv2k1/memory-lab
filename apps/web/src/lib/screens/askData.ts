@@ -1,5 +1,5 @@
 /** What the Hỏi screen reads from the API: the search described by the address, and the lists around it. */
-import { apiBase, apiFetch, getConnection } from '../core/api';
+import { apiBase, apiFetch, getConnection, onIdentityChange } from '../core/api';
 import { links, type Route } from '../core/router';
 import { driveApi, type DocumentRecord, type DriveSettings, type Space, type Summary } from '../core/types';
 
@@ -109,7 +109,7 @@ export function search(query: Query, extra: Record<string, string>, signal: Abor
 // ---------- The lists around the search box ----------
 
 /** `error` is set when that part could not be loaded; its value is then empty. */
-export type Loaded<T> = { value: T; error: string };
+export type Loaded<T> = { value: T; error: Error | null };
 
 export type Catalog = {
   docs: Loaded<DocumentRecord[]>;
@@ -118,18 +118,32 @@ export type Catalog = {
   entities: string[];
   summary: Summary | null;
   role: DriveSettings['my_role'] | null;
+  identity: string; // whose lists these are, see identityKey()
 };
 
-/** Changes with the server or the tenant, so cached lists are never shown for another one. */
-export function connectionKey(): string {
-  return `${apiBase()}|${getConnection().tenant}`;
+let identity: Promise<string> | null = null;
+onIdentityChange(() => (identity = null));
+
+/** Server, tenant and principal: what belongs to one of them is never shown to another. '' while unknown. */
+export function identityKey(): Promise<string> {
+  if (!identity) {
+    const connection = `${apiBase()}|${getConnection().tenant}`;
+    identity = driveApi.settings().then(
+      (settings) => `${connection}|${settings.me.principal}`,
+      () => {
+        identity = null; // ask again next time
+        return '';
+      },
+    );
+  }
+  return identity;
 }
 
 async function attempt<T>(promise: Promise<T>, fallback: T): Promise<Loaded<T>> {
   try {
-    return { value: await promise, error: '' };
+    return { value: await promise, error: null };
   } catch (err) {
-    return { value: fallback, error: (err as Error).message };
+    return { value: fallback, error: err as Error };
   }
 }
 
@@ -158,7 +172,8 @@ async function loadEntities(): Promise<string[]> {
 }
 
 export async function loadCatalog(): Promise<Catalog> {
-  const [docs, memories, spaces, entities, summary, settings] = await Promise.all([
+  const [identity, docs, memories, spaces, entities, summary, settings] = await Promise.all([
+    identityKey(),
     attempt(loadDocuments(), []),
     attempt(loadMemories(), []),
     attempt(driveApi.spaces(), []),
@@ -167,6 +182,7 @@ export async function loadCatalog(): Promise<Catalog> {
     attempt<DriveSettings | null>(driveApi.settings(), null),
   ]);
   return {
+    identity,
     docs,
     memories,
     spaces: spaces.value,

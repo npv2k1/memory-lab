@@ -21,9 +21,59 @@ export function getConnection(): Connection {
 }
 
 export function setConnection(next: Connection): void {
+  const before = JSON.stringify(getConnection());
   localStorage.setItem(ENDPOINT_KEY, next.endpoint.trim() || '/api');
   localStorage.setItem(TENANT_KEY, next.tenant.trim());
   apiKey = next.apiKey.trim();
+  if (JSON.stringify(getConnection()) !== before) identityChanged();
+}
+
+const identityListeners = new Set<() => void>();
+const identityChanged = () => identityListeners.forEach((listener) => listener());
+
+/** `fn` runs when the endpoint, tenant or key changes: drop everything loaded for the previous identity. */
+export function onIdentityChange(fn: () => void): () => void {
+  identityListeners.add(fn);
+  return () => identityListeners.delete(fn);
+}
+
+// Endpoint and tenant are shared by every tab, so a change in another one changes who this one is.
+globalThis.window?.addEventListener('storage', (ev) => {
+  if (ev.key === ENDPOINT_KEY || ev.key === TENANT_KEY) identityChanged();
+});
+
+// ---------- Reachability ----------
+let reachable = true;
+const connectionListeners = new Set<(ok: boolean) => void>();
+
+function setReachable(ok: boolean): void {
+  if (ok === reachable) return;
+  reachable = ok;
+  connectionListeners.forEach((listener) => listener(ok));
+}
+
+/** Told each time the server stops or starts answering. */
+export function onConnectionChange(fn: (ok: boolean) => void): () => void {
+  connectionListeners.add(fn);
+  return () => connectionListeners.delete(fn);
+}
+
+/** Ask /health and record the answer. */
+export async function probeHealth(): Promise<boolean> {
+  let ok = false;
+  try {
+    ok = (await fetch(`${apiBase()}/health`, { headers: authHeaders(), signal: AbortSignal.timeout(8000) })).ok;
+  } catch {
+    // no answer
+  }
+  setReachable(ok);
+  return ok;
+}
+
+/** A proxy answers 5xx for a server that is down, and so does a server with a bug: /health tells them apart. */
+function noteStatus(status: number): void {
+  if (status >= 500) probeHealth();
+  else if (status < 400) setReachable(true);
 }
 
 export function apiBase(): string {
@@ -64,8 +114,10 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
     res = await fetch(url, { ...init, headers: { ...authHeaders(), ...(init?.headers as Record<string, string> | undefined) } });
   } catch (err) {
     if ((err as Error).name === 'AbortError') throw err;
+    setReachable(false);
     throw new ApiError(0, 'Không kết nối được máy chủ');
   }
+  noteStatus(res.status);
   if (!res.ok) throw new ApiError(res.status, errorDetail(await res.text(), res.status));
   return res;
 }
@@ -92,6 +144,7 @@ export function uploadFile<T = any>(path: string, file: File, { onProgress, sign
     for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
     if (onProgress) xhr.upload.onprogress = (ev) => ev.lengthComputable && onProgress(ev.loaded, ev.total);
     xhr.onload = () => {
+      noteStatus(xhr.status);
       if (xhr.status < 200 || xhr.status >= 300) return reject(new ApiError(xhr.status, errorDetail(xhr.responseText, xhr.status)));
       try {
         resolve(JSON.parse(xhr.responseText));
@@ -99,7 +152,10 @@ export function uploadFile<T = any>(path: string, file: File, { onProgress, sign
         reject(new ApiError(xhr.status, 'Máy chủ trả về dữ liệu không đọc được'));
       }
     };
-    xhr.onerror = () => reject(new ApiError(0, 'Không kết nối được máy chủ'));
+    xhr.onerror = () => {
+      setReachable(false);
+      reject(new ApiError(0, 'Không kết nối được máy chủ'));
+    };
     xhr.onabort = () => reject(aborted());
     signal?.addEventListener('abort', () => xhr.abort(), { once: true });
     const form = new FormData();

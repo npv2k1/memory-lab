@@ -5,30 +5,33 @@ import { links } from '../core/router';
 import { fileTile } from '../ui/fileTile';
 import { icon, type IconName } from '../ui/icons';
 import { errorState, skeleton } from '../ui/states';
-import { connectionKey, memoryHref, type Catalog } from './askData';
+import { memoryHref, type Catalog } from './askData';
 import { isWebAddress, memoryTime } from './askText';
 import type { DocumentRecord } from '../core/types';
 
 // ---------- Recent questions (this browser only) ----------
 const MAX_RECENT = 6;
-const recentKey = () => `mlab_recent_questions:${connectionKey()}`;
+const recentKey = (identity: string) => `mlab_recent_questions:${identity}`;
 
-export function recentQuestions(): string[] {
+/** `identity` is identityKey(): while it is unknown ('') nothing is read or written. */
+export function recentQuestions(identity: string): string[] {
+  if (!identity) return [];
   try {
-    const list = JSON.parse(localStorage.getItem(recentKey()) ?? '[]');
+    const list = JSON.parse(localStorage.getItem(recentKey(identity)) ?? '[]');
     return Array.isArray(list) ? list.filter((q) => typeof q === 'string') : [];
   } catch {
     return []; // a damaged entry is not worth an error: it is rewritten on the next search
   }
 }
 
-export function rememberQuestion(q: string): void {
-  const next = [q, ...recentQuestions().filter((other) => other !== q)].slice(0, MAX_RECENT);
-  localStorage.setItem(recentKey(), JSON.stringify(next));
+export function rememberQuestion(identity: string, q: string): void {
+  if (!identity) return;
+  const next = [q, ...recentQuestions(identity).filter((other) => other !== q)].slice(0, MAX_RECENT);
+  localStorage.setItem(recentKey(identity), JSON.stringify(next));
 }
 
-export function forgetQuestions(): void {
-  localStorage.removeItem(recentKey());
+export function forgetQuestions(identity: string): void {
+  localStorage.removeItem(recentKey(identity));
 }
 
 // ---------- Columns ----------
@@ -96,7 +99,7 @@ export function renderHome(catalog: Catalog | null): void {
     chipRow('Gợi ý từ kho', catalog?.entities ?? []) +
     chipRow(
       'Đã hỏi gần đây',
-      recentQuestions(),
+      recentQuestions(catalog?.identity ?? ''),
       '<button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-forget>Xoá lịch sử</button>',
     );
 }

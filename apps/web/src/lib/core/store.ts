@@ -1,5 +1,5 @@
-/** State shared between screens: current space, sidebar counts, developer mode. */
-import { ApiError, apiFetch } from './api';
+/** State shared between screens: current space, counts of the whole store, developer mode. */
+import { ApiError, apiFetch, getConnection, onConnectionChange, onIdentityChange } from './api';
 import { driveApi, type Summary } from './types';
 
 const SPACE_KEY = 'mlab_space';
@@ -25,7 +25,6 @@ export function setSpace(bankId: string | null): void {
   if (bankId) localStorage.setItem(SPACE_KEY, bankId);
   else localStorage.removeItem(SPACE_KEY);
   emit();
-  refreshSummary();
 }
 
 export function isDevMode(): boolean {
@@ -43,7 +42,7 @@ let hasSummaryEndpoint = true;
 let pending: Promise<void> | null = null;
 let stale = false;
 
-/** Counts of the current space. Fields the server cannot tell are absent; null until loaded or after an error. */
+/** Counts over ALL spaces, whatever space is selected. Fields the server cannot tell are absent; null until loaded or after an error. */
 export function getSummary(): Partial<Summary> | null {
   return summary;
 }
@@ -56,7 +55,7 @@ export function getSummaryError(): string {
 async function fetchSummary(): Promise<Partial<Summary>> {
   if (hasSummaryEndpoint) {
     try {
-      return await driveApi.summary(getSpace() ?? undefined);
+      return await driveApi.summary();
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 404)) throw err;
       hasSummaryEndpoint = false;
@@ -82,10 +81,14 @@ export function refreshSummary(): Promise<void> {
   pending = (async () => {
     do {
       stale = false;
+      const asked = identity;
       try {
-        summary = await fetchSummary();
+        const next = await fetchSummary();
+        if (asked !== identity) continue; // counts of someone else
+        summary = next;
         summaryError = '';
       } catch (err) {
+        if (asked !== identity) continue;
         summary = null;
         summaryError = (err as Error).message;
       }
@@ -95,3 +98,23 @@ export function refreshSummary(): Promise<void> {
   })();
   return pending;
 }
+
+// A space id belongs to one server and tenant.
+const server = () => `${getConnection().endpoint}|${getConnection().tenant}`;
+let selectedOn = typeof window === 'undefined' ? '' : server();
+let identity = 0;
+
+onIdentityChange(() => {
+  identity++;
+  summary = null;
+  summaryError = '';
+  hasSummaryEndpoint = true;
+  if (server() !== selectedOn) localStorage.removeItem(SPACE_KEY);
+  selectedOn = server();
+  emit();
+  refreshSummary();
+});
+
+onConnectionChange((ok) => {
+  if (ok && summaryError) refreshSummary();
+});

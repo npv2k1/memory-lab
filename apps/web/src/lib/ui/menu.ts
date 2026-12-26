@@ -1,4 +1,7 @@
-/** Drop-down menu anchored to a button: arrow keys, Home/End, Esc, outside click; flips to stay on screen. */
+/**
+ * Drop-down menu anchored to a button: arrow keys, Home/End, Esc, outside click; flips to stay on screen.
+ * Follows its anchor on scroll and resize, and closes once the anchor is gone or out of the viewport.
+ */
 
 export type MenuItem =
   | 'divider'
@@ -69,9 +72,24 @@ export function openMenu(anchor: HTMLElement, items: MenuItem[]): () => void {
     const target = ev.target as Node;
     if (!panel.contains(target) && !anchor.contains(target)) close(false);
   };
-  const onMove = (ev: Event) => {
-    if (!panel.contains(ev.target as Node)) close(false);
+  // Below the anchor, right edges aligned; above it when there is no room below.
+  const place = () => {
+    const at = anchor.getBoundingClientRect();
+    const { offsetWidth: width, offsetHeight: height } = panel;
+    const fitsBelow = at.bottom + 6 + height <= window.innerHeight - 8;
+    const top = fitsBelow || at.top - 6 - height < 8 ? at.bottom + 6 : at.top - 6 - height;
+    const left = at.right - width >= 8 ? at.right - width : at.left;
+    panel.style.top = `${Math.max(8, Math.min(top, window.innerHeight - 8 - height))}px`;
+    panel.style.left = `${Math.max(8, Math.min(left, window.innerWidth - 8 - width))}px`;
   };
+  const onMove = (ev: Event) => {
+    if (ev.target instanceof Node && panel.contains(ev.target)) return; // the menu scrolling itself; resize targets window
+    const at = anchor.getBoundingClientRect();
+    const seen = at.height > 0 && at.bottom > 0 && at.right > 0 && at.top < window.innerHeight && at.left < window.innerWidth;
+    if (anchor.isConnected && seen) place();
+    else close(false);
+  };
+  const onRoute = () => close(false);
 
   function close(refocus: boolean) {
     if (!panel.isConnected) return;
@@ -80,7 +98,7 @@ export function openMenu(anchor: HTMLElement, items: MenuItem[]): () => void {
     document.removeEventListener('pointerdown', onPointer, true);
     window.removeEventListener('resize', onMove);
     window.removeEventListener('scroll', onMove, true);
-    window.removeEventListener('hashchange', onMove);
+    window.removeEventListener('hashchange', onRoute);
     closeOpen = null;
     openAnchor = null;
     if (refocus && anchor.isConnected) anchor.focus();
@@ -92,19 +110,12 @@ export function openMenu(anchor: HTMLElement, items: MenuItem[]): () => void {
   anchor.setAttribute('aria-haspopup', 'menu');
   anchor.setAttribute('aria-expanded', 'true');
 
-  // Below the anchor, right edges aligned; above it when there is no room below.
-  const at = anchor.getBoundingClientRect();
-  const { offsetWidth: width, offsetHeight: height } = panel;
-  const fitsBelow = at.bottom + 6 + height <= window.innerHeight - 8;
-  const top = fitsBelow || at.top - 6 - height < 8 ? at.bottom + 6 : at.top - 6 - height;
-  const left = at.right - width >= 8 ? at.right - width : at.left;
-  panel.style.top = `${Math.max(8, Math.min(top, window.innerHeight - 8 - height))}px`;
-  panel.style.left = `${Math.max(8, Math.min(left, window.innerWidth - 8 - width))}px`;
+  place();
 
   document.addEventListener('pointerdown', onPointer, true);
   window.addEventListener('resize', onMove);
   window.addEventListener('scroll', onMove, true);
-  window.addEventListener('hashchange', onMove);
+  window.addEventListener('hashchange', onRoute);
   closeOpen = () => close(false);
   openAnchor = anchor;
   focusAt(0);

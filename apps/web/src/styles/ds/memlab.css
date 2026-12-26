@@ -75,7 +75,7 @@
 .ml-nav-group { display: flex; flex-direction: column; gap: 6px; }
 .ml-nav-group .ds-nav-list { list-style: none; margin: 0; padding: 0; }
 .ml-count { margin-inline-start: auto; font: var(--font-subhead); color: var(--systemSecondary); }
-.ml-nav-item[aria-current="page"] .ml-count { color: var(--keyColor); }
+.ml-nav-item[aria-current="page"] .ml-count { color: var(--keyColor-text); }
 
 .ml-conn {
   margin-top: auto;
@@ -129,13 +129,15 @@ a.ml-row:hover, a.ds-btn:hover { text-decoration: none; }
   box-shadow: inset 0 0 0 0.5px var(--systemQuaternary);
 }
 .ml-filetile--md { width: 36px; height: 36px; border-radius: var(--radius-medium); }
-.ml-tone-red { color: var(--systemRed); }
-.ml-tone-teal { color: var(--systemTeal); }
-.ml-tone-indigo { color: var(--systemIndigo); }
-.ml-tone-pink { color: var(--systemPink); }
-.ml-tone-green { color: var(--systemGreen); }
-.ml-tone-brown { color: var(--systemBrown); }
-.ml-tone-purple { color: var(--systemPurple); }
+/* Small letters on a pale tile: the hue mixed towards the text colour of the theme. */
+.ml-tone-red { --tone: var(--systemRed); }
+.ml-tone-teal { --tone: var(--systemTeal); }
+.ml-tone-indigo { --tone: var(--systemIndigo); }
+.ml-tone-pink { --tone: var(--systemPink); }
+.ml-tone-green { --tone: var(--systemGreen); }
+.ml-tone-brown { --tone: var(--systemBrown); }
+.ml-tone-purple { --tone: var(--systemPurple); }
+[class*="ml-tone-"] { color: color-mix(in srgb, var(--tone) 50%, var(--systemPrimary-vibrant)); }
 
 .ml-section-label {
   font: var(--font-footnote-emphasized);
@@ -186,7 +188,7 @@ a.ml-row:hover, a.ds-btn:hover { text-decoration: none; }
 .ml-pipeline__meta { font: var(--font-callout); color: var(--systemSecondary); }
 .ml-pipeline__step[aria-current="step"] { background-color: rgba(var(--keyColor-rgb), 0.08); }
 .ml-pipeline__step[aria-current="step"] .ml-pipeline__dot { background-color: var(--keyColor); color: var(--systemPrimary-onDark); }
-.ml-pipeline__step[aria-current="step"] .ml-pipeline__title { color: var(--keyColor); }
+.ml-pipeline__step[aria-current="step"] .ml-pipeline__title { color: var(--keyColor-text); }
 
 /* Drive: drawn thumbnails and the preview page */
 .ml-thumb {
@@ -253,6 +255,33 @@ a.ml-row:hover, a.ds-btn:hover { text-decoration: none; }
 .ds-menu__panel[popover] .ds-menu__item:hover:not(:disabled) { text-decoration: none; }
 
 .ml-dialog__form { display: flex; flex-direction: column; gap: 12px; }
+
+/* ---------- Text contrast ---------- */
+/* The kit paints small text in fill colours, which fail WCAG AA. `:root` outranks the screen sheets,
+   which load after this one. */
+a, .ds-btn--secondary, .ds-badge--blue,
+:root .ds-fg-key, :root .ds-tabs__tab[aria-selected="true"], :root .ds-breadcrumb__link:hover,
+:root .ds-alert-dialog__btn,
+:root .dd-key, :root .dd-row[aria-current="true"],
+:root .ml-drive__name:hover .ds-text-body-em,
+:root .fp-bar__version:not(:disabled):hover,
+:root .fp-thumb[aria-current="page"] .fp-thumb__num,
+:root .idx-tile, :root .ml-tone-key { color: var(--keyColor-text); }
+
+.ds-badge--green, :root .ds-fg-green { color: var(--systemGreen-text); }
+.ds-badge--orange, :root .ds-fg-orange { color: var(--systemOrange-text); }
+.ds-badge--purple, :root .ds-fg-purple { color: var(--systemPurple-text); }
+.ds-badge--red, .ds-field__error, .ds-menu__item--destructive, .ds-cell--destructive .ds-cell__label,
+:root .ds-fg-red, :root .ds-alert-dialog__btn--destructive,
+:root .dd-danger, :root .fp-danger, :root .idx-danger, :root .idx-web__error,
+:root .fp-page__error, :root .fp-media__error { color: var(--systemRed-text); }
+:root[data-theme="dark"] .fp-k { color: var(--systemPurple-text); }
+
+:root .ds-nav-section, :root .ds-fg-tertiary, :root .ds-descriptions__dt, :root .ds-timeline__time { color: var(--systemSecondary); }
+.ml-side-search .ds-kbd { color: color-mix(in srgb, var(--systemPrimary) 75%, transparent); }
+
+:root[data-theme] .ds-btn.ds-btn--destructive { background-color: var(--destructiveBG); color: #fff; }
+:root[data-theme] .ds-btn.ds-btn--destructive:hover:not(:disabled) { filter: brightness(0.88); }
 
 /* ---------- Small screens ---------- */
 @media (max-width: 719.98px) {

@@ -92,7 +92,8 @@ function citation(item: Item): string {
   return `“${hit.chunk.text.trim()}”\n— ${where.join(', ')}\n${location.origin}${location.pathname}${previewHref(hit)}`;
 }
 
-export function mountDrawer(onClose: (key: string) => void) {
+/** `onDismiss` is only for the user closing the drawer; `onClose` also follows close() by the screen. */
+export function mountDrawer(onClose: (key: string) => void, onDismiss: (key: string) => void) {
   const drawer = $('reading-drawer');
   const narrow = window.matchMedia(NARROW);
   let item: Item | null = null;
@@ -136,8 +137,14 @@ export function mountDrawer(onClose: (key: string) => void) {
     onClose(key);
   }
 
-  $('btn-close-drawer').addEventListener('click', close);
-  $('drawer-backdrop').addEventListener('click', close);
+  function dismiss() {
+    if (!item) return;
+    onDismiss(item.key);
+    close();
+  }
+
+  $('btn-close-drawer').addEventListener('click', dismiss);
+  $('drawer-backdrop').addEventListener('click', dismiss);
   $('btn-copy-cite').addEventListener('click', async () => {
     if (!item) return;
     try {
@@ -158,6 +165,7 @@ export function mountDrawer(onClose: (key: string) => void) {
   return {
     open,
     close,
+    dismiss,
     get isOpen() {
       return item !== null;
     },
