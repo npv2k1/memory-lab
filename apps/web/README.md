@@ -6,7 +6,8 @@
 - `pages/index.astro`: head, script đặt theme, import CSS theo thứ tự `app.css` → `ds/{bundle,tokens,memlab}.css` → `screens/*.css`, khung trang.
 - `components/Sidebar.astro`; mỗi màn: `components/screens/X.astro` + `lib/screens/x.ts` + `styles/screens/x.css`. Mỗi người chỉ sửa 3 tệp của màn mình.
 - `lib/app.ts` (khởi động, đổi màn), `lib/shell.ts` (sidebar, ⌘K, kết nối), `lib/runs.ts`, `lib/reprocess.ts`, `lib/core/`, `lib/ui/`.
-- `styles/app.css`: luật cũ cho màn chưa thiết kế lại; xoá phần của màn khi thay markup. Màu chỉ lấy từ token; màu chính nằm ở đầu `ds/tokens.css`.
+- `lib/preview/`: trình xem theo loại tệp của màn `#/tep/xem`.
+- `styles/app.css`: phần còn lại của stylesheet cũ (mặc định cho phần tử, class cũ còn trong markup). Không thêm luật mới; màu chỉ lấy từ token, màu chính nằm ở đầu `ds/tokens.css`.
 
 ## Màn hình
 - Module export `init()` (một lần, gắn sự kiện), `show(route)` (mỗi lần địa chỉ đổi, kể cả cùng màn), `hide()`.
