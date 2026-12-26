@@ -425,8 +425,7 @@ def test_read_only_places_take_nothing_in_and_let_nothing_out(app, world):
     other_folder = new_folder(app, app.other, "theirs")
     moving = app.patch(f"/drive/folders/{other_folder['id']}", json={"parent_id": locked["id"]}, headers=app.other)
     assert moving.status_code == 403
-    web = app.post("/drive/folders", json={"name": "Trang web", "bank_id": "default"}, headers=app.owner)
-    share(app, app.owner, "folders", ok(web, 201)["id"], READ_ONLY)
+    share(app, ADMIN, "spaces", "default", READ_ONLY)  # no web folder of their own can be made either
     result = mcp(app, app.other, "document_ingest_url", url="http://93.184.215.14/page")
     assert result["isError"] and "quyền" in result["content"][0]["text"]
 
@@ -660,7 +659,7 @@ def test_citations_are_the_callers_own(app):
 def test_a_broken_citation_store_never_breaks_search(app, tmp_path):
     doc = upload(app, app.owner, "a.md", b"Qdrant stores vectors")
     process(app, app.owner, doc)
-    path = app.pipeline.store.path("drive/citations.json")
+    path = app.pipeline.store.path("drive/citations.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{damaged")
     assert searched(app, app.owner, "Qdrant")

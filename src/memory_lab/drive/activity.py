@@ -6,6 +6,7 @@ are read from the versions and runs themselves. The API binds the audit writer t
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -20,8 +21,9 @@ if TYPE_CHECKING:  # the pipeline records changes, and the store imports the dri
 logger = logging.getLogger(__name__)
 
 AUDIT_PREFIX = "drive."
-CITATIONS_KEY = "drive/citations.json"
+CITATIONS_KEY = "drive/citations.jsonl"
 MAX_CITATIONS = 2000  # searches kept per tenant, all callers together
+COMPACT_BYTES = 8 * 1024 * 1024  # many passages per search: then fewer than MAX_CITATIONS are kept
 MAX_QUERY = 500
 
 Writer = Callable[[str, str, dict[str, Any]], None]  # (action, resource, metadata)
@@ -98,17 +100,28 @@ def history(
 
 
 # --- Citations: the searches of a user that returned passages of a file ---
+#
+# One JSON line per search, appended. The file is cut back only when it grows past COMPACT_BYTES, so a
+# search costs one small write.
 
 
-def _load(store: FileStore) -> list[dict[str, Any]]:
+def _lines(store: FileStore) -> list[bytes]:
     try:
-        entries = store.get(CITATIONS_KEY)
+        return store.path(CITATIONS_KEY).read_bytes().splitlines()
     except FileNotFoundError:
         return []
-    except ValueError:
-        logger.warning("drive_citations_damaged")
-        return []
-    return entries if isinstance(entries, list) else []
+
+
+def _compact(store: FileStore) -> None:
+    """Keep the newest searches: at most MAX_CITATIONS, and half of COMPACT_BYTES."""
+    kept: list[bytes] = []
+    size = 0
+    for line in reversed(_lines(store)[-MAX_CITATIONS:]):
+        size += len(line) + 1
+        if size > COMPACT_BYTES // 2 and kept:
+            break
+        kept.append(line)
+    store.write(CITATIONS_KEY, b"".join(line + b"\n" for line in reversed(kept)))
 
 
 def record_citations(store: FileStore, actor: str, query: str, hits: list[dict[str, Any]]) -> None:
@@ -116,9 +129,20 @@ def record_citations(store: FileStore, actor: str, query: str, hits: list[dict[s
     if not hits:
         return
     try:
+        entry = {"actor": actor, "query": query[:MAX_QUERY], "at": utc_now_iso(), "hits": hits}
+        line = json.dumps(entry, ensure_ascii=False).encode() + b"\n"
+        path = store.path(CITATIONS_KEY)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with store.lock("citations"):
-            entry = {"actor": actor, "query": query[:MAX_QUERY], "at": utc_now_iso(), "hits": hits}
-            store.put(CITATIONS_KEY, [*_load(store), entry][-MAX_CITATIONS:])
+            with path.open("a+b") as log:
+                end = log.seek(0, 2)
+                if end:
+                    log.seek(end - 1)
+                    if log.read(1) != b"\n":  # a write was cut off: do not glue this search onto it
+                        line = b"\n" + line
+                log.write(line)  # appends, wherever the position is
+            if end + len(line) > COMPACT_BYTES:
+                _compact(store)
     except Exception:
         logger.warning("drive_citations_write_failed", exc_info=True)
 
@@ -126,14 +150,21 @@ def record_citations(store: FileStore, actor: str, query: str, hits: list[dict[s
 def citations(store: FileStore, actor: str, identity: str) -> list[dict[str, Any]]:
     """The caller's own searches that returned passages of the file, newest first, each passage once."""
     found: dict[tuple[str, str], dict[str, Any]] = {}
-    for entry in _load(store):  # oldest first
-        if entry.get("actor") != actor:
+    wanted = identity.encode()
+    for line in _lines(store)[-MAX_CITATIONS:]:  # oldest first
+        if wanted not in line:
             continue
-        for hit in entry["hits"]:
-            if hit["document_id"] != identity:
+        try:
+            entry = json.loads(line)
+            if entry["actor"] != actor:
                 continue
-            key = (entry["query"], hit["chunk_id"])
-            found.pop(key, None)  # the newest search moves it to the end
-            fields = {name: hit[name] for name in ("chunk_id", "chunk_index", "heading")}
-            found[key] = {"query": entry["query"], **fields, "at": entry["at"]}
+            for hit in entry["hits"]:
+                if hit["document_id"] != identity:
+                    continue
+                key = (entry["query"], hit["chunk_id"])
+                found.pop(key, None)  # the newest search moves it to the end
+                fields = {name: hit[name] for name in ("chunk_id", "chunk_index", "heading")}
+                found[key] = {"query": entry["query"], **fields, "at": entry["at"]}
+        except (ValueError, KeyError, TypeError):  # a damaged line costs only that search
+            logger.warning("drive_citations_damaged")
     return list(found.values())[::-1]

@@ -52,6 +52,14 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
 
 MAX_ENTITY_WORDS = 5
 RUN_ID = re.compile(r"[0-9a-f]{64}")
+BULK_BATCH = 100  # documents locked at once in a bulk change; each lock is an open file
+
+Runs = dict[str, list[tuple[str, dict]]]  # document_id -> (run id, manifest)
+
+
+def _batches(identities: list[str]) -> list[list[str]]:
+    ordered = sorted(set(identities))
+    return [ordered[start:start + BULK_BATCH] for start in range(0, len(ordered), BULK_BATCH)]
 
 
 def _expired(doc: dict) -> bool:
@@ -587,6 +595,92 @@ class DocumentPipeline:
                 logger.exception("purge_failed", extra={"document_id": doc["id"]})
         return purged
 
+    # --- Bulk changes: one scan of the runs, one change per index ----------------------------
+
+    def _runs_by_document(self) -> Runs:
+        runs: Runs = {}
+        for path in self.store.path("runs").glob("*/manifest.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # being deleted, or damaged
+                continue
+            runs.setdefault(manifest.get("document_id"), []).append((path.parent.name, manifest))
+        return runs
+
+    def _namespaces(self, identities: list[str], runs: Runs) -> set[str]:
+        found = (
+            (manifest.get("config") or {}).get("embedding_namespace")
+            for identity in identities for _run_id, manifest in runs.get(identity, [])
+        )
+        return {self.namespace, *(namespace for namespace in found if namespace)}
+
+    def trash_files(
+        self,
+        identities: list[str],
+        also: Callable[[list[Document]], dict] | None = None,
+        *,
+        patience: float | None = None,
+        into: list[str] | None = None,
+    ) -> list[str]:
+        """Trash every version of several files; returns those that had something left to trash.
+
+        ``also`` returns other metadata of one file (from its versions) that is written together with
+        the trashed status, so a file that could not be trashed keeps what it had. The caller has
+        checked that these files may be changed. After an error the same call can be repeated; with
+        ``patience``, ``Busy`` is raised when a file stays in use that long. ``into`` collects the files
+        trashed, also those before an error.
+        """
+        runs = self._runs_by_document()
+        trashed_at = utc_now_iso()
+        purge_after = utc_iso(datetime.now(UTC) + timedelta(days=self.trash_days))
+        status = {"status": "trashed", "purge_after": purge_after, "trashed_at": trashed_at}
+        trashed: list[str] = [] if into is None else into
+        for batch in _batches(identities):
+            with self.store.lock_all(batch, patience=patience):
+                files = {identity: docs for identity in batch if (docs := self.store.versions(identity))}
+                live = [identity for identity, docs in files.items() if any(d.status != "trashed" for d in docs)]
+                if live:  # indexes first, metadata last
+                    namespaces = self._namespaces(live, runs)
+                    self._set_payload({"doc_status": "trashed"}, {"document_id": live}, namespaces)
+                try:
+                    for identity, docs in files.items():
+                        changes = also(docs) if also else {}
+                        for doc in docs:
+                            own = changes if doc.status == "trashed" else {**status, **changes}
+                            if own:
+                                self.store.save_document(doc.model_copy(update=own), keep_order=True)
+                        if identity in live:
+                            trashed.append(identity)
+                            activity.record("trashed", identity)
+                except Exception:
+                    self._index_as_stored([identity for identity in live if identity not in trashed])
+                    raise
+        return trashed
+
+    def _index_as_stored(self, identities: list[str]) -> None:
+        """Set the index status of every version back to what its metadata says."""
+        for identity in identities:
+            for doc in self.store.versions(identity):
+                self._set_index_status(doc, doc.status)
+
+    def purge_trashed(self, identities: list[str]) -> list[str]:
+        """Delete for good the trashed versions of several files; returns the files that had some.
+
+        The caller has checked that these files may be changed. After an error the same call can be repeated.
+        """
+        runs = self._runs_by_document()
+        purged: list[str] = []
+        for batch in _batches(identities):
+            with self.store.lock_all(batch):  # no restore in between
+                doomed = {}
+                for identity in batch:
+                    versions = [doc.version for doc in self.store.versions(identity) if doc.status == "trashed"]
+                    if versions:
+                        doomed[identity] = versions
+                self._erase(doomed, runs)
+                purged.extend(doomed)
+        return purged
+
     def delete_document(
         self, identity: str, version: str | None = None, *, only_expired: bool = False, only_trashed: bool = False
     ) -> dict:
@@ -613,61 +707,72 @@ class DocumentPipeline:
         if only_expired and not all(_expired(self.store.document(identity, v).model_dump()) for v in versions_to_delete):
             raise FileNotFoundError(f"Document is not due to be purged: {identity}")
 
-        deleted_runs: list[str] = []
-        namespaces = {self.namespace}
-        runs_root = self.store.path("runs")
-        if runs_root.exists():
-            for manifest_path in list(runs_root.glob("*/manifest.json")):
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if manifest.get("document_id") != identity:
-                    continue
-                if version and manifest.get("version") != version:
-                    continue
-                run_id = manifest.get("pipeline_run_id") or manifest_path.parent.name
-                ns = (manifest.get("config") or {}).get("embedding_namespace")
-                if ns:
-                    namespaces.add(ns)
-                try:
-                    self.delete_run(run_id)
-                    deleted_runs.append(run_id)
-                except FileNotFoundError:
-                    pass
-
-        # Ensure any orphaned index entries for this document/version are also removed
-        index_filter = {"document_id": identity}
-        if version:
-            index_filter["version"] = version
-        for ns in namespaces:
-            if hasattr(self.index, "delete_by_filter"):
-                try:
-                    self.index.delete_by_filter(index_filter, ns)
-                except Exception:
-                    logger.warning("qdrant_delete_document_failed", extra={"document_id": identity})
-            if hasattr(self.sparse_index, "delete_by_filter"):
-                try:
-                    self.sparse_index.delete_by_filter(index_filter, ns)
-                except Exception:
-                    logger.warning("bm25_delete_document_failed", extra={"document_id": identity})
-        self._delete_from_graph(**index_filter)
-
-        for ver in versions_to_delete:
-            try:
-                self.store.delete_version(self.store.document(identity, ver))
-            except FileNotFoundError:  # directory without metadata
-                shutil.rmtree(doc_root / ver, ignore_errors=True)
-        # Clean up empty parent document folder
-        if doc_root.exists() and not any(doc_root.iterdir()):
-            shutil.rmtree(doc_root, ignore_errors=True)
-
+        deleted_runs = self._erase({identity: versions_to_delete}, self._runs_by_document())
         return {
             "deleted": True,
             "document_id": identity,
             "deleted_versions": versions_to_delete,
             "deleted_runs": deleted_runs,
         }
+
+    def _erase(self, doomed: dict[str, list[str]], runs: Runs) -> list[str]:
+        """Remove these versions, their runs and index entries. The caller holds the document locks.
+
+        Metadata goes last: after an error the same versions are still there to be deleted again.
+        """
+        namespaces = self._namespaces(list(doomed), runs)
+        whole: list[str] = []
+        partial: dict[str, list[str]] = {}
+        deleted_runs: list[str] = []
+        documents: list[Document] = []
+        for identity, versions in doomed.items():
+            root = self.store.path(f"documents/{identity}")
+            everything = all(p.name in versions for p in root.iterdir() if p.is_dir())
+            if everything:
+                whole.append(identity)
+            else:
+                partial[identity] = versions
+            for version in versions:
+                try:
+                    documents.append(self.store.document(identity, version))
+                except FileNotFoundError:  # directory without metadata
+                    shutil.rmtree(root / version, ignore_errors=True)
+            for run_id, manifest in runs.get(identity, []):
+                run_dir = self.store.path(f"runs/{run_id}")
+                if not run_dir.exists() or not (everything or manifest.get("version") in versions):
+                    continue
+                self._delete_stored_run(manifest, run_id)
+                with self.store.lock(run_id):
+                    self._delete_from_graph(run_id=run_id)
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                deleted_runs.append(run_id)
+
+        # By document, so that orphaned index entries go too.
+        for namespace in namespaces:
+            if whole:
+                self._drop_from_index({"document_id": whole}, namespace)
+            for identity, versions in partial.items():
+                self._drop_from_index({"document_id": identity, "version": versions}, namespace)
+        for identity in whole:
+            self._delete_from_graph(document_id=identity)
+        for identity, versions in partial.items():
+            for version in versions:
+                self._delete_from_graph(document_id=identity, version=version)
+
+        self.store.delete_versions(documents)
+        for identity in doomed:  # empty parent folders
+            root = self.store.path(f"documents/{identity}")
+            if root.exists() and not any(root.iterdir()):
+                shutil.rmtree(root, ignore_errors=True)
+        return deleted_runs
+
+    def _drop_from_index(self, filters: dict, namespace: str) -> None:
+        for name, index in (("qdrant", self.index), ("bm25", self.sparse_index)):
+            if hasattr(index, "delete_by_filter"):
+                try:
+                    index.delete_by_filter(filters, namespace)
+                except Exception:
+                    logger.warning("%s_delete_document_failed", name, extra={"namespace": namespace})
 
     def latest_runs(self) -> LatestRuns:
         """One manifest scan of the active namespace: newest completed run per version, newest version per document.

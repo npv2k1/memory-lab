@@ -6,16 +6,17 @@ As in providers/og.py, the key only goes into the Authorization header and is ne
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from memory_lab.core.config import Settings
-from memory_lab.core.models import Document
+from memory_lab.core.models import AccessPolicy, Document
 from memory_lab.observability import action_log
 from memory_lab.storage.filesystem.mime import clean_filename
-from memory_lab.storage.filesystem.store import digest
+from memory_lab.storage.filesystem.store import FileStore, digest
 
 if TYPE_CHECKING:
     from memory_lab.enterprise.jobs import JobQueue
@@ -89,9 +90,29 @@ class TranscriptionClient:
             return text
 
 
+def _transcript_of(identity: str, version: str) -> str:
+    return digest(f"transcript:{identity}:{version}".encode())
+
+
 def transcript_id(source: Document) -> str:
     """One transcript per version of a recording, so repeating the work never makes a second file."""
-    return digest(f"transcript:{source.id}:{source.version}".encode())
+    return _transcript_of(source.id, source.version)
+
+
+def share_transcripts(store: FileStore, identity: str, policy: AccessPolicy | None) -> None:
+    """Give the transcripts of a recording its new policy, trashed ones included.
+
+    The caller holds ``store.lock(identity)``, as ``save_transcript`` does while it writes one.
+    """
+    versions = {doc.version for doc in store.versions(identity)}
+    # The job records also name the versions of the recording that have been purged since.
+    records = store.path("drive/transcripts").glob(f"{escape(identity)}-*.json")
+    versions.update(path.stem.removeprefix(f"{identity}-") for path in records)
+    for version in versions:
+        output = _transcript_of(identity, version)
+        with store.lock(output):
+            for doc in store.versions(output):
+                store.save_document(doc.model_copy(update={"access": policy}), keep_order=True)
 
 
 def _still_good(job: dict[str, Any], services: TenantServices, source: Document) -> bool:
@@ -119,20 +140,22 @@ def save_transcript(services: TenantServices, client: TranscriptionClient, ident
     """Transcribe a recording into a Markdown file next to it, shared the same way."""
     source = services.drive.resolve_file(identity, version)
     text = client.transcribe(services.store.raw_path(source), filename=source.filename, mime_type=source.mime_type)
-    # The provider takes minutes: the recording may have been moved, shared differently or trashed.
-    source = services.drive.resolve_file(identity, version)
-    title = f"Bản chép lời - {Path(source.filename).stem}"
-    output = transcript_id(source)
-    existing = services.store.versions(output)
-    doc = services.ingestion.ingest(
-        clean_filename(f"{title}.md"),
-        f"# {title}\n\n{text}\n".encode(),
-        output,
-        bank_id=source.bank_id,
-        tags=None if existing else [TRANSCRIPT_TAG],
-        # The recording's owner, so that owning it and owning its transcript go together.
-        created_by=min(services.store.versions(identity), key=lambda d: d.created_at or "").created_by,
-        folder_id=source.folder_id,
-        access=source.access,
-    )
-    return services.drive.revive(doc, source.folder_id) if doc.status == "trashed" else doc
+    # Held so that the recording's sharing cannot change between reading it and writing the transcript.
+    with services.store.lock(identity):
+        # The provider takes minutes: the recording may have been moved, shared differently or trashed.
+        source = services.drive.resolve_file(identity, version)
+        title = f"Bản chép lời - {Path(source.filename).stem}"
+        output = transcript_id(source)
+        existing = services.store.versions(output)
+        doc = services.ingestion.ingest(
+            clean_filename(f"{title}.md"),
+            f"# {title}\n\n{text}\n".encode(),
+            output,
+            bank_id=source.bank_id,
+            tags=None if existing else [TRANSCRIPT_TAG],
+            # The recording's owner, so that owning it and owning its transcript go together.
+            created_by=min(services.store.versions(identity), key=lambda d: d.created_at or "").created_by,
+            folder_id=source.folder_id,
+            access=source.access,
+        )
+        return services.drive.revive(doc, source.folder_id) if doc.status == "trashed" else doc

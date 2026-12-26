@@ -3,6 +3,7 @@ import io
 import json
 import tarfile
 import threading
+import time
 import zipfile
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,15 +12,18 @@ import httpx
 import pytest
 
 from memory_lab.core.models import AccessPolicy
+from memory_lab.drive import diff as diff_module
 from memory_lab.drive import preview as preview_module
 from memory_lab.drive import transcribe as transcribe_module
 from memory_lab.drive.archive import ArchiveError, iter_zip_files
 from memory_lab.drive.diff import diff_text
 from memory_lab.drive.preview import build_preview
-from memory_lab.drive.transcribe import TranscriptionClient, TranscriptionError
+from memory_lab.drive.transcribe import TranscriptionClient, TranscriptionError, save_transcript
 from memory_lab.observability import action_log
+from memory_lab.storage.blob import BlobStoreError
+from memory_lab.storage.filesystem.store import QuotaExceeded
 from tests.s3_fake import FakeS3
-from tests.test_drive import MP4, PNG, add_version, detail, make_app, new_folder, process, upload
+from tests.test_drive import ADMIN, MP4, PNG, add_version, detail, make_app, new_folder, process, upload
 
 
 def preview(tmp_path, filename, data, *, kind="other", mime="application/octet-stream", blocks=None):
@@ -355,6 +359,29 @@ def test_diff_edges():
     assert "skip" not in [r["type"] for r in rows]
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (lambda i: f"line {i % 100}", lambda i: f"line {i * 7 % 101}"),  # few distinct lines, all repeated
+        (lambda i: f"l{i}", lambda i: f"l{i}" if i % 2 else f"m{i}"),  # thousands of separate changes
+    ],
+    ids=["few-distinct", "alternating"],
+)
+def test_diff_gives_up_instead_of_running_for_seconds(old, new):
+    a, b = ("\n".join(["head", *(line(i) for i in range(8000)), "tail"]) for line in (old, new))
+    started = time.process_time()
+    result = diff_text(a, b)
+    assert time.process_time() - started < 3  # about half a second; it was up to ten
+    kinds = [r["type"] for r in result["rows"]]
+    assert result["truncated"] and "same" in kinds[:5] and "add" not in kinds[:4000]
+
+
+def test_diff_that_gives_up_below_the_row_cap_still_says_so(monkeypatch):
+    monkeypatch.setattr(diff_module, "MATCH_BUDGET", 0)
+    result = diff_text("a\nb\nc", "a\nx\nc")
+    assert result["truncated"] and [r["type"] for r in result["rows"]] == ["same", "del", "add", "same"]
+
+
 def test_diff_is_bounded_on_huge_inputs():
     old = "".join(f"{n % 7}\n" for n in range(200_000))
     new = "".join(f"{n % 5}\n" for n in range(1, 200_000))
@@ -532,6 +559,21 @@ def test_extract_stops_at_the_quota_and_the_upload_limit(tmp_path):
     assert "giới hạn" in skipped["big.txt"] and "hạn mức" in skipped["2.txt"] and "hạn mức" in skipped["3.txt"]
 
 
+@pytest.mark.parametrize(
+    ("error", "status"), [(QuotaExceeded("Tenant max_documents quota reached"), 429), (BlobStoreError("bucket is gone"), 503)]
+)
+def test_extract_that_fails_on_the_first_file_answers_with_that_error(app, monkeypatch, error, status):
+    archive = upload(app, "a.zip", make_zip([("empty.txt", ""), ("1.txt", "1"), ("2.txt", "2")]))
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(services(app).ingestion, "ingest", fail)
+    response = extract_file(app, archive)
+    assert response.status_code == status and str(error) in response.json()["detail"]
+    assert app.get("/drive/folders").json() == []
+
+
 def test_extract_of_a_restricted_archive_stays_restricted(app):
     archive = upload(app, "a.zip", make_zip([("a.txt", "alpha")]))
     doc = services(app).store.document(archive["id"], archive["version"])
@@ -645,6 +687,88 @@ def test_transcribe_writes_a_searchable_file_once(tmp_path, provider):
     assert start(app, audio)["id"] != job["id"]
     assert run_job(app)["result"]["document_id"] == output["id"]
     assert detail(app, output["id"])["version_count"] == 1
+
+
+class Speech:
+    """Stands in for the provider where the HTTP exchange is not what is tested."""
+
+    def __init__(self, text="bí mật hội đồng"):
+        self.text = text
+
+    def transcribe(self, path, **described):
+        return self.text
+
+
+def team_app(tmp_path):
+    """Two editors of one tenant."""
+    app = make_app(tmp_path, admin_bootstrap_key="s3cret", auth_mode="enterprise", embedded_worker="off")
+    for name in ("alice", "bob"):
+        key = app.post("/admin/api-keys", json={"name": name, "role": "editor"}, headers=ADMIN).json()
+        setattr(app, name, {"X-API-Key": key["api_key"]})
+    return app
+
+
+def transcribed(app, recording):
+    return save_transcript(services(app), Speech(), recording["id"], recording["version"])
+
+
+def set_sharing(app, identity, access):
+    response = app.put(f"/drive/files/{identity}/access", json={"access": access}, headers=app.alice)
+    assert response.status_code == 200, response.text
+
+
+def seen_by_bob(app, *files):
+    return [app.get(f"/drive/files/{f.id}", headers=app.bob).status_code == 200 for f in files]
+
+
+NOBODY = {"everyone": "none", "people": {}}
+
+
+def test_sharing_a_recording_shares_its_transcripts_the_same_way(tmp_path):
+    app = team_app(tmp_path)
+    recording = upload(app, "họp.mp4", MP4, headers=app.alice)
+    first = transcribed(app, recording)
+    newer = app.post(
+        f"/drive/files/{recording['id']}/versions", files={"file": ("họp.mp4", MP4 + b"more")}, headers=app.alice
+    ).json()
+    second = transcribed(app, newer)
+    assert seen_by_bob(app, first, second) == [True, True]
+    # A transcript in the trash and one whose version of the recording is gone are still its transcripts.
+    services(app).store.put(f"drive/transcripts/{recording['id']}-{recording['version']}.json", {"job_id": "x"})
+    app.delete(f"/documents/{recording['id']}", params={"version": recording["version"], "purge": True}, headers=app.alice)
+    app.delete(f"/documents/{second.id}", headers=app.alice)
+
+    set_sharing(app, recording["id"], NOBODY)
+    app.post(f"/documents/{second.id}/restore", headers=app.alice)
+    assert seen_by_bob(app, first, second) == [False, False]
+    source = app.get(f"/documents/{first.id}/versions/{first.version}/source", headers=app.bob)
+    assert source.status_code == 404
+    assert app.get(f"/drive/files/{first.id}", headers=app.alice).status_code == 200
+
+    set_sharing(app, recording["id"], None)
+    assert seen_by_bob(app, first, second) == [True, True]
+    app.delete(f"/documents/{recording['id']}", headers=app.alice)  # trashing leaves the transcripts alone
+    assert seen_by_bob(app, first, second) == [True, True]
+
+
+def test_sharing_cannot_change_while_a_transcript_is_being_written(tmp_path, monkeypatch):
+    app = team_app(tmp_path)
+    recording = upload(app, "a.mp4", MP4, headers=app.alice)
+    ingestion = services(app).ingestion
+    real = ingestion.ingest
+    restrict = threading.Thread(target=set_sharing, args=(app, recording["id"], NOBODY))
+    waited = []
+
+    def ingest_while_being_restricted(*args, **kwargs):
+        restrict.start()
+        restrict.join(0.5)
+        waited.append(restrict.is_alive())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion, "ingest", ingest_while_being_restricted)
+    transcript = transcribed(app, recording)
+    restrict.join(10)
+    assert waited == [True] and seen_by_bob(app, transcript) == [False]
 
 
 def test_transcribe_failure_is_on_the_job_and_can_be_retried(tmp_path, provider):

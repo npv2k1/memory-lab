@@ -151,10 +151,11 @@ def _store_entries(
     entries: Iterable[tuple[tuple[str, ...], IO[bytes]]],
     actor: str,
     skipped: list[dict[str, str]],
-) -> list[str]:
+) -> tuple[list[str], Exception | None]:
+    """(ids of the files stored, the quota or storage error that stopped the rest)."""
     file_ids: dict[str, None] = {}  # ordered, without repeats
     made: dict[tuple[str, ...], str] = {}
-    stopped = None
+    stopped, failure = None, None
     for parts, handle in entries:
         name = "/".join(parts)
         try:
@@ -168,9 +169,9 @@ def _store_entries(
             skipped.append({"name": name, "reason": str(exc)})
         except (QuotaExceeded, BlobStoreError) as exc:
             cause = "hết hạn mức" if isinstance(exc, QuotaExceeded) else "lỗi kho lưu trữ"
-            stopped = f"Đã dừng giải nén vì {cause}"
+            stopped, failure = f"Đã dừng giải nén vì {cause}", exc
             skipped.append({"name": name, "reason": f"{stopped}: {exc}"})
-    return list(file_ids)
+    return list(file_ids), failure
 
 
 def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: JobQueue) -> None:
@@ -219,12 +220,14 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         )
         first = next(entries, None)  # a file that is not a zip fails here, before a folder is made
         root = _extraction_folder(svc, archive, detail, ctx.actor)
-        file_ids = []
+        file_ids, failure = [], None
         if first:
             # One after the other: an entry's file is closed once the next one is asked for.
-            file_ids = _store_entries(svc, root, chain([first], entries), ctx.actor, skipped)
+            file_ids, failure = _store_entries(svc, root, chain([first], entries), ctx.actor, skipped)
         if not file_ids:  # for example the same archive extracted twice
             svc.drive.delete_folder(root.id)
+            if failure:  # nothing was stored because of it, so it is the answer
+                raise failure
             reason = skipped[0]["reason"] if skipped else "tệp nén rỗng"
             raise HTTPException(409, f"Không giải nén được tệp nào: {reason}")
         return {

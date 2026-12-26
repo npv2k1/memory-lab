@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from datetime import datetime, timedelta
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, BinaryIO
 
 from memory_lab.core.models import (
@@ -31,9 +32,10 @@ from memory_lab.storage.filesystem.mime import (
     file_kind,
     is_indexable,
 )
-from memory_lab.storage.filesystem.store import FileStore
+from memory_lab.storage.filesystem.store import Busy, FileStore
 
 DEFAULT_SPACE = "default"
+FILE_PATIENCE_S = 1.0  # a folder delete waits this long for a file, then lets go of the space
 Runs = tuple[dict | None, dict | None]  # newest run of a version, newest completed run
 
 
@@ -299,7 +301,12 @@ class DriveService:
     def update_file(self, identity: str, changes: dict[str, Any]) -> Document:
         """Rename, move or retag a file: every version, trashed ones included."""
         access.current(self.store).require_file(identity, edit=True)
-        with self.store.lock(identity):
+        # A move holds the space too, so the destination cannot be deleted or closed to the caller
+        # between the check and the write.
+        keys = [identity]
+        if "folder_id" in changes:
+            keys.append(f"drive_{self.resolve_file(identity).bank_id}")
+        with self.store.lock_all(keys):
             current = self.resolve_file(identity)
             update: dict[str, Any] = {}
             if changes.get("filename") is not None:
@@ -440,25 +447,35 @@ class DriveService:
 
     def delete_folder(self, folder_id: str) -> dict[str, Any]:
         """Trash every file inside, subfolders included, then delete the folders."""
-        with self.records.lock(self.folder(folder_id).bank_id):
-            view = self.view()
-            folders = view.folders
-            inside = subtree(folders, folder_id)
-            self._check_all_editable(view, inside)
-            self._keep_sharing(view, inside)
-            trashed = 0
-            for identity, docs in self.store.files().items():
-                active = [d for d in docs if d.status == "active"]
-                if active and active[-1].folder_id in inside:
-                    try:
-                        self.pipeline.trash_document(identity)
-                        trashed += 1
-                    except FileNotFoundError:  # purged meanwhile
-                        continue
-            # Deepest first: an interrupted delete leaves a whole tree that can be deleted again.
-            for inner in sorted(inside, key=lambda f: len(chain(folders, f)), reverse=True):
-                self.records.delete_folder(inner)
-        return {"deleted": True, "trashed_files": trashed, "folders": len(inside)}
+        bank_id = self.folder(folder_id).bank_id
+        trashed: list[str] = []
+        while True:
+            try:
+                # Uploads and moves commit under this lock too: nothing arrives while the tree goes.
+                with self.records.lock(bank_id):
+                    return self._delete_tree(folder_id, trashed)
+            except Busy:
+                # Whoever holds one of the files may be waiting for the space (a transcript being
+                # saved): let go of it, then look at the tree again.
+                time.sleep(0.1)
+
+    def _delete_tree(self, folder_id: str, trashed: list[str]) -> dict[str, Any]:
+        """The caller holds the lock of the space; ``trashed`` collects the files across attempts."""
+        view = self.view()
+        view.folder(folder_id)  # deleted meanwhile?
+        folders = view.folders
+        inside = subtree(folders, folder_id)
+        self._check_all_editable(view, inside)
+        identities = [
+            identity for identity, docs in view.documents.items() if access.current_of(docs).folder_id in inside
+        ]
+        self.pipeline.trash_files(
+            identities, partial(self._leaving, view), patience=FILE_PATIENCE_S, into=trashed
+        )
+        # Deepest first: an interrupted delete leaves a whole tree that can be deleted again.
+        for inner in sorted(inside, key=lambda f: len(chain(folders, f)), reverse=True):
+            self.records.delete_folder(inner)
+        return {"deleted": True, "trashed_files": len(set(trashed)), "folders": len(inside)}
 
     def _check_all_editable(self, view: View, inside: set[str]) -> None:
         """Deleting a tree changes everything in it, so the caller must be allowed to change all of it."""
@@ -471,19 +488,14 @@ class DriveService:
         if any(view.level(item) != "edit" for item in (*folders, *files)):
             raise Forbidden("Thư mục có tệp hoặc thư mục con mà bạn không được sửa")
 
-    def _keep_sharing(self, view: View, inside: set[str]) -> None:
-        """Files outlive their folders (in the trash, then at the root), so copy onto them what they inherit."""
-        for identity, docs in view.documents.items():
-            if access.current_of(docs).folder_id not in inside:
-                continue
-            rule = access.file_rule(docs, view.folders, view.spaces)
-            if rule.source is None or rule.source[0] != "folders":
-                continue  # its own sharing, or that of the space, stays with it anyway
-            people = {**rule.policy.people, rule.owner: "edit"} if rule.owner else rule.policy.people
-            policy = rule.policy.model_copy(update={"people": people})
-            with self.store.lock(identity):
-                for doc in self.store.versions(identity):
-                    self.store.save_document(doc.model_copy(update={"access": policy}), keep_order=True)
+    def _leaving(self, view: View, versions: list[Document]) -> dict[str, Any]:
+        """What a file takes along when its folder goes: it moves to the root of the space and,
+        since files outlive their folders, keeps a copy of the sharing it inherited from them."""
+        rule = access.file_rule(versions, view.folders, view.spaces)
+        if rule.source is None or rule.source[0] != "folders":
+            return {"folder_id": None}  # its own sharing, or that of the space, stays with it anyway
+        people = {**rule.policy.people, rule.owner: "edit"} if rule.owner else rule.policy.people
+        return {"folder_id": None, "access": rule.policy.model_copy(update={"people": people})}
 
     def folder_view(self, folder: Folder) -> dict[str, Any]:
         return self._folder(self.view(), folder)
@@ -678,12 +690,16 @@ class DriveService:
     # --- Trash --------------------------------------------------------------------------
 
     def trashed_documents(self) -> list[dict[str, Any]]:
-        """``GET /documents?status=trashed``: each version with ``trashed_at`` and ``chunk_count``."""
+        """``GET /documents?status=trashed``: each version with ``trashed_at``, ``chunk_count`` and ``my_access``.
+
+        ``my_access`` "view" = the caller may neither restore nor delete it.
+        """
         view = self.view()
-        rows = [
-            row for row in self.knowledge.documents_with_status("trashed")
-            if (docs := view.documents.get(row["id"])) and view.visible(docs[-1])
-        ]
+        rows = []
+        for row in self.knowledge.documents_with_status("trashed"):
+            docs = view.documents.get(row["id"])
+            if docs and (level := view.level(docs[-1])):
+                rows.append({**row, "my_access": level})
         for row in rows:
             _latest, completed = view.runs.get((row["id"], row["version"]), (None, None))
             row["chunk_count"] = completed.get("chunk_count", 0) if completed else 0
@@ -695,16 +711,8 @@ class DriveService:
     def empty_trash(self) -> int:
         """Delete every trashed version for good; returns how many files were affected."""
         view = self.view()
-        purged: set[str] = set()
-        for identity, docs in view.documents.items():
-            if view.level(docs[-1]) != "edit":
-                continue
-            for doc in docs:
-                if doc.status != "trashed":
-                    continue
-                try:
-                    self.pipeline.delete_document(identity, doc.version, only_trashed=True)
-                    purged.add(identity)
-                except FileNotFoundError:  # restored or deleted meanwhile
-                    continue
-        return len(purged)
+        identities = [
+            identity for identity, docs in view.documents.items()
+            if any(doc.status == "trashed" for doc in docs) and view.level(docs[-1]) == "edit"
+        ]
+        return len(self.pipeline.purge_trashed(identities))

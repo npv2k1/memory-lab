@@ -9,7 +9,7 @@ from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import utc_iso, utc_now_iso
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.documents.web.crawler import WEB_FOLDER
+from memory_lab.documents.web.crawler import web_folder
 from memory_lab.documents.web.fetcher import FetchError
 from memory_lab.documents.web.sources import (
     WebSource,
@@ -35,8 +35,8 @@ def require_source_change(store: FileStore, bank_id: str, source: WebSource | No
     caller = access.current(store)
     if caller.full:
         return
-    folder = FolderStore(store).find(WEB_FOLDER, None, bank_id)
-    caller.require_place(bank_id, folder.id if folder else None)
+    if web_folder(FolderStore(store), bank_id, caller) is None:
+        caller.require_place(bank_id, None)  # the crawl makes one at the root of the space
     for page in (source.pages.values() if source else []):
         if not store.versions(page.document_id):
             continue
@@ -100,16 +100,13 @@ class WebSourceService:
         sources = WebSourceStore(pipeline.store)
         source = sources.get(source_id)
         sources.delete(source_id)
-        deleted = []
+        deleted: list[str] = []
         if delete_documents:
             shared = {p.document_id for s in sources.list() for p in s.pages.values()}
-            for document_id in {p.document_id for p in source.pages.values()} - shared:
-                try:
-                    pipeline.trash_document(document_id)
-                    deleted.append(document_id)
-                except FileNotFoundError:  # already deleted by hand
-                    continue
-        return {"deleted": True, "source_id": source_id, "deleted_documents": sorted(deleted)}
+            own = {p.document_id for p in source.pages.values()} - shared
+            deleted = sorted(i for i in own if pipeline.store.versions(i))  # some are already deleted by hand
+            pipeline.trash_files(deleted)
+        return {"deleted": True, "source_id": source_id, "deleted_documents": deleted}
 
     def enqueue_due(self, registry: TenantContextRegistry) -> int:
         """Queue a crawl for every source of every tenant whose refresh time has come."""

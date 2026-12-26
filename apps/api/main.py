@@ -59,7 +59,7 @@ from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.mime import is_inline
-from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded
+from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded, forget_usage, reuse_usage
 from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
@@ -219,6 +219,7 @@ def create_app(
         request.state.request_id = request_id
         set_context(request_id=request_id, tenant_id=None, actor=None)
         drive_access.unbind()
+        forget_usage()
         started = time.perf_counter()
 
         rl_headers: dict[str, str] = {}
@@ -301,6 +302,7 @@ def create_app(
         set_context(tenant_id=ctx.tenant_id, actor=ctx.actor)
         services = registry.get(ctx.tenant_id)
         feature_settings.sync(services)
+        reuse_usage()  # a request that adds many files (extraction) checks the quota against one scan
         # Drive permissions (docs/drive.md): from here on this request only reaches what the caller may see.
         drive_access.bind(request, ctx, services, ent_store, edit=required_role != "viewer")
         return ctx, services

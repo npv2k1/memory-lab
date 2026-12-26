@@ -5,7 +5,8 @@ import os
 import shutil
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -22,8 +23,25 @@ TRASH_COUNTS = " (documents in the trash count until they are purged)"
 CACHE_MIN_AGE_S = 600  # a file used this recently may still be open in a parser
 
 
+# {store root: (document ids, object sizes)}: one quota scan per request, however many files it adds.
+_usage_seen: ContextVar[dict | None] = ContextVar("quota_usage", default=None)
+
+
+def reuse_usage() -> None:
+    """From here on in this context, scan the stored documents for the quota only once."""
+    _usage_seen.set({})
+
+
+def forget_usage() -> None:
+    _usage_seen.set(None)
+
+
 def digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+class Busy(RuntimeError):
+    """The locks could not all be taken in time."""
 
 
 class QuotaExceeded(RuntimeError):
@@ -72,15 +90,41 @@ class FileStore:
         return json.loads(self.path(key).read_text())
 
     @contextmanager
-    def lock(self, key: str):
+    def lock(self, key: str, *, wait: bool = True):
+        """``wait=False`` raises ``BlockingIOError`` when someone else holds it."""
         path = self.path(f"locks/{key}.lock")
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 yield
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @contextmanager
+    def lock_all(self, keys: list[str], *, patience: float | None = None):
+        """Several locks at once: all of them or none, raising ``Busy`` after ``patience`` seconds.
+
+        It never waits for one while holding another, so it cannot deadlock with code that takes the same
+        locks one inside another, in whatever order. Whoever needs a space (``drive_{bank}``) and a
+        document together uses this.
+        """
+        deadline = None if patience is None else time.monotonic() + patience
+        pause = 0.001
+        while True:
+            with ExitStack() as held:
+                try:
+                    for key in keys:
+                        held.enter_context(self.lock(key, wait=False))
+                except BlockingIOError:
+                    pass
+                else:
+                    yield
+                    return
+            if deadline is not None and time.monotonic() > deadline:
+                raise Busy(f"Still in use: {keys}")
+            time.sleep(pause)
+            pause = min(pause * 2, 0.05)
 
     def ingest(
         self,
@@ -111,16 +155,17 @@ class FileStore:
         content_hash = sha256.hexdigest()
         # Exact upload retries share identity; explicit ID adds a content-addressed version.
         # Other banks get their own identity so the same file can live in two banks.
-        identity = document_id or (
-            content_hash if bank_id == "default" else digest(f"{bank_id}:{content_hash}".encode())
-        )
+        first_choice = content_hash if bank_id == "default" else digest(f"{bank_id}:{content_hash}".encode())
         filename = clean_filename(filename) or "document"
         # Every way of adding a file comes through here (upload, extract, new version), so the rules
         # for a caller who may not see or change what is already there are applied here.
         caller = drive_access.current(self)
-        if document_id is None:
-            identity = caller.upload_identity(identity, bank_id, content_hash)
-        with self.lock(identity):
+
+        def identify() -> str:
+            return document_id or caller.upload_identity(first_choice, bank_id, content_hash)
+
+        def stored(identity: str) -> Document | None:
+            """Under the lock of ``identity``: may the caller add this, and is it already there?"""
             existing = self.versions(identity)
             if document_id is not None and existing:
                 caller.require_file(identity, edit=True)
@@ -128,15 +173,18 @@ class FileStore:
                 caller.require_place(bank_id, folder_id)
             if any(version.bank_id != bank_id for version in existing):
                 raise ValueError("document_id already belongs to another bank")
-            key = f"documents/{identity}/{content_hash}"
-            if self.path(f"{key}/metadata.json").exists():
-                doc = self.document(identity, content_hash)
-                self._repair_original(doc, stream)
-                return self.save_document(doc.model_copy(update=origin)) if origin else doc
-            tags = list(dict.fromkeys(t.strip() for t in tags or [] if t.strip()))
-            if existing:
-                current = ([v for v in existing if v.status == "active"] or existing)[-1]
-                folder_id, access, tags = current.folder_id, current.access, tags or current.tags
+            if not self.path(f"documents/{identity}/{content_hash}/metadata.json").exists():
+                return None
+            doc = self.document(identity, content_hash)
+            stream.seek(0)
+            self._repair_original(doc, stream)
+            return self.save_document(doc.model_copy(update=origin)) if origin else doc
+
+        while True:
+            identity = identify()
+            with self.lock(identity):
+                if found := stored(identity):
+                    return found
             doc = Document(
                 id=identity,
                 version=content_hash,
@@ -146,19 +194,77 @@ class FileStore:
                 mime_type=sniff_mime(filename, head),
                 size_bytes=size,
                 source=source,
-                tags=tags,
+                tags=list(dict.fromkeys(t.strip() for t in tags or [] if t.strip())),
                 folder_id=folder_id,
                 access=access,
                 created_by=created_by,
                 created_at=utc_now_iso(),
                 **(origin or {}),
             )
-            self._check_limits(doc)
-            if self.blobs:
-                return self.store_original(doc, stream)
-            self.write(f"{key}/raw{extension_of(filename).lower()}", stream)
-            self.put(f"{key}/metadata.json", doc.model_dump())
+            self._check_limits(doc)  # before anything is copied
+            stream.seek(0)
+            # The slow copy of the original happens in ``_staged``, while the folders of the space stay free.
+            with self._staged(doc, stream) as staged, self.lock_all([f"drive_{bank_id}", identity]):
+                if identify() != identity:
+                    continue  # someone else took this identity meanwhile
+                if found := stored(identity):  # also: the caller may still write here
+                    return found
+                return self._commit(self._placed(doc), stream, staged)
+
+    def _placed(self, doc: Document) -> Document:
+        """Where a new version goes, decided under the lock of the space so no folder can vanish meanwhile."""
+        existing = self.versions(doc.id)
+        if existing:
+            current = ([v for v in existing if v.status == "active"] or existing)[-1]
+            folder_id = current.folder_id if self._has_folder(current.folder_id, doc.bank_id) else None
+            return doc.model_copy(
+                update={"folder_id": folder_id, "access": current.access, "tags": doc.tags or current.tags}
+            )
+        if doc.folder_id is None or self._has_folder(doc.folder_id, doc.bank_id):
             return doc
+        if doc.access is None:  # it would have inherited the sharing of a folder that is gone
+            raise FileNotFoundError(f"Folder not found: {doc.folder_id}")
+        return doc.model_copy(update={"folder_id": None})
+
+    def _has_folder(self, folder_id: str | None, bank_id: str) -> bool:
+        if folder_id is None:
+            return False
+        try:
+            return self.get(f"drive/folders/{folder_id}.json")["bank_id"] == bank_id
+        except FileNotFoundError:
+            return False
+
+    @contextmanager
+    def _staged(self, doc: Document, content: BinaryIO):
+        """Copy the original to where nothing refers to it yet: the object store, or a temporary file."""
+        if self.blobs:
+            with self.lock(f"blob_{doc.content_hash}"):
+                self.blobs.put_original(doc.content_hash, content, doc.size_bytes or 0, doc.mime_type)
+            yield None
+            return
+        folder = f"staging/{uuid4().hex}"
+        try:
+            self.write(f"{folder}/raw", content)
+            yield self.path(f"{folder}/raw")
+        finally:
+            shutil.rmtree(self.path(folder), ignore_errors=True)
+
+    def _commit(self, doc: Document, content: BinaryIO, staged: Path | None) -> Document:
+        if staged is None:
+            content.seek(0)
+            doc = self.store_original(doc, content)  # uploads again only if the object is gone
+        else:
+            key = f"documents/{doc.id}/{doc.version}"
+            raw = self.path(f"{key}/raw{extension_of(doc.filename).lower()}")
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, raw)
+            self.put(f"{key}/metadata.json", doc.model_dump())
+        seen = _usage_seen.get()
+        if seen is not None and self.root in seen:
+            ids, sizes = seen[self.root]
+            ids.add(doc.id)
+            sizes[doc.storage_key or f"{doc.id}/{doc.version}"] = doc.size_bytes or 0
+        return doc
 
     def usage(self) -> tuple[set[str], dict[str, int]]:
         """(document ids, size of every stored original), trash included; in S3 equal files share one object."""
@@ -170,7 +276,11 @@ class FileStore:
         limits = self.limits()
         if limits is None:
             return
-        ids, sizes = self.usage()
+        seen = _usage_seen.get()
+        if seen is None:
+            ids, sizes = self.usage()
+        else:
+            ids, sizes = seen[self.root] = seen.get(self.root) or self.usage()
         if doc.id not in ids and len(ids) >= int(limits["max_documents"]):
             raise QuotaExceeded(f"Tenant max_documents quota reached{TRASH_COUNTS}")
         stored = self.blobs is not None and self.blobs.blob_key(doc.content_hash) in sizes
@@ -285,20 +395,33 @@ class FileStore:
         return size, stat.st_mtime
 
     def delete_version(self, document: Document) -> None:
-        """Remove one version. S3 first, local metadata last, so a failed delete can be retried."""
-        with self.lock(f"blob_{document.content_hash}"):
-            if self.blobs and document.storage_key:
-                self.blobs.delete_prefix(self.blobs.version_prefix(document))
-                shared = any(
-                    d["content_hash"] == document.content_hash and d.get("storage_key") and d["id"] != document.id
-                    for d in self.documents("all")
-                )
+        self.delete_versions([document])
+
+    def delete_versions(self, documents: list[Document]) -> None:
+        """Remove versions. S3 first, local metadata last, so a failed delete can be retried."""
+        doomed = {(d.id, d.version) for d in documents}
+        with ExitStack() as locks:
+            for content_hash in sorted({d.content_hash for d in documents}):
+                locks.enter_context(self.lock(f"blob_{content_hash}"))
+            if self.blobs and (stored := [d for d in documents if d.storage_key]):
+                for document in stored:
+                    self.blobs.delete_prefix(self.blobs.version_prefix(document))
+                kept = {
+                    row["content_hash"] for row in self.documents("all")
+                    if row.get("storage_key") and (row["id"], row["version"]) not in doomed
+                }
                 # Local metadata can be incomplete (new DATA_DIR before reindex-catalog), so ask the bucket too.
-                if not shared and document.storage_key not in self.blobs.referenced():
-                    self.blobs.store.delete(document.storage_key)
-                    for cached in self.path(CACHE_DIR).glob(f"{document.content_hash}.*"):
-                        cached.unlink(missing_ok=True)
-            shutil.rmtree(self.path(f"documents/{document.id}/{document.version}"), ignore_errors=True)
+                referenced = self.blobs.referenced()
+                for document in {d.storage_key: d for d in stored}.values():
+                    if document.content_hash not in kept and document.storage_key not in referenced:
+                        self.blobs.store.delete(document.storage_key)
+                        for cached in self.path(CACHE_DIR).glob(f"{document.content_hash}.*"):
+                            cached.unlink(missing_ok=True)
+            for document in documents:
+                shutil.rmtree(self.path(f"documents/{document.id}/{document.version}"), ignore_errors=True)
+        seen = _usage_seen.get()
+        if seen is not None:
+            seen.pop(self.root, None)
 
     def documents(self, status: DocumentStatus | Literal["all"] = "active") -> list[dict]:
         rows = []
@@ -335,6 +458,11 @@ class FileStore:
                         removed += 1
         for path in self.root.glob("documents/*/*"):
             if path.is_dir() and not (path / "metadata.json").exists() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+
+        for path in self.root.glob("staging/*"):  # left by an upload that was killed
+            if path.stat().st_mtime < cutoff:
                 shutil.rmtree(path, ignore_errors=True)
                 removed += 1
 

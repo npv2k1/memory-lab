@@ -72,6 +72,8 @@ class FolderStore:
     def ensure(self, name: str, parent_id: str | None, bank_id: str, created_by: str | None) -> Folder:
         """The folder of this name at this place, made when it is missing."""
         with self.lock(bank_id):
+            if parent_id and parent_id not in self.folders():  # it would hang loose and inherit nothing
+                raise FileNotFoundError(f"Folder not found: {parent_id}")
             return self.find(name, parent_id, bank_id) or self.new(name, parent_id, bank_id, created_by)
 
     def copy_to_blobs(self) -> None:

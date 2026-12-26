@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -286,22 +287,29 @@ class Visibility:
             if name in path_params:
                 require(str(path_params[name]), edit=edit)
 
-    def upload_identity(self, identity: str, bank_id: str, content_hash: str) -> str:
-        """The identity for content uploaded without one, ``identity`` being what the content hashes to.
+    def upload_identity(self, first_choice: str, bank_id: str, content_hash: str) -> str:
+        """The identity for content uploaded without one, ``first_choice`` being what the content hashes to.
 
-        When the file already stored there is hidden, or read only and would have to change, the caller
-        gets a file of their own, so nothing tells them about the other one.
+        The same content is the same file only while it is that file's current version (or the whole
+        file is in the trash, from where the upload brings it back). A file that has moved on, is hidden
+        from the caller, or is read only and would have to change, is left alone: the next identity in
+        a fixed sequence is tried, so uploading the same thing again finds the same new file.
         """
-        if self.full:
-            return identity
+        identity, number = first_choice, 0
+        while not self._takes(identity, content_hash):
+            number += 1
+            identity = hashlib.sha256(f"{bank_id}:{content_hash}:{number}".encode()).hexdigest()
+        return identity
+
+    def _takes(self, identity: str, content_hash: str) -> bool:
         versions = self.store.versions(identity)
         if not versions:
-            return identity
-        level = self.file_level(versions, *self._now())
-        unchanged = any(v.version == content_hash and v.status == "active" for v in versions)
-        if level == "edit" or (level == "view" and unchanged):
-            return identity
-        return hashlib.sha256(f"{bank_id}:{content_hash}:{self.actor}".encode()).hexdigest()
+            return True
+        level = "edit" if self.full else self.file_level(versions, *self._now())
+        active = [doc for doc in versions if doc.status == "active"]
+        if active:
+            return level is not None and active[-1].version == content_hash
+        return level == "edit"
 
 
 _bound: ContextVar[Visibility | None] = ContextVar("drive_access", default=None)
@@ -314,6 +322,16 @@ def bind(store: FileStore, actor: str, role: str) -> None:
 
 def unbind() -> None:
     _bound.set(None)
+
+
+@contextmanager
+def acting(store: FileStore, actor: str | None, role: str):
+    """Apply the rules of ``actor`` to what a worker does for them; no actor = no restriction."""
+    token = _bound.set(Visibility(store, actor, role))
+    try:
+        yield
+    finally:
+        _bound.reset(token)
 
 
 def current(store: FileStore) -> Visibility:

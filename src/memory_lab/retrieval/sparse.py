@@ -60,6 +60,14 @@ def _matches(payload: dict, field: str, value: str) -> bool:
     return value in actual if isinstance(actual, list) else actual == value
 
 
+def _selected(payload: dict, filters: dict) -> bool:
+    """For changes and deletes: each field equals the value, or one of them when a list is given."""
+    return all(
+        payload.get(field) in value if isinstance(value, set) else payload.get(field) == value
+        for field, value in filters.items()
+    )
+
+
 def _searchable(payload: dict, filters: dict[str, str] | None, excluded: frozenset[str]) -> bool:
     # ``excluded`` is left out before scoring: BM25 statistics must not hint at a hidden document.
     if payload.get("doc_status") == "trashed" or payload.get("document_id") in excluded:
@@ -140,7 +148,8 @@ class BM25Index:
     def set_payload(self, payload: dict, filters: dict[str, str], namespace: str) -> None:
         with self.store.lock(f"bm25_{namespace}"):
             entries = self._load(namespace)
-            matching = [e for e in entries.values() if all(e.get(k) == v for k, v in filters.items())]
+            wanted = {k: set(v) if isinstance(v, list) else v for k, v in filters.items()}
+            matching = [e for e in entries.values() if _selected(e, wanted)]
             for entry in matching:
                 entry.update(payload)
             if matching:
@@ -156,8 +165,9 @@ class BM25Index:
                 return 0
             kept: dict[str, dict] = {}
             removed = 0
+            wanted = {k: set(v) if isinstance(v, list) else v for k, v in active.items()}
             for chunk_id, payload in entries.items():
-                if all(payload.get(field) == value for field, value in active.items()):
+                if _selected(payload, wanted):
                     removed += 1
                 else:
                     kept[chunk_id] = payload
