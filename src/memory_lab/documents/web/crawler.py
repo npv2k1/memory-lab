@@ -29,13 +29,20 @@ class CrawlError(RuntimeError):
 
 
 def web_folder(records: FolderStore, bank_id: str, visibility: access.Visibility) -> Folder | None:
-    """The oldest web folder at the root of a space that ``visibility`` may write to."""
+    """The oldest web folder at the root of a space that ``visibility`` may write to.
+
+    Admins may write everywhere, but their pages do not belong in a folder someone else has restricted.
+    """
     wanted = re.compile(rf"{re.escape(name_key(WEB_FOLDER))}( \(\d+\))?")
     folders, spaces = records.folders(), records.spaces()
     open_to_them = [
         folder for folder in folders.values()
         if folder.bank_id == bank_id and folder.parent_id is None and wanted.fullmatch(name_key(folder.name))
         and visibility.folder_level(folder, folders, spaces) == "edit"
+        and (
+            not visibility.full or folder.access is None or folder.access.everyone == "edit"
+            or folder.created_by == visibility.actor
+        )
     ]
     return min(open_to_them, key=lambda f: (f.created_at, f.id), default=None)
 
@@ -193,9 +200,9 @@ class WebCrawler:
             if self.store.versions(identity):  # it stays where it is
                 doc = store_page()
             else:
-                # A new page goes only where the one who added the source may write. Their role is not
-                # known here, so an editor's rules apply.
-                with access.acting(self.store, source.created_by, "editor"):
+                # A new page goes only where the one who added the source may write.
+                role = "admin" if source.created_by_admin else "editor"
+                with access.acting(self.store, source.created_by, role):
                     folder_id = _writable_web_folder(self.store, source.bank_id, source.created_by).id
                     doc = store_page(folder_id=folder_id)
             if doc.status == "trashed":

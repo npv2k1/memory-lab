@@ -250,6 +250,23 @@ def test_web_pages_never_go_into_a_folder_their_adder_may_not_write_to(app, poli
     assert files(app, app.other, folder_id=theirs["id"]) == []
 
 
+def test_an_admin_may_add_web_pages_to_a_space_others_only_read(app):
+    pytest.importorskip("trafilatura")
+    private = new_folder(app, app.other, "Trang web")
+    share(app, app.other, "folders", private["id"], NOBODY)
+    share(app, ADMIN, "spaces", "default", READ_ONLY)
+    url = "https://example.com/docs"
+    site = Site({url: html("Docs", links=["/more"]), "https://example.com/more": html("More", body="Other words. " * 40)})
+    app.app.state.job_queue.fetcher_factory = lambda _settings: site.fetcher()
+    app.queue, app.registry = app.app.state.job_queue, app.app.state.registry
+    assert app.post("/sources/web", json={"url": url}, headers=app.owner).status_code == 403
+    ok(app.post("/sources/web", json={"url": url, "max_depth": 1}, headers=ADMIN), 202)
+    (job,) = run_jobs(app)
+    assert job["status"] == "completed" and job["result"]["added"] == 2, job
+    pages = files(app, app.owner, recursive=True)  # readable by all, so not in the private folder
+    assert len(pages) == 2 and len({page["folder_id"] for page in pages}) == 1
+
+
 # --- The same content again --------------------------------------------------------------
 
 

@@ -71,7 +71,8 @@ class WebSourceService:
             sources.save(
                 existing.model_copy(update=options)
                 if existing
-                else WebSource(id=source_id, root_url=url, bank_id=bank_id, created_by=created_by, **options)
+                else WebSource(id=source_id, root_url=url, bank_id=bank_id, created_by=created_by,
+                               created_by_admin=access.current(pipeline.store).role == "admin", **options)
             )
         return self.refresh(pipeline, source_id)
 
