@@ -1,40 +1,61 @@
-<section id="screen-doc-detail" class="screen" hidden>
-  <!-- Document Reading Detail View -->
-  <div id="docs-detail-view">
-    <div class="page-header">
-      <div>
-        <a class="btn btn-ghost btn-sm" id="btn-back-docs" href="#/chi-muc" style="margin-bottom:8px;padding-left:0;">← Quay lại danh sách tài liệu</a>
-        <h1 class="page-title" id="doc-detail-title">Chi tiết tài liệu</h1>
-        <p class="page-subtitle" id="doc-detail-meta"></p>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <span id="doc-detail-links" style="display:contents;"></span>
-        <a id="doc-detail-download" class="btn btn-sm" href="#" download data-source-link>Tải xuống</a>
-        <button type="button" class="btn btn-sm" id="doc-detail-reprocess">Xử lý lại</button>
-      </div>
-    </div>
+<section id="screen-doc-detail" hidden>
+  <div id="docs-detail-view" class="ml-content dd">
+    <nav aria-label="Đường dẫn" id="dd-crumbs" class="dd-crumbs ds-text-body-medium"></nav>
+    <div id="dd-state"></div>
 
-    <div id="doc-detail-dev-bar" class="dev-inline-bar" style="margin-bottom:18px;" hidden>
-      <span id="doc-detail-dev-meta" style="font-family:var(--font-mono);font-size:12px;"></span>
-      <a class="btn btn-sm" id="btn-open-in-inspector" href="#/dev/pipeline">Mở trong Pipeline Inspector</a>
-    </div>
+    <div id="dd-body" class="dd-body" hidden>
+      <header class="dd-header">
+        <span id="dd-tile" aria-hidden="true"></span>
+        <div class="dd-header__text">
+          <h1 class="ds-text-large-title-em" id="doc-detail-title"></h1>
+          <div class="ds-cluster" id="doc-detail-meta" style="--ds-gap: 8px"></div>
+        </div>
+        <div class="dd-header__actions">
+          <span id="doc-detail-links" class="dd-header__links"></span>
+          <a id="doc-detail-download" class="ds-btn ds-btn--secondary" href="#" download data-source-link>Tải xuống</a>
+          <button type="button" class="ds-btn ds-btn--secondary ds-btn--icon" id="doc-detail-menu" aria-label="Thêm thao tác: sửa thông tin, xử lý lại, chuyển vào thùng rác" aria-haspopup="menu">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="19" cy="12" r="1.6" /></svg>
+          </button>
+        </div>
+      </header>
 
-    <div class="doc-detail-layout">
-      <aside class="doc-detail-aside">
-        <div class="aside-card">
-          <h3 class="aside-title">Mục lục</h3>
-          <div id="doc-detail-toc" class="toc-list"></div>
-        </div>
-        <div class="aside-card">
-          <h3 class="aside-title">Chủ đề chính</h3>
-          <div id="doc-detail-topics" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
-        </div>
-        <div class="aside-card">
-          <h3 class="aside-title">Thực thể nổi bật</h3>
-          <div id="doc-detail-entities" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
-        </div>
-      </aside>
-      <div id="doc-detail-chunks" class="doc-prose-stream"></div>
+      <div id="doc-detail-notice" class="dd-notices"></div>
+      <div class="ml-group dd-path" id="dd-path" role="status"></div>
+      <details class="ml-group dd-run" id="dd-run">
+        <summary class="ds-text-callout-em">Chi tiết xử lý</summary>
+        <div id="dd-run-body"></div>
+      </details>
+
+      <div id="doc-detail-dev-bar" class="ml-group dd-dev" hidden>
+        <span id="doc-detail-dev-meta" class="ml-code"></span>
+        <a class="ds-btn ds-btn--ghost ds-btn--sm" id="btn-open-in-inspector" href="#/dev/pipeline">Mở trong Pipeline Inspector</a>
+      </div>
+
+      <div class="dd-layout">
+        <aside class="dd-aside">
+          <section class="dd-section">
+            <h2 class="ml-section-label">Mục lục</h2>
+            <div id="doc-detail-toc"></div>
+          </section>
+          <section class="dd-section">
+            <h2 class="ml-section-label">Chủ đề chính</h2>
+            <div id="doc-detail-topics" class="ds-cluster" style="--ds-gap: 6px"></div>
+          </section>
+          <section class="dd-section">
+            <h2 class="ml-section-label">Thực thể nổi bật</h2>
+            <div id="doc-detail-entities"></div>
+          </section>
+          <section class="dd-section" id="dd-relations-section" hidden>
+            <h2 class="ml-section-label">Quan hệ</h2>
+            <div id="doc-detail-relations"></div>
+          </section>
+          <section class="dd-section" id="dd-versions-section" hidden>
+            <h2 class="ml-section-label">Phiên bản</h2>
+            <div id="doc-detail-versions"></div>
+          </section>
+        </aside>
+        <div id="doc-detail-chunks" class="dd-chunks"></div>
+      </div>
     </div>
   </div>
 </section>

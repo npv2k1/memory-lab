@@ -1,81 +1,226 @@
+/** "Thùng rác": restore, delete for good, or empty it. */
 import { apiFetch } from '../core/api';
 import { $, esc } from '../core/dom';
-import { formatBytes, formatDate } from '../core/format';
-import type { Route } from '../core/router';
+import { extensionOf, formatBytes, formatNumber, formatRelativeTime } from '../core/format';
+import { links, navigate, type Route } from '../core/router';
 import { refreshSummary } from '../core/store';
-import { driveApi } from '../core/types';
+import { driveApi, type Listing } from '../core/types';
 import { confirmDialog } from '../ui/dialog';
+import { fileTile } from '../ui/fileTile';
+import { icon } from '../ui/icons';
+import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 
-async function loadTrash() {
-  const wrap = $('trash-list');
-  try {
-    renderTrash(wrap, await driveApi.trashed());
-  } catch (err: any) {
-    wrap.innerHTML = `<div class="card empty-state"><div class="empty-title">Không thể tải thùng rác</div><p class="empty-sub">${esc(err.message)}</p></div>`;
+type Trashed = Awaited<ReturnType<typeof driveApi.trashed>>[number];
+/** One file of the trash with every version of it that is there. */
+type Entry = { id: string; filename: string; bank_id: string; versions: Trashed[] };
+
+const DAY_MS = 86_400_000;
+
+let entries: Entry[] = [];
+let canWrite = false;
+let seq = 0;
+let busy = false;
+
+function group(records: Trashed[]): Entry[] {
+  const found = new Map<string, Entry>();
+  for (const r of records) {
+    const entry = found.get(r.id);
+    if (entry) entry.versions.push(r);
+    else found.set(r.id, { id: r.id, filename: r.filename, bank_id: r.bank_id, versions: [r] });
   }
+  const newest = (e: Entry) => e.versions.reduce((at, v) => Math.max(at, Date.parse(v.trashed_at ?? '') || 0), 0);
+  return [...found.values()].sort((a, b) => newest(b) - newest(a));
 }
 
-function renderTrash(wrap: HTMLElement, docs: Awaited<ReturnType<typeof driveApi.trashed>>) {
-  if (!docs.length) {
-    wrap.innerHTML = `<div class="card empty-state"><div class="empty-title">Thùng rác trống</div></div>`;
+async function load(): Promise<void> {
+  const mine = ++seq;
+  try {
+    const [records, settings] = await Promise.all([driveApi.trashed(), driveApi.settings()]);
+    if (mine !== seq) return;
+    entries = group(records);
+    canWrite = settings.my_role !== 'viewer';
+    render();
+  } catch (err) {
+    if (mine !== seq) return;
+    entries = [];
+    $('tr-count').textContent = 'Thùng rác';
+    $('btn-empty-trash').hidden = $('tr-warning').hidden = true;
+    $('trash-list').innerHTML = errorState('Không thể tải thùng rác', err, { retry: true });
     return;
   }
-  wrap.innerHTML = docs
-    .map((d) => {
-      const data = `data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}"`;
-      const purge = d.purge_after ? ` · Xoá hẳn vào ${esc(formatDate(d.purge_after))}` : '';
-      return `
-        <div class="doc-row">
-          <div class="doc-main" style="cursor:default;">
-            <div class="doc-name-line">
-              <span class="doc-ext">${esc(d.extension || 'txt')}</span>
-              <span class="doc-filename">${esc(d.filename)}</span>
-            </div>
-            <div class="doc-meta-line">${esc(formatBytes(d.size_bytes))}${purge}</div>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button type="button" class="btn btn-sm" data-trash-restore="${esc(d.id)}" ${data}>Khôi phục</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-trash-purge="${esc(d.id)}" ${data}>Xoá hẳn</button>
-          </div>
-        </div>
-      `;
-    })
-    .join('');
-
-  const act = async (btn: HTMLButtonElement, path: string, method: string, done: string) => {
-    btn.disabled = true;
-    try {
-      await apiFetch(path, { method });
-      toast(`${done} “${btn.dataset.docName}”`, 'ok');
-      refreshSummary();
-      await loadTrash();
-    } catch (err: any) {
-      btn.disabled = false;
-      toast(`Không thực hiện được: ${err.message}`, 'err');
-    }
-  };
-  wrap.querySelectorAll<HTMLButtonElement>('[data-trash-restore]').forEach((btn) => {
-    btn.addEventListener('click', () =>
-      act(btn, `/documents/${encodeURIComponent(btn.dataset.trashRestore!)}/restore?version=${btn.dataset.docVer}`, 'POST', 'Đã khôi phục'));
-  });
-  wrap.querySelectorAll<HTMLButtonElement>('[data-trash-purge]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const confirmed = await confirmDialog({
-        title: 'Xoá hẳn?',
-        message: `Xoá hẳn “${btn.dataset.docName}”? Không khôi phục lại được.`,
-        confirmLabel: 'Xoá hẳn',
-        destructive: true,
-      });
-      if (confirmed) act(btn, `/documents/${encodeURIComponent(btn.dataset.trashPurge!)}?purge=true&version=${btn.dataset.docVer}`, 'DELETE', 'Đã xoá hẳn');
-    });
-  });
+  loadQuota(mine);
 }
 
-export function init() {}
+/** How much of the storage the trash still takes. */
+async function loadQuota(mine: number) {
+  let usage: Listing['usage'];
+  try {
+    ({ usage } = await driveApi.listing());
+  } catch (err) {
+    if (mine === seq) $('tr-quota').textContent = `Không đọc được dung lượng đang dùng: ${(err as Error).message}`;
+    return;
+  }
+  if (mine !== seq) return;
+  const limit = usage.limit_bytes ? ` trong hạn mức ${formatBytes(usage.limit_bytes)}` : '';
+  $('tr-quota').textContent = `Tệp trong thùng rác vẫn tính vào dung lượng lưu trữ: thùng rác đang chiếm ${formatBytes(usage.trash_bytes)}, tổng đã dùng ${formatBytes(usage.bytes)}${limit}.`;
+}
+
+/** The server decides how long the trash keeps files; say the number its records show. */
+function keepDays(): number | null {
+  const record = entries.flatMap((e) => e.versions).find((v) => v.trashed_at && v.purge_after);
+  return record ? Math.round((Date.parse(record.purge_after!) - Date.parse(record.trashed_at!)) / DAY_MS) : null;
+}
+
+function daysLeft(entry: Entry): number | null {
+  const due = entry.versions.map((v) => Date.parse(v.purge_after ?? '')).filter(Boolean);
+  return due.length ? Math.max(0, Math.ceil((Math.min(...due) - Date.now()) / DAY_MS)) : null;
+}
+
+const KINDS: [RegExp, string][] = [
+  [/^(pdf|docx?|odt|rtf|md|txt|html?|pptx?)$/, 'Tài liệu'],
+  [/^(py|js|jsx|ts|tsx|go|rs|java|c|h|cpp|cs|rb|php|sh|json|ya?ml|toml|sql|css)$/, 'Mã nguồn'],
+  [/^(png|jpe?g|gif|webp|svg|heic|bmp|tiff?|avif)$/, 'Ảnh'],
+  [/^(mp4|mov|webm|mkv|avi)$/, 'Video'],
+  [/^(mp3|m4a|wav|ogg|flac|aac)$/, 'Âm thanh'],
+  [/^(xlsx?|csv|ods)$/, 'Bảng tính'],
+  [/^(zip|tar|gz|tgz|rar|7z)$/, 'Tệp nén'],
+  [/^(fig|sketch|psd|ai|xd)$/, 'Thiết kế'],
+];
+
+const kindOf = (ext: string) => KINDS.find(([pattern]) => pattern.test(ext))?.[1] ?? 'Tệp khác';
+
+function row(entry: Entry): string {
+  const first = entry.versions[0];
+  const ext = first.extension || extensionOf(entry.filename);
+  const trashedAt = first.trashed_at ? formatRelativeTime(first.trashed_at).toLowerCase() : '';
+  const left = daysLeft(entry);
+  const chunks = entry.versions.reduce((sum, v) => sum + (v.chunk_count ?? 0), 0);
+  const meta = [
+    trashedAt && `Xoá ${trashedAt}`,
+    left === null ? '' : left ? `còn ${left} ngày` : 'sắp xoá hẳn',
+    kindOf(ext),
+    formatBytes(entry.versions.reduce((sum, v) => sum + v.size_bytes, 0)),
+    chunks ? `${formatNumber(chunks)} đoạn` : '',
+    entry.versions.length > 1 ? `${entry.versions.length} phiên bản` : '',
+    entry.bank_id,
+  ].filter(Boolean);
+  const name = esc(entry.filename);
+  const id = esc(entry.id);
+  return `<div class="ml-row">
+    ${fileTile(ext, 'md')}
+    <span class="tr-row__text">
+      <span class="ds-text-body-em ds-truncate" title="${name}">${name}</span>
+      <span class="ds-text-callout ds-fg-secondary">${esc(meta.join(' · '))}</span>
+    </span>
+    ${
+      canWrite
+        ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-trash-restore="${id}" aria-label="Khôi phục ${name}">Khôi phục</button>
+           <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-trash-purge="${id}" aria-label="Xoá hẳn ${name}" title="Xoá hẳn">${icon('trash', { size: 15 })}</button>`
+        : ''
+    }
+  </div>`;
+}
+
+function render(): void {
+  const days = keepDays();
+  $('tr-subtitle').textContent = `Tệp đã xoá bị ẩn khỏi Tệp, chỉ mục và tìm kiếm, ${days === null ? 'rồi tự xoá hẳn khi hết thời hạn lưu giữ' : `tự xoá hẳn sau ${days} ngày`}.`;
+  $('tr-count').textContent = entries.length ? `${formatNumber(entries.length)} tệp` : 'Thùng rác';
+  $('btn-empty-trash').hidden = !entries.length || !canWrite;
+  $('tr-warning').hidden = !entries.length;
+  $('trash-list').innerHTML = entries.length
+    ? `<div class="ml-group">${entries.map(row).join('')}</div>`
+    : emptyState({ title: 'Thùng rác trống', description: 'Tệp bạn xoá sẽ nằm ở đây cho đến khi hết thời hạn lưu giữ.', iconName: 'trash' });
+}
+
+/** Run one change with every button off, then show what is left. */
+async function change(work: () => Promise<void>, failure: string): Promise<void> {
+  if (busy) return;
+  busy = true;
+  const buttons = () => document.querySelectorAll<HTMLButtonElement>('#screen-trash button');
+  buttons().forEach((b) => (b.disabled = true));
+  try {
+    await work();
+  } catch (err) {
+    toast(`${failure}: ${(err as Error).message}`, 'err');
+  }
+  busy = false;
+  refreshSummary();
+  await load();
+  buttons().forEach((b) => (b.disabled = false));
+  // The button that was pressed is gone or was disabled: keep the keyboard on this screen.
+  if (document.activeElement === document.body) {
+    document.querySelector<HTMLElement>('#trash-list [data-trash-restore]')?.focus();
+  }
+}
+
+function restore(entry: Entry): Promise<void> {
+  return change(async () => {
+    await apiFetch(`/documents/${encodeURIComponent(entry.id)}/restore`, { method: 'POST' });
+    const indexed = entry.versions.some((v) => v.chunk_count);
+    toast(`${entry.filename} đã về lại Tệp${indexed ? ' và chỉ mục' : ''}.`, 'ok', {
+      title: 'Đã khôi phục',
+      action: { label: 'Xem', onClick: () => navigate(links.preview(entry.id)) },
+    });
+  }, `Không khôi phục được “${entry.filename}”`);
+}
+
+async function purge(entry: Entry): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: 'Xoá hẳn?',
+    message: `Xoá hẳn “${entry.filename}”? Không khôi phục lại được.`,
+    confirmLabel: 'Xoá hẳn',
+    destructive: true,
+  });
+  if (!confirmed) return;
+  await change(async () => {
+    // Only the versions in the trash: without `version` the server would delete live ones too.
+    for (const v of entry.versions) {
+      await apiFetch(`/documents/${encodeURIComponent(entry.id)}?purge=true&version=${encodeURIComponent(v.version)}`, { method: 'DELETE' });
+    }
+    toast(`Đã xoá hẳn “${entry.filename}”`, 'ok');
+  }, `Không xoá được “${entry.filename}”`);
+}
+
+async function emptyTrash(): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: 'Dọn sạch thùng rác?',
+    message: `Xoá hẳn mọi tệp trong thùng rác mà bạn được sửa (đang thấy ${entries.length} tệp)? Không khôi phục lại được.`,
+    confirmLabel: 'Dọn sạch',
+    destructive: true,
+  });
+  if (!confirmed) return;
+  await change(async () => {
+    const { purged } = await driveApi.emptyTrash();
+    toast(`Đã xoá hẳn ${formatNumber(purged)} tệp`, 'ok');
+  }, 'Không dọn được thùng rác');
+}
+
+export function init() {
+  $('btn-empty-trash').addEventListener('click', emptyTrash);
+  $('trash-list').addEventListener('click', (ev) => {
+    const button = (ev.target as Element).closest<HTMLButtonElement>('button');
+    if (!button) return;
+    if (button.hasAttribute('data-retry')) {
+      load();
+      return;
+    }
+    const id = button.dataset.trashRestore ?? button.dataset.trashPurge;
+    const entry = entries.find((e) => e.id === id);
+    if (!entry) return;
+    if (button.dataset.trashRestore) restore(entry);
+    else purge(entry);
+  });
+}
 
 export function show(_route: Route) {
-  loadTrash();
+  if (!entries.length) {
+    $('tr-count').textContent = 'Đang tải…';
+    $('trash-list').innerHTML = skeleton(2);
+  }
+  load();
 }
 
-export function hide() {}
+export function hide() {
+  seq++;
+}

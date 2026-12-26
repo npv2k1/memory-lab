@@ -1,431 +1,525 @@
-/** "Chỉ mục & metadata": upload, web sources and the list of documents. */
-import { apiFetch, jsonBody, sourceHref, uploadFile } from '../core/api';
+/** "Chỉ mục & metadata": counts, sources and the files that can be searched. */
+import { apiFetch, openSource } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
-import { formatBytes, formatRelativeTime, splitTags } from '../core/format';
+import { fileTypeMeta, formatBytes, formatNumber, formatRelativeTime, toDate } from '../core/format';
 import { links, type Route } from '../core/router';
-import { refreshSummary } from '../core/store';
-import type { DocumentRecord, UploadedDocument } from '../core/types';
-import { askReprocessOptions } from '../reprocess';
+import { getSpace, getSummary, getSummaryError, refreshSummary, subscribe } from '../core/store';
+import { driveApi, type DriveFile, type RunManifest, type SearchState, type Space } from '../core/types';
+import { askReprocessOptions, type ProcessConfig } from '../reprocess';
 import { onRunChange, startProcessing, trackRun, type RunChange } from '../runs';
 import { confirmDialog } from '../ui/dialog';
+import { icon } from '../ui/icons';
+import { openMenu, type MenuItem } from '../ui/menu';
+import { mountPipelineBar } from '../ui/pipelineBar';
+import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
+import { openWebSheet } from '../ui/webSheet';
+import { initSources, loadSources, renderSpaces, stopSources } from './indexSources';
+import { dismissUpload, initUploads, openUploadSheet, uploadFiles, uploads } from './indexUpload';
 
-const STAGE_ORDER = [
-  { key: 'parse', label: 'Đọc' },
-  { key: 'normalize', label: 'Chuẩn hoá' },
-  { key: 'chunk', label: 'Chia đoạn' },
-  { key: 'enrich', label: 'Trích thực thể' },
-  { key: 'index', label: 'Lập chỉ mục' },
+type LiveManifest = RunManifest & { stage_details?: { chunk?: { chunk_count?: number } } };
+
+const PAGE = 100;
+
+const STATE_FILTERS: { value: '' | SearchState; label: string }[] = [
+  { value: '', label: 'Tất cả' },
+  { value: 'searchable', label: 'Sẵn sàng' },
+  { value: 'processing', label: 'Đang xử lý' },
+  { value: 'failed', label: 'Lỗi' },
+  { value: 'not_indexed', label: 'Chưa xử lý' },
+  { value: 'excluded', label: 'Tắt tìm kiếm' },
 ];
 
-let visible = false;
-let docsCache: any[] = [];
-let docsSource = '';
-let sourcesTimer: number | undefined;
-
-async function loadWebSources() {
-  window.clearTimeout(sourcesTimer);
-  try {
-    const sources: any[] = await apiFetch('/sources');
-    renderWebSources(sources);
-    const busy = sources.some((s) => s.status === 'queued' || s.status === 'crawling');
-    if (busy && visible) {
-      sourcesTimer = window.setTimeout(async () => {
-        await loadDocuments(); // pages appear one by one while the crawl runs
-        await loadWebSources();
-        refreshSummary();
-      }, 3000);
-    }
-  } catch (err: any) {
-    $('web-sources').hidden = false;
-    $('web-sources-list').innerHTML = `<p class="empty-sub">Không thể tải nguồn web: ${esc(err.message)}</p>`;
-  }
-}
-
-const SOURCE_STATUS: Record<string, [string, string]> = {
-  queued: ['status-pending', 'Đang chờ'],
-  crawling: ['status-processing', '⟳ Đang tải'],
-  ready: ['status-ready', '✓ Đã nạp'],
-  failed: ['status-error', '⚠ Lỗi'],
+const FAILED_AT: Record<string, string> = {
+  queued: 'Chờ xử lý',
+  parse: 'Đọc',
+  normalize: 'Chuẩn hoá',
+  chunk: 'Chia đoạn',
+  enrich: 'Trích thực thể',
+  index: 'Vector',
 };
 
-function renderWebSources(sources: any[]) {
-  $('web-sources').hidden = !sources.length;
-  const wrap = $('web-sources-list');
-  wrap.innerHTML = sources
-    .map((s) => {
-      const [cls, label] = SOURCE_STATUS[s.status] || SOURCE_STATUS.queued;
-      const meta = [
-        `${s.page_count} trang`,
-        s.last_crawled_at && `Cập nhật ${formatRelativeTime(s.last_crawled_at)}`,
-        s.refresh_interval_hours && `Tự cập nhật mỗi ${s.refresh_interval_hours} giờ`,
-        s.bank_id !== 'default' && `Bank ${s.bank_id}`,
-        ...s.tags.map((t: string) => `#${t}`),
-      ].filter(Boolean);
-      return `
-        <div class="doc-row">
-          <div>
-            <div class="doc-name-line">
-              <span class="doc-ext">web</span>
-              <a class="doc-filename" href="${esc(s.root_url)}" target="_blank" rel="noopener noreferrer">${esc(s.root_url)}</a>
-            </div>
-            <div class="doc-meta-line">${esc(meta.join(' · '))}</div>
-            ${s.error ? `<div style="font-size:12px;color:var(--danger);margin-top:4px;">Lý do: ${esc(s.error)}</div>` : ''}
-          </div>
-          <span class="status-pill ${cls}">${label}</span>
-          <div class="doc-menu-wrap">
-            <button type="button" class="btn btn-ghost btn-icon" data-source-menu aria-label="Thao tác nguồn web">⋯</button>
-            <div class="doc-menu" hidden>
-              <button type="button" data-source-refresh="${esc(s.id)}">Cập nhật ngay</button>
-              <button type="button" data-source-delete="${esc(s.id)}">Xoá nguồn, giữ tài liệu</button>
-              <button type="button" class="is-danger" data-source-delete="${esc(s.id)}" data-with-documents>Xoá nguồn và tài liệu</button>
-            </div>
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+let visible = false;
+let seq = 0;
+let files: DriveFile[] | null = null; // indexable files of the space(s) shown
+let spaces: Space[] = [];
+let canWrite = true;
+let loadError: unknown = null;
+let loadedSpace: string | null = null;
+let query = '';
+let stateFilter: '' | SearchState = '';
+let sourceFilter: '' | 'upload' | 'web' = '';
+let selecting = false;
+let limit = PAGE;
+const selected = new Set<string>();
 
-  wrap.querySelectorAll<HTMLButtonElement>('[data-source-menu]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const menu = btn.nextElementSibling as HTMLElement;
-      const open = menu.hidden;
-      closeAllDocMenus();
-      menu.hidden = !open;
-    });
-  });
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-source-refresh]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      closeAllDocMenus();
-      try {
-        await apiFetch(`/sources/${btn.dataset.sourceRefresh}/refresh`, { method: 'POST' });
-        toast('Đang cập nhật nguồn web…');
-        await loadWebSources();
-      } catch (err: any) {
-        toast(`Không thể cập nhật: ${err.message}`, 'err');
-      }
-    });
-  });
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-source-delete]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      closeAllDocMenus();
-      const withDocuments = 'withDocuments' in btn.dataset;
-      const confirmed = await confirmDialog({
-        title: 'Xoá nguồn web?',
-        message: withDocuments
-          ? 'Xoá nguồn web này cùng mọi tài liệu đã nạp từ nó?'
-          : 'Xoá nguồn web này? Tài liệu đã nạp vẫn được giữ.',
-        confirmLabel: withDocuments ? 'Xoá nguồn và tài liệu' : 'Xoá nguồn',
-        destructive: true,
-      });
-      if (!confirmed) return;
-      try {
-        await apiFetch(`/sources/${btn.dataset.sourceDelete}?delete_documents=${withDocuments}`, { method: 'DELETE' });
-        toast('Đã xoá nguồn web', 'ok');
-        refreshSummary();
-        await Promise.all([loadWebSources(), loadDocuments()]);
-      } catch (err: any) {
-        toast(`Không thể xoá: ${err.message}`, 'err');
-      }
-    });
-  });
-}
-
-async function addWebSource() {
-  const value = (id: string) => $input(id).value.trim();
+// ---------- Data ----------
+async function load(): Promise<void> {
+  const mine = ++seq;
+  const space = getSpace();
+  loadedSpace = space;
   try {
-    await apiFetch(
-      '/sources/web',
-      jsonBody('POST', {
-        url: value('web-url'),
-        max_depth: Number($select('web-depth').value),
-        max_pages: Number(value('web-max-pages')),
-        refresh_interval_hours: $select('web-interval').value ? Number($select('web-interval').value) : null,
-        bank_id: value('web-bank') || null,
-        tags: splitTags(value('web-tags')),
-      }),
-    );
-    $input('web-url').value = '';
-    toggleWebForm(false);
-    toast('Đang nạp trang web trong nền…');
-    await loadWebSources();
-  } catch (err: any) {
-    toast(`Không thể nạp trang: ${err.message}`, 'err');
-  }
-}
-
-function toggleWebForm(open: boolean) {
-  $('web-source-form').hidden = !open;
-  $('btn-toggle-web-form').setAttribute('aria-expanded', String(open));
-  if (open) $('web-url').focus();
-}
-
-async function loadDocuments() {
-  try {
-    docsCache = await apiFetch<DocumentRecord[]>('/documents');
-    renderDocumentsList();
-    // Auto-watch any currently processing runs
-    for (const d of docsCache) {
-      if (d.latest_run?.status === 'processing' && d.latest_run.pipeline_run_id) {
-        trackRun(d.latest_run.pipeline_run_id, d.id, d.version);
-      }
+    const [all, settings] = await Promise.all([driveApi.spaces(), driveApi.settings()]);
+    const shown = space ? all.filter((s) => s.bank_id === space) : all;
+    const banks = space ? [space] : all.map((s) => s.bank_id);
+    const listings = await Promise.all(banks.map((bank_id) => driveApi.listing({ bank_id, recursive: true })));
+    if (mine !== seq) return;
+    spaces = shown;
+    canWrite = settings.my_role !== 'viewer';
+    files = listings.flatMap((l) => l.files).filter((f) => f.search.state !== 'storage_only');
+    loadError = null;
+    for (const f of files) {
+      if (f.search.state === 'processing' && f.search.run_id) trackRun(f.search.run_id, f.id, f.version);
     }
-  } catch (err: any) {
-    $('docs-list').innerHTML = `<div class="card empty-state"><div class="empty-title">Không thể tải danh sách tài liệu</div><p class="empty-sub">${esc(err.message)}</p></div>`;
+    for (const id of selected) if (!files.some((f) => f.id === id)) selected.delete(id);
+    renderSpaces(spaces, canWrite);
+  } catch (err) {
+    if (mine !== seq) return;
+    loadError = err;
   }
+  render();
 }
 
-function renderStatusHtml(run: any): string {
-  if (!run) return `<span class="status-pill status-pending">Chưa xử lý</span>`;
-  if (run.status === 'completed') return `<span class="status-pill status-ready">✓ Sẵn sàng</span>`;
-  if (run.status === 'processing') {
-    const pct = Number(run.progress || 10);
-    return `<span class="status-pill status-processing">⟳ Đang xử lý · ${pct}%</span>`;
-  }
-  if (run.status === 'failed') {
-    const reason = run.error_message || run.error_type || 'Lỗi xử lý';
-    return `<span class="status-pill status-error" title="${esc(reason)}">⚠ Lỗi</span>`;
-  }
-  return `<span class="status-pill status-pending">Cần xử lý lại</span>`;
-}
-
-function renderFiveStepBar(run: any): string {
-  const stages = run.stages || {};
-  const pct = Number(run.progress || 10);
-  return `
-    <div class="doc-progress-wrap" data-progress-run="${esc(run.pipeline_run_id)}">
-      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-secondary);">
-        <span>Đang xử lý tài liệu…</span>
-        <strong>${pct}%</strong>
-      </div>
-      <div class="steps-5">
-        ${STAGE_ORDER.map((s) => {
-          const st = stages[s.key] || 'pending';
-          const cls = st === 'completed' ? 'is-done' : st === 'running' ? 'is-running' : '';
-          return `
-            <div class="step-item ${cls}">
-              <div class="step-bar"></div>
-              <span class="step-label">${s.label}</span>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    </div>
-  `;
-}
-
-function renderDocumentsList() {
-  const wrap = $('docs-list');
-  $('known-banks').innerHTML = Array.from(new Set(docsCache.map((d) => d.bank_id))).map((b) => `<option value="${esc(b)}"></option>`).join('');
-  $('docs-source-filter').hidden = !docsCache.some((d) => d.source === 'web');
-  if ($('docs-source-filter').hidden) docsSource = '';
-  document.querySelectorAll<HTMLElement>('[data-docs-source]').forEach((chip) => {
-    chip.classList.toggle('is-active', chip.dataset.docsSource === docsSource);
-  });
-  const shown = docsCache.filter((d) => !docsSource || (d.source === 'web') === (docsSource === 'web'));
-  if (!docsCache.length) {
-    wrap.innerHTML = `
-      <div class="card empty-state">
-        <div class="empty-title">Chưa có tài liệu nào</div>
-        <p class="empty-sub">Kéo thả tệp PDF, DOCX, Markdown hoặc TXT vào khung phía trên để bắt đầu xây dựng kho tri thức.</p>
-      </div>
-    `;
-    return;
-  }
-
-  if (!shown.length) {
-    wrap.innerHTML = `<div class="card empty-state"><div class="empty-title">Chưa có tài liệu tải lên</div></div>`;
-    return;
-  }
-
-  wrap.innerHTML = shown
-    .map((d) => {
-      const run = d.latest_run;
-      const labels = [d.bank_id !== 'default' && `Bank ${d.bank_id}`, ...(d.tags || []).map((t: string) => `#${t}`)].filter(Boolean);
-      const chunksLabel = run?.chunk_count ? `${run.chunk_count} đoạn` : formatBytes(d.size_bytes);
-      const updated = formatRelativeTime(run?.updated_at || d.updated_ts);
-      const errDetail =
-        run?.status === 'failed' && run.error_message
-          ? `<div style="font-size:12px;color:var(--danger);margin-top:4px;">Lý do: ${esc(run.error_message)}</div>`
-          : '';
-      const progressBar = run?.status === 'processing' ? renderFiveStepBar(run) : '';
-      const key = `${esc(d.id)}:${esc(d.version)}`;
-      const data = `data-doc-ver="${esc(d.version)}" data-doc-name="${esc(d.filename)}"`;
-
-      return `
-        <div class="doc-row" data-doc-row="${key}">
-          <a class="doc-main" href="${esc(links.doc(d.id, { v: d.version }))}">
-            <div class="doc-name-line">
-              <span class="doc-ext">${esc(d.extension || 'txt')}</span>
-              <span class="doc-filename">${esc(d.filename)}</span>
-            </div>
-            <div class="doc-meta-line">${esc(chunksLabel)} ${updated ? '· Cập nhật ' + esc(updated) : ''}${labels.length ? ' · ' + esc(labels.join(' · ')) : ''}</div>
-            ${errDetail}
-          </a>
-
-          <div data-status-slot="${key}">${renderStatusHtml(run)}</div>
-
-          <div class="doc-menu-wrap">
-            <button type="button" class="btn btn-ghost btn-icon" data-toggle-menu="${key}" aria-label="Thao tác">⋯</button>
-            <div class="doc-menu" data-menu-panel="${key}" hidden>
-              <button type="button" data-doc-reprocess="${esc(d.id)}" ${data}>Xử lý lại</button>
-              <button type="button" data-doc-reprocess-opts="${esc(d.id)}" ${data}>Xử lý lại với tuỳ chọn…</button>
-              ${d.source_uri ? `<a href="${esc(d.source_uri)}" target="_blank" rel="noopener noreferrer">Mở trang web</a>` : ''}
-              <a href="${esc(sourceHref(d.id, d.version, true))}" download="${esc(d.filename)}" data-source-link>Tải xuống</a>
-              <button type="button" class="is-danger" data-doc-delete="${esc(d.id)}" data-doc-name="${esc(d.filename)}">Xoá tài liệu</button>
-            </div>
-          </div>
-
-          ${progressBar}
-        </div>
-      `;
-    })
-    .join('');
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-toggle-menu]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const key = btn.dataset.toggleMenu!;
-      wrap.querySelectorAll<HTMLElement>('.doc-menu').forEach((m) => {
-        if (m.dataset.menuPanel !== key) m.hidden = true;
-      });
-      const target = wrap.querySelector<HTMLElement>(`.doc-menu[data-menu-panel="${CSS.escape(key)}"]`);
-      if (target) target.hidden = !target.hidden;
-    });
-  });
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-doc-reprocess]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      closeAllDocMenus();
-      startProcessing(btn.dataset.docReprocess!, btn.dataset.docVer!, btn.dataset.docName!);
-    });
-  });
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-doc-reprocess-opts]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      closeAllDocMenus();
-      const { docReprocessOpts, docVer, docName } = btn.dataset;
-      const config = await askReprocessOptions(docName!);
-      if (config) startProcessing(docReprocessOpts!, docVer!, docName!, config);
-    });
-  });
-
-  wrap.querySelectorAll<HTMLButtonElement>('[data-doc-delete]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      closeAllDocMenus();
-      const { docDelete, docName: name } = btn.dataset;
-      const confirmed = await confirmDialog({
-        title: 'Chuyển vào thùng rác?',
-        message: `Chuyển tài liệu “${name}” vào thùng rác?`,
-        confirmLabel: 'Chuyển vào thùng rác',
-        destructive: true,
-      });
-      if (!confirmed) return;
-      try {
-        await apiFetch(`/documents/${encodeURIComponent(docDelete!)}`, { method: 'DELETE' });
-        toast(`Đã chuyển “${name}” vào thùng rác`, 'ok');
-        refreshSummary();
-        await loadDocuments();
-      } catch (err: any) {
-        toast(`Không thể xoá: ${err.message}`, 'err');
-      }
-    });
-  });
-}
-
-function closeAllDocMenus() {
-  document.querySelectorAll<HTMLElement>('.doc-menu').forEach((m) => (m.hidden = true));
-}
-
-async function uploadAndAutoProcessFiles(files: FileList | File[]) {
-  for (const file of Array.from(files)) {
-    try {
-      const params = new URLSearchParams(splitTags($input('upload-tags').value).map((t) => ['tags', t]));
-      const bank = $input('upload-bank').value.trim();
-      if (bank) params.set('bank_id', bank);
-      toast(`Đang tải lên “${file.name}”…`);
-      const doc = await uploadFile<UploadedDocument>(`/documents?${params}`, file);
-      await loadDocuments();
-      await startProcessing(doc.id, doc.version, doc.filename); // server fills in /settings/features
-      refreshSummary();
-    } catch (err: any) {
-      toast(`Lỗi tải lên “${file.name}”: ${err.message}`, 'err');
-    }
-  }
-}
-
-function onRun({ docId, version, manifest, finished }: RunChange) {
+function onRun({ docId, version, manifest, finished }: RunChange): void {
+  if (!visible) return;
   if (finished) {
-    if (visible) loadDocuments();
+    load();
     return;
   }
-  const doc = docsCache.find((d) => d.id === docId && d.version === version);
-  if (!doc || !manifest) return;
-  doc.latest_run = { ...doc.latest_run, ...manifest, chunk_count: manifest.chunk_count ?? doc.latest_run?.chunk_count ?? 0 };
-  if (visible) renderDocumentsList();
+  const file = files?.find((f) => f.id === docId && f.version === version);
+  if (!file || !manifest) return;
+  file.search = {
+    ...file.search,
+    state: 'processing',
+    progress: manifest.progress ?? file.search.progress,
+    stage: manifest.current_stage ?? file.search.stage,
+    stages: manifest.stages ?? file.search.stages,
+    // The count of a running run is in the details of its chunk stage.
+    chunk_count: manifest.chunk_count ?? (manifest as LiveManifest).stage_details?.chunk?.chunk_count ?? file.search.chunk_count,
+  };
+  render();
+}
+
+// ---------- Rendering ----------
+const fold = (text: string) => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase();
+const updatedAt = (f: DriveFile) => toDate(f.search.updated_at || f.modified_at).getTime() || 0;
+
+/** Files matching the search box and the source chips; the state chips count these. */
+function matching(): DriveFile[] {
+  const words = fold(query).split(/\s+/).filter(Boolean); // "so tay" also finds "so-tay.md"
+  return (files ?? []).filter((f) => {
+    if (sourceFilter && (f.source === 'web') !== (sourceFilter === 'web')) return false;
+    const text = fold(`${f.filename} ${f.tags.map((t) => `#${t}`).join(' ')} ${f.source_uri ?? ''}`);
+    return words.every((word) => text.includes(word));
+  });
+}
+
+function sorted(list: DriveFile[]): DriveFile[] {
+  const by = $select('idx-sort').value;
+  const compare: Record<string, (a: DriveFile, b: DriveFile) => number> = {
+    updated: (a, b) => updatedAt(b) - updatedAt(a),
+    name: (a, b) => a.filename.localeCompare(b.filename, 'vi'),
+    chunks: (a, b) => b.search.chunk_count - a.search.chunk_count,
+    entities: (a, b) => b.search.entity_count - a.search.entity_count,
+  };
+  return [...list].sort(compare[by]);
+}
+
+function render(): void {
+  const root = $('docs-list-view');
+  const active = document.activeElement as HTMLElement | null;
+  const focus = active && root.contains(active) && active.dataset.key ? `[data-key="${CSS.escape(active.dataset.key)}"]` : '';
+  renderStats();
+  renderList();
+  if (focus && !active!.isConnected) root.querySelector<HTMLElement>(focus)?.focus();
+}
+
+function stat(label: string, value: string, note: string, unit = ''): string {
+  return `<div class="ds-stat"><span class="ds-stat__label">${label}</span>
+    <span class="ds-text-title-1-em">${esc(value)}${unit ? ` <span class="ds-text-title-3 ds-fg-secondary idx-stat__unit">${esc(unit)}</span>` : ''}</span>
+    <span class="ds-text-callout ds-fg-secondary">${esc(note)}</span></div>`;
+}
+
+function renderStats(): void {
+  const s = getSummary();
+  const error = getSummaryError();
+  const n = (value: number | undefined) => (value === undefined ? (error ? '–' : '…') : formatNumber(value));
+  const sizes = s?.chunk_size ? `${s.size_unit === 'chars' ? 'Ký tự' : 'Token'} · ${s.chunk_size} · chồng ${s.overlap}` : '';
+  $('idx-stats').innerHTML = [
+    stat('Tệp đã lập chỉ mục', n(s?.indexed_files), error ? 'Không tải được số liệu' : `${n(s?.storage_only_files)} tệp chỉ lưu trữ`, `/ ${n(s?.files)}`),
+    stat('Đoạn', n(s?.chunks), sizes),
+    stat('Thực thể &amp; quan hệ', `${n(s?.entities)} · ${n(s?.relations)}`, 'Xem ở Tri thức'),
+    stat('Hàng đợi', n(s?.processing), s?.failed ? `${n(s.failed)} tệp lỗi cần xem` : 'Không có tệp lỗi', 'đang chạy'),
+  ].join('');
+}
+
+function renderList(): void {
+  const attention = $('idx-attention');
+  const rows = $('idx-rows');
+  const label = $('idx-list-label');
+  $('idx-toolbar').hidden = !files?.length;
+  $('btn-pick-files').hidden = $('btn-toggle-web-form').hidden = !canWrite;
+
+  if (!files) {
+    attention.hidden = !uploads.length;
+    $('idx-attention-rows').innerHTML = uploads.map(uploadRow).join('');
+    rows.innerHTML = loadError ? errorState('Không thể tải danh sách tài liệu', loadError, { retry: true }) : skeleton(4);
+    return;
+  }
+
+  const found = matching();
+  renderFilters(found);
+  const list = sorted(stateFilter ? found.filter((f) => f.search.state === stateFilter) : found);
+  const urgent = stateFilter ? [] : list.filter((f) => f.search.state === 'processing' || f.search.state === 'failed');
+  const rest = list.filter((f) => !urgent.includes(f));
+
+  attention.hidden = !urgent.length && !uploads.length;
+  $('idx-attention-rows').innerHTML = uploads.map(uploadRow).join('') + urgent.map(row).join('');
+
+  const narrowed = Boolean(query.trim() || stateFilter || sourceFilter);
+  label.textContent = narrowed ? `Kết quả (${formatNumber(list.length)})` : $select('idx-sort').value === 'updated' ? 'Mới vào chỉ mục' : 'Trong chỉ mục';
+  $('idx-main').hidden = !rest.length && Boolean(urgent.length || uploads.length);
+
+  const stale = loadError ? `<p class="ds-text-callout idx-danger idx-note" role="alert">Không tải lại được: ${esc((loadError as Error).message)} <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-retry>Thử lại</button></p>` : '';
+  if (!files.length) {
+    rows.innerHTML = stale + emptyState({
+      title: 'Chưa có tệp nào trong chỉ mục',
+      description: 'Tải tài liệu hoặc mã nguồn lên, hoặc thêm một trang web để bắt đầu xây dựng kho tri thức.',
+      iconName: 'list',
+    });
+  } else if (!rest.length) {
+    rows.innerHTML = stale + emptyState({ title: 'Không có tệp nào khớp', description: 'Thử đổi từ khoá hoặc bỏ bộ lọc.', iconName: 'searchOff' });
+  } else {
+    const more = rest.length > limit ? `<button type="button" class="ds-btn ds-btn--secondary idx-more" data-more data-key="more">Hiện thêm ${formatNumber(Math.min(PAGE, rest.length - limit))} tệp</button>` : '';
+    rows.innerHTML = `${stale}<div class="ml-group">${rest.slice(0, limit).map(row).join('')}</div>${more}`;
+  }
+  renderBulk();
+}
+
+function renderFilters(found: DriveFile[]): void {
+  $('idx-state-filter').innerHTML = STATE_FILTERS.map(({ value, label }) => {
+    const total = value ? found.filter((f) => f.search.state === value).length : found.length;
+    if (value && !total && value !== stateFilter) return '';
+    return `<button type="button" class="ml-pill-btn" data-state="${value}" data-key="state:${value}" aria-pressed="${value === stateFilter}">${label} <span class="idx-chip__count">${formatNumber(total)}</span></button>`;
+  }).join('');
+  const web = files!.some((f) => f.source === 'web');
+  if (!web) sourceFilter = '';
+  $('docs-source-filter').hidden = !web;
+  for (const chip of document.querySelectorAll<HTMLElement>('[data-docs-source]')) {
+    chip.setAttribute('aria-pressed', String(chip.dataset.docsSource === sourceFilter));
+  }
+}
+
+function uploadRow(u: (typeof uploads)[number]): string {
+  const percent = u.total ? Math.round((u.loaded / u.total) * 100) : 0;
+  const status = u.error
+    ? `<span class="ds-text-callout idx-danger">Không tải lên được: ${esc(u.error)}</span>`
+    : `<span class="ds-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="Đang tải lên ${esc(u.name)}"><span class="ds-progress__bar" style="inline-size:${percent}%"></span></span>
+       <span class="ds-text-callout ds-fg-secondary">Đang tải lên · ${percent}%</span>`;
+  return `<div class="ml-row">
+    <span class="ml-filetile ml-filetile--md">${icon('upload', { size: 16 })}</span>
+    <span class="idx-row__text"><span class="ds-text-body-em ds-truncate" title="${esc(u.name)}">${esc(u.name)}</span>${status}</span>
+    ${u.error ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-dismiss="${u.key}" data-key="dismiss:${u.key}">Bỏ qua</button>` : ''}
+  </div>`;
+}
+
+function stageBadges({ search }: DriveFile): string {
+  const tone = (...names: string[]) => {
+    const states = names.map((name) => search.stages[name] ?? 'pending');
+    if (states.includes('failed')) return 'red';
+    if (states.includes('running')) return 'blue';
+    if (states.every((s) => s === 'completed')) return 'green';
+    return states.includes('completed') ? 'blue' : 'neutral';
+  };
+  const badges: [string, string][] = [
+    ['Đọc', tone('parse', 'normalize')],
+    [search.stages.chunk === 'completed' && search.chunk_count ? `Chia đoạn · ${search.chunk_count}` : 'Chia đoạn', tone('chunk')],
+    ...(search.stages.enrich === 'skipped' ? [] : [['Metadata & thực thể', tone('enrich')] as [string, string]]),
+    ['Vector', tone('index')],
+  ];
+  return `<span class="idx-stages">${badges.map(([label, color]) => `<span class="ds-badge ds-badge--${color}">${esc(label)}</span>`).join('')}<span class="ds-text-callout ds-fg-secondary">${Math.round(search.progress)}%</span></span>`;
+}
+
+function labels(f: DriveFile): string[] {
+  return [
+    ...(f.tags.length ? [f.tags.map((t) => `#${t}`).join(' ')] : []),
+    ...(f.version_count > 1 ? [`phiên bản ${f.version_number}`] : []),
+    ...(spaces.length > 1 ? [`bank ${f.bank_id}`] : []),
+  ];
+}
+
+function webAddress(url: string): string {
+  return url.replace(/^https?:\/\//, '').replace(/\/$/, '');
+}
+
+function metaLine(f: DriveFile): string {
+  const { state, chunk_count: chunks, entity_count: entities } = f.search;
+  if (state === 'failed') {
+    const at = FAILED_AT[f.search.stage ?? ''] ?? Object.entries(f.search.stages).find(([, s]) => s === 'failed')?.[0] ?? 'xử lý';
+    return `Dừng ở bước ${at}: ${f.search.error || 'Lỗi không xác định'}. Tệp vẫn nằm trong Tệp.`;
+  }
+  const parts = state === 'not_indexed'
+    ? [formatBytes(f.size_bytes)]
+    : [`${formatNumber(chunks)} đoạn`, ...(entities ? [`${formatNumber(entities)} thực thể`] : [])];
+  if (f.source_uri) parts.push(webAddress(f.source_uri));
+  const when = formatRelativeTime(f.search.updated_at || f.modified_at);
+  return [...parts, ...labels(f), ...(when ? [when.toLowerCase()] : [])].join(' · ');
+}
+
+function statusBadge(f: DriveFile): string {
+  const pill = (tone: string, text: string, title = '') =>
+    `<span class="ds-badge ds-badge--${tone} ds-badge--pill"${title ? ` title="${esc(title)}"` : ''}>${text}</span>`;
+  switch (f.search.state) {
+    case 'searchable':
+      return f.search.error ? pill('orange', 'Lần xử lý mới lỗi', f.search.error) : pill('green', 'Sẵn sàng');
+    case 'excluded':
+      return pill('neutral', 'Tắt tìm kiếm', 'Đã xử lý nhưng thư mục hoặc không gian đang tắt lập chỉ mục');
+    case 'not_indexed':
+      return pill('neutral', 'Chưa xử lý');
+    case 'failed':
+      return pill('red', 'Lỗi');
+    default:
+      return `<span class="ds-spinner ds-spinner--sm" role="status" aria-label="Đang xử lý, ${Math.round(f.search.progress)}%"></span>`;
+  }
+}
+
+function row(f: DriveFile): string {
+  const web = f.source === 'web';
+  const tile = web ? { label: 'WEB', tone: 'key' } : fileTypeMeta(f.extension);
+  const editable = canWrite && f.my_access === 'edit';
+  const name = esc(f.filename);
+  const id = esc(f.id);
+  const state = f.search.state;
+  const action = !editable ? '' : state === 'failed' ? 'Thử lại' : state === 'not_indexed' && f.auto_index ? 'Xử lý' : '';
+  const check = !selecting
+    ? ''
+    : `<input type="checkbox" class="ds-checkbox" data-select="${id}" data-key="select:${id}" aria-label="Chọn ${name}" ${selected.has(f.id) ? 'checked' : ''} ${editable ? '' : 'disabled'} />`;
+  return `<div class="ml-row doc-row" data-file="${id}">
+    ${check}
+    <a class="doc-main" href="${esc(links.doc(f.id, { v: f.version }))}" data-key="open:${id}">
+      <span class="ml-filetile ml-filetile--md ml-tone-${tile.tone}" aria-hidden="true">${esc(tile.label)}</span>
+      <span class="idx-row__text">
+        <span class="ds-text-body-em ds-truncate" title="${name}">${name}</span>
+        ${state === 'processing' ? stageBadges(f) : `<span class="ds-text-callout ds-fg-secondary idx-row__meta">${esc(metaLine(f))}</span>`}
+      </span>
+    </a>
+    <span class="idx-row__end">
+      ${statusBadge(f)}
+      ${action ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-process="${id}" data-key="process:${id}">${action}</button>` : ''}
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-menu="${id}" data-key="menu:${id}" aria-label="Thao tác với ${name}" aria-haspopup="menu">${icon('dots', { size: 16 })}</button>
+    </span>
+  </div>`;
+}
+
+// ---------- Actions ----------
+function menuItems(f: DriveFile): MenuItem[] {
+  const editable = canWrite && f.my_access === 'edit';
+  const items: MenuItem[] = [
+    { label: 'Xem chỉ mục và đoạn', href: links.doc(f.id, { v: f.version }) },
+    { label: 'Xem trong Tệp', href: links.preview(f.id, { v: f.version }) },
+    { label: 'Tải xuống', onSelect: () => download(f) },
+  ];
+  const uri = f.source_uri;
+  if (uri && /^https?:/i.test(uri)) items.push({ label: 'Mở trang web', onSelect: () => window.open(uri, '_blank', 'noopener') });
+  if (!editable) return items;
+  items.push(
+    'divider',
+    { label: 'Xử lý lại', disabled: f.search.state === 'processing', onSelect: () => startProcessing(f.id, f.version, f.filename) },
+    { label: 'Xử lý lại với tuỳ chọn…', disabled: f.search.state === 'processing', onSelect: () => reprocess([f], true) },
+    'divider',
+    { label: 'Chuyển vào thùng rác', destructive: true, onSelect: () => trash(f) },
+  );
+  return items;
+}
+
+function download(f: DriveFile): void {
+  openSource(f.id, f.version, { download: true, filename: f.filename }).catch((err) => toast(`Không tải xuống được: ${err.message}`, 'err'));
+}
+
+async function reprocess(targets: DriveFile[], withOptions: boolean): Promise<void> {
+  if (!targets.length) return;
+  let config: ProcessConfig | object = {};
+  if (withOptions) {
+    const chosen = await askReprocessOptions(targets.length === 1 ? targets[0].filename : `${targets.length} tệp`);
+    if (!chosen) return;
+    config = chosen;
+  }
+  setSelecting(false);
+  for (const f of targets) await startProcessing(f.id, f.version, f.filename, config);
+}
+
+async function trash(f: DriveFile): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: 'Chuyển vào thùng rác?',
+    message: `Chuyển “${f.filename}” vào thùng rác? Tệp bị ẩn khỏi Tệp, chỉ mục và tìm kiếm cho đến khi khôi phục.`,
+    confirmLabel: 'Chuyển vào thùng rác',
+    destructive: true,
+  });
+  if (!confirmed) return;
+  try {
+    await apiFetch(`/documents/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+  } catch (err) {
+    toast(`Không thể xoá: ${(err as Error).message}`, 'err');
+    return;
+  }
+  toast(`Đã chuyển “${f.filename}” vào thùng rác`, 'ok', { action: { label: 'Hoàn tác', onClick: () => restore(f) } });
+  refreshSummary();
+  await load();
+}
+
+async function restore(f: DriveFile): Promise<void> {
+  try {
+    await apiFetch(`/documents/${encodeURIComponent(f.id)}/restore`, { method: 'POST' });
+    toast(`Đã khôi phục “${f.filename}”`, 'ok');
+    refreshSummary();
+    if (visible) await load();
+  } catch (err) {
+    toast(`Không khôi phục được: ${(err as Error).message}`, 'err');
+  }
+}
+
+// ---------- Selection ----------
+const selectable = () => [...$('docs-list').querySelectorAll<HTMLInputElement>('[data-select]:not(:disabled)')];
+
+function setSelecting(on: boolean): void {
+  selecting = on;
+  if (!on) selected.clear();
+  $('idx-select').textContent = on ? 'Xong' : 'Chọn';
+  $('idx-select').setAttribute('aria-pressed', String(on));
+  renderList();
+}
+
+function renderBulk(): void {
+  $('idx-select').hidden = !canWrite;
+  $('idx-bulk').hidden = !selecting;
+  $('idx-bulk-count').textContent = `Đã chọn ${formatNumber(selected.size)}`;
+  $<HTMLButtonElement>('idx-bulk-run').disabled = $<HTMLButtonElement>('idx-bulk-options').disabled = !selected.size;
+}
+
+const chosen = () => (files ?? []).filter((f) => selected.has(f.id) && f.search.state !== 'processing');
+
+// ---------- Events ----------
+function onListClick(ev: Event): void {
+  const target = ev.target as Element;
+  const button = target.closest<HTMLButtonElement>('button');
+  if (!button) return;
+  if (button.hasAttribute('data-retry')) {
+    loadError = null;
+    render();
+    load();
+    return;
+  }
+  if (button.hasAttribute('data-more')) {
+    limit += PAGE;
+    return renderList();
+  }
+  if (button.dataset.dismiss) return dismissUpload(Number(button.dataset.dismiss));
+  const file = files?.find((f) => f.id === (button.dataset.menu ?? button.dataset.process));
+  if (!file) return;
+  if (button.dataset.menu) openMenu(button, menuItems(file));
+  else {
+    button.disabled = true;
+    startProcessing(file.id, file.version, file.filename);
+  }
+}
+
+function initDrop(): void {
+  const screen = $('screen-docs');
+  const hasFiles = (ev: DragEvent) => canWrite && Boolean(ev.dataTransfer?.types.includes('Files'));
+  screen.addEventListener('dragover', (ev) => {
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    screen.classList.add('is-dragover');
+  });
+  screen.addEventListener('dragleave', (ev) => {
+    if (!screen.contains(ev.relatedTarget as Node)) screen.classList.remove('is-dragover');
+  });
+  screen.addEventListener('drop', (ev) => {
+    screen.classList.remove('is-dragover');
+    if (!hasFiles(ev)) return;
+    ev.preventDefault();
+    if (ev.dataTransfer!.files.length) uploadFiles(Array.from(ev.dataTransfer!.files), getSpace() ?? '');
+  });
 }
 
 export function init() {
   onRunChange(onRun);
+  mountPipelineBar($('idx-pipeline'), 'chiMuc');
+  initSources(() => {
+    if (visible) load();
+  });
+  initUploads((reload) => {
+    if (!visible) return;
+    if (reload) load();
+    else renderList();
+  });
+  initDrop();
+  subscribe(() => {
+    if (!visible) return;
+    renderStats();
+    if (getSpace() !== loadedSpace) {
+      files = null;
+      render();
+      load();
+    }
+  });
 
-  const dropzone = $('doc-dropzone');
-  const fileInput = $input('doc-file-input');
-
-  $('btn-pick-files').addEventListener('click', () => fileInput.click());
-  document.querySelectorAll<HTMLElement>('[data-docs-source]').forEach((chip) => {
+  const banks = () => spaces.map((s) => s.bank_id);
+  $('btn-pick-files').addEventListener('click', () => openUploadSheet(getSpace() ?? '', banks()));
+  $('btn-toggle-web-form').addEventListener('click', () =>
+    openWebSheet({ bank: getSpace() ?? '', banks: banks(), onSaved: () => loadSources() }),
+  );
+  $('docs-list').addEventListener('click', onListClick);
+  $('docs-list').addEventListener('change', (ev) => {
+    const box = (ev.target as Element).closest<HTMLInputElement>('[data-select]');
+    if (!box) return;
+    if (box.checked) selected.add(box.dataset.select!);
+    else selected.delete(box.dataset.select!);
+    renderBulk();
+  });
+  $input('idx-search').addEventListener('input', () => {
+    query = $input('idx-search').value;
+    limit = PAGE;
+    renderList();
+  });
+  $select('idx-sort').addEventListener('change', () => renderList());
+  $('idx-state-filter').addEventListener('click', (ev) => {
+    const chip = (ev.target as Element).closest<HTMLElement>('[data-state]');
+    if (!chip) return;
+    stateFilter = chip.dataset.state as typeof stateFilter;
+    limit = PAGE;
+    render();
+  });
+  for (const chip of document.querySelectorAll<HTMLElement>('[data-docs-source]')) {
     chip.addEventListener('click', () => {
-      docsSource = chip.dataset.docsSource!;
-      renderDocumentsList();
+      sourceFilter = chip.dataset.docsSource as typeof sourceFilter;
+      limit = PAGE;
+      renderList();
     });
-  });
-  $('btn-toggle-web-form').addEventListener('click', () => toggleWebForm($('web-source-form').hidden));
-  $('web-source-form').addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    addWebSource();
-  });
-  dropzone.addEventListener('click', (ev) => {
-    if (ev.target !== fileInput) fileInput.click();
-  });
-  dropzone.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter' || ev.key === ' ') {
-      ev.preventDefault();
-      fileInput.click();
+  }
+  $('idx-select').addEventListener('click', () => setSelecting(!selecting));
+  $('idx-bulk-all').addEventListener('click', () => {
+    for (const box of selectable()) {
+      box.checked = true;
+      selected.add(box.dataset.select!);
     }
+    renderBulk();
   });
-  dropzone.addEventListener('dragover', (ev) => {
-    ev.preventDefault();
-    dropzone.classList.add('is-dragover');
-  });
-  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
-  dropzone.addEventListener('drop', (ev) => {
-    ev.preventDefault();
-    dropzone.classList.remove('is-dragover');
-    if (ev.dataTransfer?.files?.length) uploadAndAutoProcessFiles(ev.dataTransfer.files);
-  });
-  fileInput.addEventListener('change', () => {
-    if (fileInput.files?.length) {
-      uploadAndAutoProcessFiles(Array.from(fileInput.files));
-      fileInput.value = '';
-    }
-  });
-
-  document.addEventListener('click', closeAllDocMenus);
-  window.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') closeAllDocMenus();
-  });
+  $('idx-bulk-run').addEventListener('click', () => reprocess(chosen(), false));
+  $('idx-bulk-options').addEventListener('click', () => reprocess(chosen(), true));
 }
 
 export function show(_route: Route) {
   visible = true;
-  loadDocuments();
-  loadWebSources();
+  if (getSpace() !== loadedSpace) files = null;
+  render();
+  load();
+  loadSources();
 }
 
 export function hide() {
   visible = false;
-  window.clearTimeout(sourcesTimer);
-  closeAllDocMenus();
+  seq++;
+  stopSources();
+  $('screen-docs').classList.remove('is-dragover');
 }

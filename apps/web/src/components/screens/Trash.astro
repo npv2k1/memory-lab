@@ -1,9 +1,28 @@
-<section id="screen-trash" class="screen" hidden>
-  <div class="page-header">
-    <div>
-      <h1 class="page-title">Thùng rác</h1>
-      <p class="page-subtitle">Tệp đã xoá bị ẩn khỏi Tệp, chỉ mục và tìm kiếm, tự xoá hẳn sau 30 ngày.</p>
-    </div>
+<section id="screen-trash" hidden>
+  <div class="ml-content tr">
+    <header class="tr-header">
+      <div class="tr-header__text">
+        <h1 class="ds-text-large-title-em">Thùng rác</h1>
+        <p class="ds-text-title-3 ds-fg-secondary" id="tr-subtitle">Tệp đã xoá bị ẩn khỏi Tệp, chỉ mục và tìm kiếm, rồi tự xoá hẳn khi hết thời hạn lưu giữ.</p>
+      </div>
+      <button type="button" class="ds-btn ds-btn--destructive" id="btn-empty-trash" hidden>Dọn sạch thùng rác</button>
+    </header>
+
+    <section class="tr-section" aria-labelledby="tr-count">
+      <h2 class="ml-section-label" id="tr-count">Đang tải…</h2>
+      <div id="trash-list"></div>
+    </section>
+
+    <section class="tr-section" id="tr-warning" aria-labelledby="tr-warning-label" hidden>
+      <h2 class="ml-section-label" id="tr-warning-label">Khi xoá hẳn</h2>
+      <div class="ds-alert ds-alert--warning" role="note">
+        <svg class="ds-alert__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3L2.5 19.5h19L12 3z" /><line x1="12" y1="9" x2="12" y2="13.5" /><circle cx="12" cy="16.8" r="0.6" fill="currentColor" /></svg>
+        <div class="ds-alert__body">
+          <div class="ds-alert__title">Không hoàn tác được</div>
+          <p class="ds-alert__desc">Xoá hẳn gỡ tệp gốc, các đoạn, metadata, thực thể và vector của tệp. Hộp thoại xác nhận nêu tên tệp trước khi xoá.</p>
+        </div>
+      </div>
+      <p class="ds-text-callout ds-fg-secondary tr-quota" id="tr-quota"></p>
+    </section>
   </div>
-  <div id="trash-list" class="doc-list"></div>
 </section>
