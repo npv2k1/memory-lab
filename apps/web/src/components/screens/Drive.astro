@@ -1,11 +1,56 @@
-<!-- Stub: the Drive screen replaces this. -->
+---
+import { icon } from '../../lib/ui/icons';
+import { links } from '../../lib/core/router';
+---
 <section id="screen-drive" hidden>
-  <div class="ml-content">
-    <div>
-      <h1 class="ds-text-large-title-em">Tệp</h1>
-      <p class="ds-text-title-3 ds-fg-secondary">Drive của nhóm, nhận mọi loại tệp. Tài liệu và mã nguồn được đưa vào chỉ mục để hỏi có trích dẫn.</p>
+  <div class="ml-drive">
+    <div class="ml-drive__main">
+      <div class="ml-glass ml-drive__bar">
+        <button type="button" class="ml-pill-btn ml-drive__space" id="drive-space" aria-haspopup="menu"></button>
+        <nav aria-label="Đường dẫn" class="ml-drive__crumbs" id="drive-bar-crumbs"></nav>
+        <div class="ds-search ml-drive__search">
+          <Fragment set:html={icon('search', { size: 15, className: 'ds-search__icon' })} />
+          <label for="drive-search" class="ds-sr-only">Tìm trong Drive</label>
+          <input id="drive-search" class="ds-input ds-search__input" type="search" autocomplete="off" placeholder="Tìm theo tên tệp, hoặc nội dung của tài liệu" />
+        </div>
+        <div class="ml-drive__actions">
+          <span class="ds-avatar-group ml-drive__members" id="drive-members" role="img" hidden></span>
+          <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="drive-share">Chia sẻ</button>
+          <span class="ml-drive__view" id="drive-bar-view"></span>
+          <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="drive-new-folder">Thư mục mới</button>
+          <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" id="drive-upload">Tải lên</button>
+        </div>
+      </div>
+
+      <div class="ml-content ml-drive__content">
+        <div class="ml-drive__head" id="drive-head">
+          <div class="ml-drive__titles">
+            <nav aria-label="Đường dẫn" class="ml-drive__crumbs" id="drive-crumbs"></nav>
+            <h1 class="ds-text-large-title-em ds-truncate" id="drive-title">Tệp</h1>
+            <p class="ds-text-title-3 ds-fg-secondary" id="drive-subtitle">Drive của nhóm, nhận mọi loại tệp. Tài liệu và mã nguồn được đưa vào chỉ mục để hỏi có trích dẫn.</p>
+          </div>
+          <div class="ml-drive__view" id="drive-head-view">
+            <div class="ml-drive__view" id="drive-view-controls">
+              <span class="ml-drive__source" id="drive-source" hidden><span class="ds-text-callout ds-fg-secondary" aria-hidden="true">Dùng làm nguồn</span></span>
+              <button type="button" class="ml-pill-btn" id="drive-sort" aria-haspopup="menu"></button>
+            </div>
+            <span class="ml-drive__view" id="drive-view-slot"></span>
+          </div>
+        </div>
+
+        <div id="drive-pipeline"></div>
+        <div id="drive-alert"></div>
+        <div class="ml-drive__toolrow">
+          <div class="ml-drive__filters" id="drive-filters" role="group" aria-label="Lọc theo loại tệp"></div>
+          <div class="ml-drive__view" id="drive-grid-view"></div>
+        </div>
+        <div class="ml-drive__body" id="drive-body"></div>
+        <a class="ml-drive__content-search ds-text-body" id="drive-content-search" href={links.ask()} hidden></a>
+      </div>
     </div>
-    <div id="drive-pipeline"></div>
-    <div id="drive-body"></div>
+    <aside class="ml-drive__panel" id="drive-panel" aria-label="Thông tin tệp đã chọn" hidden></aside>
   </div>
+  <div class="ml-drive__drop" id="drive-drop" aria-hidden="true" hidden><span class="ds-text-title-3-em" id="drive-drop-text"></span></div>
+  <input type="file" id="drive-file-input" multiple hidden />
+  <input type="file" id="drive-version-input" hidden />
 </section>
