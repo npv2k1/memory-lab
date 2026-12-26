@@ -190,6 +190,17 @@ export class EmbeddingAtlasCanvas {
     this.draw();
   }
 
+  public clear() {
+    this.payload = null;
+    this.selectedId = null;
+    this.hoveredId = null;
+    this.activeIds.clear();
+    this.searchMatchedIds.clear();
+    this.labelBoxes = [];
+    this.tooltipEl.hidden = true;
+    this.draw();
+  }
+
   public setFilterMask(activeIds: Set<string>, searchMatchedIds?: Set<string>) {
     this.activeIds = activeIds;
     if (searchMatchedIds) this.searchMatchedIds = searchMatchedIds;

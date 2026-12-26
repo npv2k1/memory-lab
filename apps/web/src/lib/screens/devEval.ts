@@ -1,11 +1,20 @@
-import { apiFetch, jsonBody } from '../core/api';
+import { apiFetch, jsonBody, onIdentityChange } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
 import type { Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { emptyState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 import { canWrite, showError } from './devCommon';
 
 let seq = 0;
+let scrollPending = false;
+
+/** The scroll position is put back once per visit, after the reports are in the page. */
+function rendered() {
+  if (!scrollPending) return;
+  scrollPending = false;
+  restoreScroll();
+}
 
 const casesField = () => $<HTMLTextAreaElement>('eval-ds-cases');
 const messageOf = (err: unknown) => (err as Error).message;
@@ -40,10 +49,12 @@ async function loadEval() {
     reportsBox.innerHTML = reports.length
       ? reports.map(reportRow).join('')
       : emptyState({ title: 'Chưa có báo cáo đánh giá nào', description: 'Tạo một bộ dữ liệu rồi chạy benchmark.', iconName: 'list' });
+    rendered();
   } catch (err) {
     if (mine !== seq) return;
     $('btn-eval-compare').hidden = true;
     showError(reportsBox, 'Không tải được dữ liệu đánh giá', err, loadEval);
+    rendered();
   }
 }
 
@@ -76,6 +87,12 @@ async function compare() {
 }
 
 export function init() {
+  onIdentityChange(() => {
+    seq++;
+    for (const id of ['eval-reports-list', 'eval-compare-out', 'eval-run-dataset']) $(id).replaceChildren();
+    $('btn-eval-compare').hidden = true;
+    if (!$('screen-dev-eval').hidden) loadEval();
+  });
   $('btn-eval-sample').addEventListener('click', () => {
     casesField().value = JSON.stringify(
       [
@@ -116,9 +133,11 @@ export function init() {
 
 export function show(_route: Route) {
   $('eval-compare-out').replaceChildren();
+  scrollPending = true;
   loadEval();
 }
 
 export function hide() {
+  scrollPending = false;
   seq++;
 }

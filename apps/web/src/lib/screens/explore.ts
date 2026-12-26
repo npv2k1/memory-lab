@@ -1,8 +1,9 @@
 /** "Tri thức": topic map, ego graph and entity table at #/tri-thuc/{chu-de|do-thi|bang}?thuc-the= */
-import { ApiError, apiFetch } from '../core/api';
+import { ApiError, apiFetch, onIdentityChange } from '../core/api';
 import { $, $input, delegate, esc } from '../core/dom';
 import { formatNumber } from '../core/format';
 import { links, navigate, type ExploreView, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { icon } from '../ui/icons';
 import { openMenu } from '../ui/menu';
 import { mountPipelineBar } from '../ui/pipelineBar';
@@ -11,6 +12,7 @@ import {
   EgoGraphRenderer,
   ENTITY_TYPES,
   isCooccurrence,
+  prose,
   renderTopicTreemap,
   entityType,
   typeBadge,
@@ -30,6 +32,15 @@ const PANELS: Record<ExploreView, string> = { 'chu-de': 'topics', 'do-thi': 'ego
 
 let activeView: ExploreView = 'chu-de';
 let shownView: ExploreView | null = null; // null while the screen is hidden
+let scrollPending = false;
+let lastRoute: Route | null = null;
+
+/** Call when the view's content is in the page: the scroll position is put back once per visit. */
+function rendered(): void {
+  if (!scrollPending) return;
+  scrollPending = false;
+  restoreScroll();
+}
 
 function bindSwitch(id: string, onChange: (on: boolean) => void): void {
   const el = $(id);
@@ -41,9 +52,9 @@ function bindSwitch(id: string, onChange: (on: boolean) => void): void {
 }
 const isOn = (id: string) => $(id).getAttribute('aria-checked') === 'true';
 
-/** Retry button of an errorState inside `container`. */
+/** Retry button of an errorState inside `container`. A sign-in error has a link instead. */
 const onRetry = (container: HTMLElement, retry: () => void) =>
-  container.querySelector('[data-retry]')!.addEventListener('click', retry);
+  container.querySelector('[data-retry]')?.addEventListener('click', retry);
 
 /** Pill button that picks an entity type ('' = all). */
 function typeMenu(buttonId: string, onPick: (type: string) => void): void {
@@ -92,8 +103,8 @@ async function passageHref(docId: string, version: string, chunkId: string): Pro
 }
 
 /** About 180 characters around the first mention of `name`, escaped, with the mention marked. */
-function snippet(text: string, name: string): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
+function snippet(text: string, source: string, name: string): string {
+  const flat = prose(text, source).replace(/\s+/g, ' ').trim();
   const at = flat.toLowerCase().indexOf(name.toLowerCase());
   const start = Math.max(0, at - 70);
   const end = Math.min(flat.length, start + 180);
@@ -127,7 +138,7 @@ async function loadTopicMap() {
         iconName: 'grid',
         action: { label: 'Mở Tệp', href: links.drive() },
       });
-      return;
+      return rendered();
     }
     const select = (topic: TopicCluster) => {
       selectedTopicId = topic.id;
@@ -136,6 +147,7 @@ async function loadTopicMap() {
     selectedTopicId = selected.id;
     renderTopicTreemap(stage, data, selected.id, select);
     renderTopicDetail(selected);
+    rendered();
   } catch (err) {
     if (seq !== topicSeq) return;
     $('topic-summary-meta').textContent = '';
@@ -166,7 +178,7 @@ async function renderTopicDetail(topic: TopicCluster) {
       ${topic.representative_chunks
         .map(
           (c, i) => `<div class="ml-ex-card">
-            <span class="ds-text-body">${esc(c.preview)}</span>
+            <span class="ds-text-body">${esc(prose(c.preview, c.source_label))}</span>
             <span class="ds-text-callout ds-fg-secondary" data-source="${i}">${esc(c.source_label)}${c.heading ? ` · ${esc(c.heading)}` : ''}</span>
           </div>`,
         )
@@ -219,7 +231,9 @@ async function loadSuggestions() {
         rows.slice(0, 8).map((e) => `<button type="button" class="ml-ex-chip" data-entity="${esc(e.id)}">${esc(e.name)}</button>`).join('')
       : '';
   } catch (err) {
-    box.innerHTML = `<span class="ds-text-callout ds-fg-red" role="alert">Không tải được gợi ý: ${esc((err as Error).message)}</span>`;
+    const status = err instanceof ApiError ? err.status : 0;
+    const why = status === 401 ? 'cần đăng nhập' : status === 403 ? 'không có quyền truy cập' : (err as Error).message;
+    box.innerHTML = `<span class="ds-text-callout ds-fg-red" role="alert">Không tải được gợi ý: ${esc(why)}</span>`;
   }
 }
 
@@ -256,6 +270,7 @@ async function loadEgoGraph(entityId: string) {
       graphMessage(errorState('Không tải được đồ thị', err, { retry: true }));
       onRetry($('ego-stage'), () => loadEgoGraph(entityId));
     }
+    rendered();
   }
 }
 
@@ -308,7 +323,7 @@ function renderInspector(data: EgoGraphPayload) {
     </div>
     ${
       node.evidence_sentence
-        ? `<blockquote class="ml-ex-quote"><p class="ds-text-body">“${esc(node.evidence_sentence)}”</p>
+        ? `<blockquote class="ml-ex-quote"><p class="ds-text-body">“${esc(prose(node.evidence_sentence))}”</p>
              <footer class="ds-text-callout ds-fg-secondary" data-quote-source>${esc(node.evidence_refs.join(' · '))}</footer></blockquote>`
         : ''
     }
@@ -319,7 +334,7 @@ function renderInspector(data: EgoGraphPayload) {
           .map(
             (e, i) => `<div class="ml-ex-card">
               <span class="ds-text-body-em">${name(e.source)} <span class="ds-fg-key">${esc(e.predicate_label)}</span> ${name(e.target)}${e.weight > 1 ? ` ×${e.weight}` : ''}</span>
-              <span class="ds-text-callout ds-fg-secondary">${e.evidence_sentence ? `“${esc(e.evidence_sentence)}” · ` : ''}<span data-relation="${i}">${esc(e.source_label)}</span></span>
+              <span class="ds-text-callout ds-fg-secondary">${e.evidence_sentence ? `“${esc(prose(e.evidence_sentence))}” · ` : ''}<span data-relation="${i}">${esc(e.source_label)}</span></span>
             </div>`,
           )
           .join('') || '<span class="ds-text-callout ds-fg-secondary">Chưa có quan hệ được nêu rõ.</span>'
@@ -347,7 +362,7 @@ async function loadPassages(data: EgoGraphPayload, stated: EgoEdge[]) {
     if (seq !== passageSeq) return;
     list.innerHTML = errorState('Không tải được đoạn nguồn', err, { retry: true });
     onRetry(list, () => loadPassages(data, stated));
-    return;
+    return rendered();
   }
   if (seq !== passageSeq) return;
 
@@ -366,7 +381,7 @@ async function loadPassages(data: EgoGraphPayload, stated: EgoEdge[]) {
           .map(
             (r, i) => `<a class="ml-ex-card" href="${esc(hrefs[i].href)}">
               <span class="ds-text-callout-em ml-ex-file" title="${esc(r.filename)}">${esc(r.filename)}</span>
-              <span class="ds-text-callout ds-fg-secondary">${snippet(r.text, node.name)}</span>
+              <span class="ds-text-callout ds-fg-secondary">${snippet(r.text, r.filename, node.name)}</span>
               ${hrefs[i].exact ? '' : '<span class="ds-text-callout ds-fg-secondary">Không xác định được vị trí đoạn: mở đầu tệp.</span>'}
             </a>`,
           )
@@ -378,6 +393,8 @@ async function loadPassages(data: EgoGraphPayload, stated: EgoEdge[]) {
     }
   };
   await draw(4);
+  if (seq !== passageSeq) return;
+  rendered();
 
   // Name the file of the quoted sentence, and link each relation to its passage.
   const link = async (row: Passage) => `<a href="${esc((await passageHref(row.document_id, row.version, row.id)).href)}">${esc(row.filename)}</a>`;
@@ -445,7 +462,6 @@ async function loadEntityTable() {
     if (seq !== tableSeq) return;
     tableRows = data.rows;
     tableTotal = data.total;
-    tablePage = 0;
     state.innerHTML = tableRows.length
       ? ''
       : emptyState({
@@ -454,6 +470,7 @@ async function loadEntityTable() {
           iconName: 'searchOff',
         });
     renderTable();
+    rendered();
   } catch (err) {
     if (seq !== tableSeq) return;
     tableRows = [];
@@ -461,6 +478,7 @@ async function loadEntityTable() {
     renderTable();
     state.innerHTML = errorState('Không tải được bảng thực thể', err, { retry: true });
     onRetry(state, loadEntityTable);
+    rendered();
   }
 }
 
@@ -491,7 +509,7 @@ function renderTable() {
         </th>
         <td>${typeBadge(r.type)}</td>
         <td class="is-num" data-label="Lần nhắc">${r.mentions}</td>
-        <td>${r.evidence_sentence ? `<span class="ds-text-body">“${esc(r.evidence_sentence)}”</span> ` : ''}<span class="ds-text-callout ds-fg-secondary">${source || '—'}</span></td>
+        <td>${r.evidence_sentence ? `<span class="ds-text-body">“${esc(prose(r.evidence_sentence))}”</span> ` : ''}<span class="ds-text-callout ds-fg-secondary">${source || '—'}</span></td>
       </tr>`;
     })
     .join('');
@@ -509,12 +527,41 @@ function sortTable(sort: Sort) {
   renderTable();
 }
 
+/** Another server, tenant or key: nothing read with the old one may stay on the page. */
+function forget() {
+  topicSeq++;
+  egoSeq++;
+  passageSeq++;
+  tableSeq++;
+  chunkIndexes.clear();
+  selectedTopicId = null;
+  $('topic-treemap-container').replaceChildren();
+  $('topic-detail-panel').replaceChildren();
+  $('topic-summary-meta').textContent = '';
+  egoEntity = '';
+  $input('ego-entity-input').value = '';
+  for (const id of ['ego-suggestions', 'ego-entity-datalist', 'ego-inspector', 'ego-alt-body']) $(id).replaceChildren();
+  graphMessage('');
+  tableRows = [];
+  tableTotal = 0;
+  tablePage = 0;
+  $input('ent-table-q').value = '';
+  $('ent-table-state').replaceChildren();
+  renderTable();
+  // Another tab can change the identity while this screen is open: read again.
+  if (shownView && lastRoute) {
+    shownView = null;
+    show(lastRoute);
+  }
+}
+
 // ---------- Screen ----------
 const tabs = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[data-explore-view]'));
 const viewOf = (tab: HTMLElement) => (Object.keys(PANELS) as ExploreView[]).find((v) => PANELS[v] === tab.dataset.exploreView)!;
 const openView = (view: ExploreView) => navigate(links.explore(view, view === 'do-thi' ? egoEntity : undefined));
 
 export function init() {
+  onIdentityChange(forget);
   mountPipelineBar($('explore-pipeline'), 'triThuc');
 
   for (const [index, tab] of tabs().entries()) {
@@ -565,13 +612,18 @@ export function init() {
 
   $('ent-table-q').addEventListener('input', () => {
     window.clearTimeout(searchTimer);
+    tablePage = 0;
     searchTimer = window.setTimeout(loadEntityTable, 180);
   });
   typeMenu('ent-table-type', (type) => {
     tableType = type;
+    tablePage = 0;
     loadEntityTable();
   });
-  bindSwitch('ent-table-clean', loadEntityTable);
+  bindSwitch('ent-table-clean', () => {
+    tablePage = 0;
+    loadEntityTable();
+  });
   const sortButton = $('ent-table-sort');
   sortButton.innerHTML = `<span data-label></span>${icon('chevronDown', { size: 10 })}`;
   sortButton.addEventListener('click', () =>
@@ -595,12 +647,14 @@ export function show(route: Route) {
   // "#/tri-thuc" alone goes back to the view used last.
   if (!route.view) return navigate(links.explore(activeView), { replace: true });
   const view = route.view;
+  lastRoute = route;
   // The address must name what is on screen.
   if (view === 'do-thi' && !route.query.get('thuc-the') && egoEntity) {
     return navigate(links.explore(view, egoEntity), { replace: true });
   }
   const entering = shownView !== view;
   activeView = shownView = view;
+  scrollPending = true;
   if (entering) chunkIndexes.clear(); // documents may have been processed again meanwhile
 
   $('explore-subtitle').textContent = SUBTITLES[view];
@@ -618,9 +672,10 @@ export function show(route: Route) {
   if (!entity) {
     egoSeq++;
     $('ego-suggestions').hidden = false;
-    return graphMessage(
+    graphMessage(
       emptyState({ title: 'Chọn một thực thể để xem liên kết', description: 'Gõ tên vào ô tìm kiếm hoặc chọn một gợi ý ở trên.', iconName: 'graph' }),
     );
+    return rendered();
   }
   if (entity !== egoEntity) {
     egoDepth = 1;
@@ -631,6 +686,7 @@ export function show(route: Route) {
 
 export function hide() {
   shownView = null;
+  scrollPending = false;
   topicSeq++;
   egoSeq++;
   passageSeq++;

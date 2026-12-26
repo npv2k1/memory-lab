@@ -1,6 +1,7 @@
-import { apiFetch } from '../core/api';
+import { apiFetch, onIdentityChange } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
 import type { Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { confirmDialog } from '../ui/dialog';
 import { skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
@@ -14,6 +15,14 @@ let seq = 0;
 let visible = false;
 let timer: number | undefined;
 let logsCache: any[] = [];
+let scrollPending = false;
+
+/** The scroll position is put back once per visit, after the rows are in the page. */
+function rendered() {
+  if (!scrollPending) return;
+  scrollPending = false;
+  restoreScroll();
+}
 
 function logSummary(e: any): string {
   const a = e.attrs || {};
@@ -52,11 +61,13 @@ async function loadActionLogs() {
     tbody.innerHTML = logsCache.length
       ? logsCache.map(logRow).join('')
       : wholeRow('<p class="ds-text-callout ds-fg-secondary">Chưa có action nào khớp bộ lọc.</p>');
+    rendered();
   } catch (err) {
     if (mine !== seq) return;
     $('logs-meta').textContent = '';
     tbody.innerHTML = wholeRow('');
     showError(tbody.querySelector('td')!, 'Không tải được action log', err, loadActionLogs);
+    rendered();
   }
 }
 
@@ -88,6 +99,14 @@ function syncAutoRefresh() {
 }
 
 export function init() {
+  onIdentityChange(() => {
+    seq++;
+    logsCache = [];
+    $('logs-tbody').replaceChildren();
+    $('logs-meta').textContent = '';
+    $input('logs-request-id').value = '';
+    if (visible) loadActionLogs();
+  });
   $('logs-tbody').addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement;
     const rid = target.closest<HTMLElement>('[data-log-rid]')?.dataset.logRid;
@@ -133,6 +152,7 @@ export function init() {
 
 export function show(_route: Route) {
   visible = true;
+  scrollPending = true;
   canWrite().then((writable) => ($('btn-logs-clear').hidden = !writable));
   loadActionLogs();
   syncAutoRefresh();
@@ -140,6 +160,7 @@ export function show(_route: Route) {
 
 export function hide() {
   visible = false;
+  scrollPending = false;
   seq++;
   syncAutoRefresh();
 }

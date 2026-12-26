@@ -1,5 +1,5 @@
 import { EmbeddingAtlasCanvas, type AtlasPayload, type AtlasPoint } from '../atlas';
-import { apiFetch } from '../core/api';
+import { apiFetch, onIdentityChange } from '../core/api';
 import { $, $select, esc } from '../core/dom';
 import type { Route } from '../core/router';
 import { emptyState, skeleton } from '../ui/states';
@@ -52,6 +52,14 @@ export function init() {
     onSelectPoint: showSelected,
     onBrushChange: () => {},
     onClusterClick: () => {},
+  });
+  onIdentityChange(() => {
+    seq++;
+    showSelected(null);
+    $('dev-atlas-selected').replaceChildren();
+    engine!.clear();
+    setState('');
+    if (!$('screen-dev-atlas').hidden) loadAtlas();
   });
   $('btn-dev-atlas-reload').addEventListener('click', loadAtlas);
   $('dev-atlas-source').addEventListener('change', loadAtlas);

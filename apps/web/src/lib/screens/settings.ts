@@ -1,7 +1,8 @@
-import { apiFetch, getConnection, jsonBody, setConnection } from '../core/api';
+import { ApiError, apiFetch, getConnection, jsonBody, onIdentityChange, setConnection } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
 import { formatBytes, formatDateTime, formatNumber } from '../core/format';
 import type { Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { isDevMode, refreshSummary, setDevMode } from '../core/store';
 import { getTheme, setTheme, type Theme } from '../core/theme';
 import { driveApi, type DriveSettings, type Space } from '../core/types';
@@ -35,6 +36,9 @@ let overridden = false;
 
 /** A wrong API address answers with a web page: say so instead of printing its HTML. */
 function messageOf(err: unknown): string {
+  const status = err instanceof ApiError ? err.status : 0;
+  if (status === 401) return 'Máy chủ yêu cầu khoá API, hãy nhập ở mục Kết nối API';
+  if (status === 403) return 'Tài khoản hiện tại không được phép làm việc này';
   const message = (err as Error).message;
   return message.trimStart().startsWith('<') ? 'Địa chỉ này trả về trang HTML, không phải API' : message;
 }
@@ -250,7 +254,7 @@ async function loadDriveSettings(): Promise<boolean> {
     connectionStatus('is-ok', 'Đã kết nối');
     renderDriveLimits(settings);
     applyRole();
-    loadSpaces();
+    await loadSpaces();
     return true;
   } catch (err) {
     if (mine !== seq) return false;
@@ -369,12 +373,35 @@ async function loadStorageStatus() {
 
 /* ---------- Screen ---------- */
 
-function loadAll(): Promise<boolean> {
+/** Resolves when every section is filled; false when the server could not be reached. */
+async function loadAll(): Promise<boolean> {
   seq++;
-  loadEmbeddingSettings();
-  loadFeatureSettings();
-  loadStorageStatus();
-  return loadDriveSettings();
+  const [connected] = await Promise.all([loadDriveSettings(), loadEmbeddingSettings(), loadFeatureSettings(), loadStorageStatus()]);
+  return connected;
+}
+
+/** Another server, tenant or key: nothing read with the old one may stay on the page. */
+function forget() {
+  seq++;
+  canEdit = true; // until the new identity says otherwise
+  featureKeys = {};
+  savedFeatures = null;
+  overridden = false;
+  applyRole();
+  $('emb-settings-form').hidden = true;
+  $('emb-test-result').textContent = '';
+  $('emb-active-summary').textContent = '';
+  for (const id of ['drive-limits', 'set-space-list', 'storage-total', 'storage-usage']) $(id).replaceChildren();
+
+  // Changed in another tab while this screen is open. The connection form loads by itself, before this runs.
+  const cleared = seq;
+  queueMicrotask(() => {
+    if (cleared !== seq || $('screen-settings').hidden) return;
+    const { endpoint, tenant } = getConnection();
+    $input('api-endpoint').value = endpoint;
+    $input('tenant-id').value = tenant;
+    loadAll();
+  });
 }
 
 function toggleSwitch(button: HTMLElement): boolean {
@@ -428,6 +455,7 @@ function initFeatureForm() {
 }
 
 export function init() {
+  onIdentityChange(forget);
   const connection = getConnection();
   $input('api-endpoint').value = connection.endpoint;
   $input('tenant-id').value = connection.tenant;
@@ -490,7 +518,10 @@ export function show(_route: Route) {
   theme.set(getTheme());
   $('dev-mode-toggle').setAttribute('aria-checked', String(isDevMode()));
   $('emb-test-result').textContent = '';
-  loadAll();
+  const visit = seq + 1; // the number loadAll is about to take
+  loadAll().then(() => {
+    if (visit === seq) restoreScroll();
+  });
 }
 
 export function hide() {

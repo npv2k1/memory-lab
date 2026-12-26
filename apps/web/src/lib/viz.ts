@@ -92,6 +92,19 @@ export function typeBadge(type: string): string {
   return `<span class="ds-badge ml-ex-type ml-ex-type--${tone}">${label}</span>`;
 }
 
+/** A passage as prose: without Markdown heading, bold, code, list and quote markers. Code files keep their text. */
+export function prose(text: string, source = ''): string {
+  if (/\.(py|js|ts|tsx|jsx|java|go|rs|c|h|cpp|cs|rb|php|sh|sql|ya?ml|json|toml|css)$/i.test(source)) return text;
+  return text
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1') // links and images keep their label
+    .replace(/^\s*(?:```.*|\|?[\s:|-]*-{3}[\s:|-]*)$/gm, '') // code fences, rules, table separators
+    .replace(/(^|\s)#{1,6}(?=\s)/g, '$1') // the server may have joined lines, so not only at line starts
+    .replace(/^\s*(?:[-*+]|>)\s+/gm, '')
+    .replace(/\*\*(?=\S)([^\n]*?\S)\*\*/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .trim();
+}
+
 // ---------- Topic treemap ----------
 const TILE_TONES = ['blue', 'green', 'orange', 'purple', 'teal', 'pink', 'indigo', 'brown'];
 
@@ -389,7 +402,7 @@ export class EgoGraphRenderer {
     this.tips.set(
       g,
       `<strong>${esc(node.name)}</strong><span class="ml-ex-tip-meta">${type} · ${node.mentions} lần nhắc</span>` +
-        (node.evidence_sentence ? `<span>“${esc(node.evidence_sentence)}”</span>` : ''),
+        (node.evidence_sentence ? `<span>“${esc(prose(node.evidence_sentence))}”</span>` : ''),
     );
     const box = { node, el: g, x: 0, y: 0, w: 0, h: 0, explicit };
 

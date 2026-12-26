@@ -13,5 +13,5 @@ export async function canWrite(): Promise<boolean> {
 
 export function showError(box: HTMLElement, title: string, err: unknown, retry: () => void): void {
   box.innerHTML = errorState(title, err, { retry: true });
-  box.querySelector('[data-retry]')?.addEventListener('click', retry);
+  box.querySelector('[data-retry]')?.addEventListener('click', retry); // a sign-in error has a link instead
 }

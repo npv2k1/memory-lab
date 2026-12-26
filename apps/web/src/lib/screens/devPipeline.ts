@@ -1,6 +1,7 @@
-import { apiFetch, jsonBody } from '../core/api';
+import { apiFetch, jsonBody, onIdentityChange } from '../core/api';
 import { $, esc } from '../core/dom';
 import type { Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { emptyState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 import { canWrite, showError } from './devCommon';
@@ -11,6 +12,14 @@ const HINT = 'Bấm vào manifest / normalized / chunks / enriched ở danh sác
 let listSeq = 0;
 let artifactSeq = 0;
 let shown: { run: string; art: string } | null = null;
+let scrollPending = false;
+
+/** The scroll position is put back once per visit, after the list is in the page. */
+function rendered() {
+  if (!scrollPending) return;
+  scrollPending = false;
+  restoreScroll();
+}
 
 function markShown() {
   document.querySelectorAll<HTMLButtonElement>('#dev-runs-list [data-view-art]').forEach((btn) => {
@@ -54,7 +63,7 @@ async function loadRuns() {
     if (shown && !runs.some((r: any) => r.pipeline_run_id === shown!.run)) clearViewer();
     if (!runs.length) {
       list.innerHTML = emptyState({ title: 'Chưa có pipeline run nào', description: 'Xử lý một tài liệu để thấy các giai đoạn của nó ở đây.', iconName: 'list' });
-      return;
+      return rendered();
     }
     const names = new Map<string, string>(docs.map((d: any) => [`${d.id}:${d.version}`, d.filename]));
     list.innerHTML = [...runs]
@@ -62,8 +71,11 @@ async function loadRuns() {
       .map((r: any) => runCard(r, names.get(`${r.document_id}:${r.version}`) || `doc:${String(r.document_id || '').slice(0, 8)}`, writable))
       .join('');
     markShown();
+    rendered();
   } catch (err) {
-    if (mine === listSeq) showError(list, 'Không tải được danh sách phiên chạy', err, loadRuns);
+    if (mine !== listSeq) return;
+    showError(list, 'Không tải được danh sách phiên chạy', err, loadRuns);
+    rendered();
   }
 }
 
@@ -98,6 +110,12 @@ async function invalidate(button: HTMLButtonElement) {
 }
 
 export function init() {
+  onIdentityChange(() => {
+    listSeq++;
+    clearViewer();
+    $('dev-runs-list').replaceChildren();
+    if (!$('screen-dev-pipeline').hidden) loadRuns();
+  });
   $('btn-dev-refresh-runs').addEventListener('click', loadRuns);
   $('dev-runs-list').addEventListener('click', (ev) => {
     const button = (ev.target as Element).closest('button');
@@ -108,9 +126,11 @@ export function init() {
 }
 
 export function show(_route: Route) {
+  scrollPending = true;
   loadRuns();
 }
 
 export function hide() {
+  scrollPending = false;
   listSeq++;
 }
