@@ -13,6 +13,7 @@ import { emptyState, errorState } from '../ui/states';
 import { createSwitch } from '../ui/switch';
 import { toast } from '../ui/toast';
 import { emptyTrash, fileMenu, folderMenu, newFolder, share, type ActionContext } from './driveActions';
+import { createThumbs } from './driveThumbs';
 import { createUploader, picked, readDrop, type Dropped, type UploadTarget } from './driveUpload';
 import {
   KINDS, NEAR_QUOTA, SORTS, STATE_FILTERS,
@@ -52,6 +53,7 @@ let pollFailed = false;
 const sharings = new Map<string, Sharing | string | null>();
 /** Last HTML written into each container: unchanged parts keep their nodes, focus and animation. */
 const written = new Map<string, string>();
+const thumbs = createThumbs(() => [$('drive-body'), $('drive-panel')]);
 let versionTarget: DriveFile | null = null;
 let uploader: ReturnType<typeof createUploader>;
 let sourceSwitch: ReturnType<typeof createSwitch>;
@@ -107,6 +109,7 @@ function write(id: string, html: string): boolean {
   const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[data-fk]');
   const key = focused && root.contains(focused) ? focused.dataset.fk! : '';
   root.innerHTML = html;
+  if (id === 'drive-body' || id === 'drive-panel') thumbs.sync(); // boxes came or went
   if (key) root.querySelector<HTMLElement>(`[data-fk="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
   return true;
 }
@@ -343,9 +346,9 @@ function renderPanel() {
   const file = selectedFile();
   panel.hidden = !file;
   $('screen-drive').classList.toggle('has-panel', Boolean(file));
-  if (!file) return void write('drive-panel', '');
-  const key = `files/${file.id}`;
-  write('drive-panel', panelHtml(file, data!.listing.space, sharings.get(key) ?? null));
+  const key = `files/${file?.id}`;
+  write('drive-panel', file ? panelHtml(file, data!.listing.space, sharings.get(key) ?? null) : '');
+  if (!file) return;
   if (!sharings.has(key)) loadSharing('files', file.id, renderPanel);
 }
 
@@ -417,6 +420,11 @@ async function onDrop(ev: DragEvent) {
 }
 
 // ---------- Events ----------
+/** On the window: a mouse click on a row leaves the focus on the page itself. */
+function onEscape(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && !ev.defaultPrevented && selected && !document.querySelector('dialog[open], .ds-menu__panel')) select(null);
+}
+
 function clearFilters() {
   query = '';
   kind = '';
@@ -579,12 +587,24 @@ function bindEvents() {
   });
   delegate(root, 'click', '[data-panel-close]', () => select(null));
   delegate(root, 'click', '[data-panel-share]', () => share('files', selected!, context()));
-  root.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && selected && !document.querySelector('dialog[open], .ds-menu__panel')) select(null);
-  });
+}
+
+/** The long hint is cut in a narrow field (info panel open): say less there. */
+function fitSearchHint() {
+  const input = $input('drive-search');
+  const long = input.placeholder;
+  const pen = document.createElement('canvas').getContext('2d')!;
+  new ResizeObserver(() => {
+    if (!input.offsetWidth) return; // hidden
+    const style = getComputedStyle(input);
+    pen.font = style.font;
+    const room = input.offsetWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 4;
+    input.placeholder = pen.measureText(long).width > room ? 'Tìm tệp' : long;
+  }).observe(input);
 }
 
 export function init() {
+  fitSearchHint();
   mountPipelineBar($('drive-pipeline'), 'tep');
   const segmented = createSegmented<View>({
     label: 'Kiểu xem',
@@ -630,6 +650,7 @@ export function show(route: Route) {
   if (!visible) {
     window.addEventListener('dragover', onDragOver);
     window.addEventListener('drop', onDrop);
+    window.addEventListener('keydown', onEscape);
   }
   visible = true;
   const moved = next !== folderId;
@@ -653,6 +674,11 @@ export function hide() {
   window.clearTimeout(pollTimer);
   window.clearTimeout(searchTimer);
   hideDrop();
+  thumbs.release();
+  // What was drawn with the released pictures is drawn again on the next visit.
+  written.delete('drive-body');
+  written.delete('drive-panel');
   window.removeEventListener('dragover', onDragOver);
   window.removeEventListener('drop', onDrop);
+  window.removeEventListener('keydown', onEscape);
 }

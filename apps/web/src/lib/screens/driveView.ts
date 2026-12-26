@@ -203,8 +203,14 @@ const ART: Record<Kind, string> = {
   archive: '<div class="ml-art ml-art-zip"><span><i></i></span></div>',
 };
 
+/** Bitmaps the browser draws itself (not SVG), small enough to be fetched whole for a thumbnail. */
+const BITMAPS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp'];
+const THUMB_MAX_BYTES = 8 * 1024 * 1024;
+
 export function thumbHtml(file: DriveFile): string {
-  return `<div class="ml-thumb"><span class="ds-badge ds-badge--neutral ml-thumb__badge">${esc(fileTypeMeta(file.extension).label)}</span>${ART[file.kind] ?? page}</div>`;
+  const picture = BITMAPS.includes(file.extension.toLowerCase()) && file.size_bytes <= THUMB_MAX_BYTES;
+  const source = picture ? ` data-thumb="${esc(file.id)}" data-version="${esc(file.version)}"` : '';
+  return `<div class="ml-thumb"${source}><span class="ds-badge ds-badge--neutral ml-thumb__badge">${esc(fileTypeMeta(file.extension).label)}</span>${ART[file.kind] ?? page}</div>`;
 }
 
 function gridMeta(file: DriveFile): string {
