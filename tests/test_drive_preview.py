@@ -509,8 +509,10 @@ def test_extract_keeps_the_structure_and_reports_what_is_left_out(app):
         "Nhận/Hồ sơ/a.txt", "Nhận/Hồ sơ/sâu/hơn/b.md", "Nhận/Hồ sơ/sâu/c.txt"
     }
     assert {s["name"] for s in result["skipped"]} == {"copy.txt", "dup.txt", "empty.txt", "../evil.txt"}
-    again = extract_file(app, archive).json()
-    assert again["folder"]["name"] == "Hồ sơ (2)" and again["files"] == 0
+    folders = app.get("/drive/folders").json()
+    again = extract_file(app, archive)  # nothing new to store: refused, and no empty folder stays behind
+    assert again.status_code == 409 and "cùng nội dung" in again.json()["detail"]
+    assert app.get("/drive/folders").json() == folders
 
 
 def test_extract_refuses_what_is_not_a_zip_and_makes_no_folder(app):

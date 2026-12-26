@@ -223,6 +223,10 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         if first:
             # One after the other: an entry's file is closed once the next one is asked for.
             file_ids = _store_entries(svc, root, chain([first], entries), ctx.actor, skipped)
+        if not file_ids:  # for example the same archive extracted twice
+            svc.drive.delete_folder(root.id)
+            reason = skipped[0]["reason"] if skipped else "tệp nén rỗng"
+            raise HTTPException(409, f"Không giải nén được tệp nào: {reason}")
         return {
             "folder": svc.drive.folder_view(root),
             "files": len(file_ids),

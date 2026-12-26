@@ -70,7 +70,10 @@ export function openDialog({ title, subtitle, body, footer, id }: DialogOptions)
   }
 
   const closed = new Promise<string>((resolve) => {
+    const dismiss = () => el.close(); // Back or a link inside: the dialog belongs to the page it opened on
+    window.addEventListener('hashchange', dismiss);
     el.addEventListener('close', () => {
+      window.removeEventListener('hashchange', dismiss);
       el.remove();
       if (opener?.isConnected) opener.focus();
       resolve(el.returnValue);
