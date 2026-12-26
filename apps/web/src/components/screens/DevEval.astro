@@ -1,48 +1,63 @@
-<section id="screen-dev-eval" class="screen screen-wide" hidden>
-  <div class="page-header">
-    <div>
-      <h1 class="page-title">Thử nghiệm &amp; Đánh giá (Eval)</h1>
-      <p class="page-subtitle">Tạo bộ dữ liệu kiểm thử, đo Recall@K, MRR, nDCG@K và so sánh các cấu hình truy xuất.</p>
-    </div>
-  </div>
+---
+import { icon } from '../../lib/ui/icons';
 
-  <div class="form-grid-2" style="margin-bottom:20px;">
-    <form id="eval-dataset-form" class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
-      <strong>1. Tạo bộ dữ liệu đánh giá</strong>
-      <input id="eval-ds-name" class="input" placeholder="Tên dataset (VD: Bộ câu hỏi quy trình)" required />
-      <textarea id="eval-ds-cases" class="textarea" rows="5" placeholder='[{"query": "PostgreSQL", "relevant_substrings": ["PostgreSQL"]}]' required></textarea>
-      <div style="display:flex;gap:8px;">
-        <button type="button" class="btn btn-sm" id="btn-eval-sample">Điền mẫu</button>
-        <button type="submit" class="btn btn-primary btn-sm">Tạo dataset</button>
+const chevron = icon('chevronDown', { size: 14, className: 'ds-select-wrap__chevron' });
+---
+<section id="screen-dev-eval" hidden>
+  <div class="ml-content ml-dev">
+    <header class="ml-dev__head">
+      <div>
+        <h1 class="ds-text-large-title-em">Thử nghiệm &amp; Eval</h1>
+        <p class="ds-text-title-3 ds-fg-secondary">Tạo bộ dữ liệu kiểm thử, đo Recall@K, MRR, nDCG@K và so sánh các cấu hình truy xuất.</p>
       </div>
-    </form>
+    </header>
 
-    <form id="eval-run-form" class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
-      <strong>2. Chạy đánh giá</strong>
-      <input id="eval-run-name" class="input" placeholder="Tên lần chạy (VD: Hybrid RRF v1)" required />
-      <select id="eval-run-dataset" class="select" required></select>
-      <div class="form-grid-2">
-        <select id="eval-run-target" class="select">
-          <option value="documents">Tài liệu</option>
-          <option value="memory">Ký ức</option>
-        </select>
-        <select id="eval-run-mode" class="select">
-          <option value="hybrid">Hybrid</option>
-          <option value="dense">Dense</option>
-          <option value="sparse">Sparse</option>
-          <option value="graph">Graph</option>
-        </select>
-      </div>
-      <button type="submit" class="btn btn-primary btn-sm">Chạy benchmark</button>
-    </form>
-  </div>
+    <div class="ml-dev__forms">
+      <form id="eval-dataset-form" class="ml-group ml-dev__form">
+        <h2 class="ds-text-body-em">1. Tạo bộ dữ liệu đánh giá</h2>
+        <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Tên bộ dữ liệu</span>
+          <input id="eval-ds-name" class="ds-input" placeholder="VD: Bộ câu hỏi quy trình" required /></label>
+        <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Câu hỏi (JSON)</span>
+          <textarea id="eval-ds-cases" class="ds-textarea ml-code" rows="6" spellcheck="false" placeholder='[{"query": "PostgreSQL", "relevant_substrings": ["PostgreSQL"]}]' required></textarea></label>
+        <div class="ml-dev__actions">
+          <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-eval-sample">Điền mẫu</button>
+          <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm">Tạo dataset</button>
+        </div>
+      </form>
 
-  <div class="card card-pad">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-      <strong>Báo cáo đánh giá</strong>
-      <button type="button" class="btn btn-sm" id="btn-eval-compare">So sánh các báo cáo đã chọn</button>
+      <form id="eval-run-form" class="ml-group ml-dev__form">
+        <h2 class="ds-text-body-em">2. Chạy đánh giá</h2>
+        <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Tên lần chạy</span>
+          <input id="eval-run-name" class="ds-input" placeholder="VD: Hybrid RRF v1" required /></label>
+        <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Bộ dữ liệu</span>
+          <span class="ds-select-wrap"><select id="eval-run-dataset" class="ds-select" required></select><Fragment set:html={chevron} /></span></label>
+        <div class="ml-dev__pair">
+          <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Tìm trong</span>
+            <span class="ds-select-wrap"><select id="eval-run-target" class="ds-select">
+              <option value="documents">Tài liệu</option>
+              <option value="memory">Ký ức</option>
+            </select><Fragment set:html={chevron} /></span></label>
+          <label class="ml-dev__field"><span class="ds-text-callout ds-fg-secondary">Cách tìm</span>
+            <span class="ds-select-wrap"><select id="eval-run-mode" class="ds-select">
+              <option value="hybrid">Hybrid</option>
+              <option value="dense">Dense</option>
+              <option value="sparse">Sparse</option>
+              <option value="graph">Graph</option>
+            </select><Fragment set:html={chevron} /></span></label>
+        </div>
+        <div class="ml-dev__actions">
+          <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm">Chạy benchmark</button>
+        </div>
+      </form>
     </div>
-    <div id="eval-reports-list"></div>
-    <div id="eval-compare-out" style="margin-top:14px;"></div>
+
+    <section class="ml-group" aria-labelledby="eval-reports-title">
+      <div class="ml-row ml-dev__reports-head">
+        <h2 id="eval-reports-title" class="ds-text-body-em">Báo cáo đánh giá</h2>
+        <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-eval-compare">So sánh các báo cáo đã chọn</button>
+      </div>
+      <div id="eval-reports-list"></div>
+      <div id="eval-compare-out"></div>
+    </section>
   </div>
 </section>

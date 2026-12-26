@@ -1,10 +1,15 @@
 import { apiFetch, getConnection, jsonBody, setConnection } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
-import { formatBytes, formatDateTime } from '../core/format';
+import { formatBytes, formatDateTime, formatNumber } from '../core/format';
 import type { Route } from '../core/router';
 import { isDevMode, refreshSummary, setDevMode } from '../core/store';
+import { getTheme, setTheme, type Theme } from '../core/theme';
+import { driveApi, type DriveSettings, type Space } from '../core/types';
 import { DEFAULT_SIZES } from '../reprocess';
 import { checkHealth } from '../shell';
+import { createSegmented } from '../ui/segmented';
+import { errorState, skeleton } from '../ui/states';
+import { createSwitch } from '../ui/switch';
 import { toast } from '../ui/toast';
 
 const EMB_PRESETS: Record<string, { provider: string; base_url: string; model: string }> = {
@@ -13,38 +18,74 @@ const EMB_PRESETS: Record<string, { provider: string; base_url: string; model: s
   lmstudio: { provider: 'lmstudio', base_url: 'http://host.docker.internal:1234/v1', model: 'text-embedding-nomic-embed-text-v1.5' },
   openrouter: { provider: 'openrouter', base_url: 'https://openrouter.ai/api/v1', model: 'openai/text-embedding-3-small' },
 };
+const ROLES: Record<string, string> = { admin: 'Quản trị', editor: 'Biên tập', viewer: 'Chỉ xem' };
+const SOURCES: Record<string, { label: string; tone: string }> = {
+  upload: { label: 'Tải lên', tone: 'var(--keyColor)' },
+  web: { label: 'Từ web', tone: 'var(--systemOrange)' },
+};
 
-async function loadEmbeddingSettings() {
-  try {
-    const data = await apiFetch('/settings/embedding');
-    const cfg = data.active || data;
-    $select('emb-provider').value = cfg.provider || 'custom';
-    $input('emb-base-url').value = cfg.base_url || '';
-    $input('emb-model').value = cfg.model || '';
-    $input('emb-api-key').value = '';
-    // Settings saved here override EMBEDDING_* in .env until the saved file is removed.
-    const source = cfg.source === 'persisted'
-      ? `đã lưu từ UI${cfg.updated_at ? ` lúc ${formatDateTime(cfg.updated_at)}` : ''}, ghi đè EMBEDDING_* trong .env`
-      : 'từ .env (EMBEDDING_*)';
-    $('emb-active-summary').textContent = `Đang dùng: ${cfg.model} (${cfg.provider || 'custom'} · ${cfg.base_url}) · Nguồn: ${source}`;
-  } catch (err: any) {
-    $('emb-active-summary').textContent = `Không thể đọc cấu hình embedding: ${err.message}`;
-  }
+let seq = 0; // bumped on every reload and on leaving: late answers are dropped
+let canEdit = true;
+let busy = false;
+let unit: ReturnType<typeof createSegmented<string>>;
+let theme: ReturnType<typeof createSegmented<Theme>>;
+let featureKeys: Record<string, boolean> = {};
+let savedFeatures: Record<string, unknown> | null = null;
+let overridden = false;
+
+/** A wrong API address answers with a web page: say so instead of printing its HTML. */
+function messageOf(err: unknown): string {
+  const message = (err as Error).message;
+  return message.trimStart().startsWith('<') ? 'Địa chỉ này trả về trang HTML, không phải API' : message;
 }
 
-const featureFields = () => Array.from(document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-feature]'));
-let featureKeys: Record<string, boolean> = {};
-let savedFeatures: Record<string, unknown> = {};
+function onRetry(box: HTMLElement, retry: () => void) {
+  box.querySelector('[data-retry]')?.addEventListener('click', retry);
+}
 
-function readFeatureField(el: HTMLInputElement | HTMLSelectElement) {
-  if (el instanceof HTMLInputElement && el.type === 'checkbox') return el.checked;
-  if (el.type === 'number') return el.value === '' ? null : Number(el.value);
-  return el.value;
+function showError(box: HTMLElement, title: string, err: unknown, retry: () => void) {
+  box.innerHTML = `<div class="ml-group">${errorState(title, messageOf(err), { retry: true })}</div>`;
+  onRetry(box, retry);
+}
+
+/* ---------- Features (search, memory, indexing) ---------- */
+
+const featureFields = () => Array.from(document.querySelectorAll<HTMLElement>('#feat-form [data-feature]'));
+
+function readFeatureField(el: HTMLElement): unknown {
+  if (el.getAttribute('role') === 'switch') return el.getAttribute('aria-checked') === 'true';
+  if (el === unit.el) return unit.value;
+  const field = el as HTMLInputElement | HTMLSelectElement;
+  if (field.type === 'number') return field.value === '' ? null : Number(field.value);
+  return field.value;
+}
+
+function writeFeatureField(el: HTMLElement, value: any) {
+  if (el.getAttribute('role') === 'switch') el.setAttribute('aria-checked', String(Boolean(value)));
+  else if (el === unit.el) unit.set(value);
+  else (el as HTMLInputElement).value = value ?? '';
+}
+
+function changedFeatures(): Record<string, unknown> {
+  if (!savedFeatures) return {};
+  return Object.fromEntries(
+    featureFields()
+      .map((el) => [el.dataset.feature!, readFeatureField(el)] as const)
+      .filter(([name, value]) => value !== savedFeatures![name]),
+  );
+}
+
+function updateSaveBar() {
+  const count = Object.keys(changedFeatures()).length;
+  $('feat-count').textContent = count ? `${count} thay đổi chưa lưu` : 'Chưa có thay đổi';
+  $('feat-count').parentElement!.classList.toggle('is-dirty', count > 0);
+  $<HTMLButtonElement>('btn-feat-save').disabled = !canEdit || !count || busy;
+  $<HTMLButtonElement>('btn-feat-reset').disabled = !canEdit || !overridden || busy;
 }
 
 function updateFeatureKeyWarning() {
   const missing = [
-    $select('feat-reranker').value === 'cross_encoder' && !featureKeys.cross_encoder && 'Cross-encoder sẽ dùng rerank nội bộ',
+    $select('feat-reranker').value === 'cross_encoder' && !featureKeys.cross_encoder && 'Model rerank sẽ được thay bằng rerank nội bộ',
     $select('feat-classifier').value === 'decisions' && !featureKeys.decisions && 'Decisions API sẽ dùng luật từ khoá',
   ].filter(Boolean);
   $('feat-key-warning').hidden = !missing.length;
@@ -54,54 +95,51 @@ function updateFeatureKeyWarning() {
 function showFeatureSettings(data: any) {
   featureKeys = data.provider_keys;
   savedFeatures = data.settings;
-  featureFields().forEach((el) => {
-    const value = data.settings[el.dataset.feature!];
-    if (el instanceof HTMLInputElement && el.type === 'checkbox') el.checked = value;
-    else el.value = value ?? '';
-  });
-  $('feat-summary').textContent = data.overridden.length
-    ? `Đã lưu lúc ${formatDateTime(data.updated_at)}, ghi đè mặc định trong .env`
-    : 'Đang dùng mặc định trong .env';
+  overridden = data.overridden.length > 0;
+  featureFields().forEach((el) => writeFeatureField(el, data.settings[el.dataset.feature!]));
+  $('feat-summary').textContent = overridden
+    ? `Đã lưu lúc ${formatDateTime(data.updated_at)}, ghi đè mặc định trong .env của máy chủ.`
+    : 'Đang dùng mặc định trong .env của máy chủ. Thay đổi ở đây ghi đè mặc định đó.';
+  $('feat-state').replaceChildren();
+  $('feat-form').hidden = false;
   updateFeatureKeyWarning();
-  $<HTMLButtonElement>('btn-feat-save').disabled = false;
-  $<HTMLButtonElement>('btn-feat-reset').disabled = !data.overridden.length;
+  updateSaveBar();
 }
 
 async function loadFeatureSettings() {
+  const mine = seq;
+  savedFeatures = null;
+  overridden = false;
+  $('feat-form').hidden = true;
+  $('feat-summary').textContent = 'Đang tải…';
+  $('feat-state').innerHTML = `<div class="ml-group">${skeleton(5)}</div>`;
+  updateSaveBar();
   try {
-    showFeatureSettings(await apiFetch('/settings/features'));
-  } catch (err: any) {
-    $('feat-summary').textContent = `Không thể đọc cài đặt: ${err.message}`;
+    const data = await apiFetch('/settings/features');
+    if (mine === seq) showFeatureSettings(data);
+  } catch (err) {
+    if (mine !== seq) return;
+    $('feat-summary').textContent = 'Chưa đọc được cài đặt của máy chủ.';
+    showError($('feat-state'), 'Không đọc được cài đặt', err, loadFeatureSettings);
   }
 }
 
-async function loadStorageStatus() {
-  const el = $('storage-summary');
-  el.textContent = 'Đang kiểm tra…';
+/** Run one write of the feature settings with the save bar locked. */
+async function writeFeatures(request: () => Promise<any>, done: string, failed: string) {
+  busy = true;
+  updateSaveBar();
   try {
-    const st = await apiFetch('/settings/storage');
-    if (st.backend === 'local') el.textContent = 'Lưu trên ổ đĩa máy chủ. Đặt các biến S3_* trong .env để dùng kho S3.';
-    else el.textContent = `${st.ok ? '✓ Đã kết nối' : `⚠ Không kết nối được (${st.error})`} · S3 ${st.endpoint_url} · bucket ${st.bucket}`;
-  } catch (err: any) {
-    el.textContent = `Không thể đọc trạng thái kho: ${err.message}`;
+    showFeatureSettings(await request());
+    refreshSummary();
+    toast(done, 'ok');
+  } catch (err) {
+    toast(`${failed}: ${messageOf(err)}`, 'err');
   }
-  try {
-    const u = await apiFetch('/storage/usage');
-    const line = (g: any) => `${formatBytes(g.bytes)} · ${g.documents} tài liệu · ${g.chunks} đoạn`;
-    const limit = u.limits.max_storage_bytes;
-    const sources: Record<string, string> = { upload: 'Tải lên', web: 'Từ web' };
-    const rows = [
-      `<strong>Đang dùng ${esc(line(u))}</strong>${limit ? ` (hạn mức ${esc(formatBytes(limit))})` : ''}`,
-      u.trash.documents ? `Thùng rác: ${esc(formatBytes(u.trash.bytes))} · ${u.trash.documents} tài liệu` : '',
-      ...(u.banks.length > 1 ? u.banks.map((g: any) => `Bank ${esc(g.bank_id)}: ${esc(line(g))}`) : []),
-      ...(u.sources.length > 1 ? u.sources.map((g: any) => `${esc(sources[g.source] || g.source)}: ${esc(line(g))}`) : []),
-      ...(u.types.length > 1 ? u.types.map((g: any) => `${esc(g.mime_type)}: ${esc(line(g))}`) : []),
-    ];
-    $('storage-usage').innerHTML = rows.filter(Boolean).join('<br />');
-  } catch (err: any) {
-    $('storage-usage').textContent = `Không thể đọc dung lượng: ${err.message}`;
-  }
+  busy = false;
+  updateSaveBar();
 }
+
+/* ---------- Embedding ---------- */
 
 const embeddingBody = () => ({
   provider: $select('emb-provider').value,
@@ -110,16 +148,309 @@ const embeddingBody = () => ({
   api_key: $input('emb-api-key').value.trim() || null,
 });
 
+function markPreset() {
+  const provider = $select('emb-provider').value;
+  document.querySelectorAll<HTMLButtonElement>('[data-emb-preset]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.embPreset === provider));
+  });
+}
+
+async function loadEmbeddingSettings() {
+  const mine = seq;
+  if ($('emb-settings-form').hidden) $('emb-state').innerHTML = `<div class="ml-group">${skeleton(3)}</div>`;
+  try {
+    const data = await apiFetch('/settings/embedding');
+    if (mine !== seq) return;
+    const cfg = data.active || data;
+    $select('emb-provider').value = cfg.provider || 'custom';
+    $input('emb-base-url').value = cfg.base_url || '';
+    $input('emb-model').value = cfg.model || '';
+    // The stored key never comes back into the page.
+    $input('emb-api-key').value = '';
+    $input('emb-api-key').placeholder = cfg.has_api_key ? 'Đã có khoá' : 'sk-...';
+    // Settings saved here override EMBEDDING_* in .env until the saved file is removed.
+    const source = cfg.source === 'persisted'
+      ? `đã lưu từ UI${cfg.updated_at ? ` lúc ${formatDateTime(cfg.updated_at)}` : ''}, ghi đè EMBEDDING_* trong .env`
+      : 'từ .env (EMBEDDING_*)';
+    $('emb-active-summary').textContent = `Đang dùng: ${cfg.model} (${cfg.provider || 'custom'} · ${cfg.base_url}) · Nguồn: ${source}`;
+    markPreset();
+    $('emb-state').replaceChildren();
+    $('emb-settings-form').hidden = false;
+  } catch (err) {
+    if (mine !== seq) return;
+    $('emb-settings-form').hidden = true;
+    showError($('emb-state'), 'Không đọc được cấu hình embedding', err, loadEmbeddingSettings);
+  }
+}
+
+async function testEmbedding() {
+  const result = $('emb-test-result');
+  const button = $<HTMLButtonElement>('btn-emb-test');
+  result.textContent = 'Đang kiểm tra…';
+  button.disabled = true;
+  try {
+    const data = await apiFetch('/settings/embedding/test', jsonBody('POST', embeddingBody()));
+    result.textContent = data.ok ? `✓ Kết nối thành công (chiều vector: ${data.dimension}, ${Math.round(data.latency_ms)} ms)` : `⚠ ${data.error}`;
+  } catch (err) {
+    result.textContent = `⚠ ${messageOf(err)}`;
+  }
+  button.disabled = false;
+}
+
+async function saveEmbedding() {
+  try {
+    const saved = await apiFetch('/settings/embedding', jsonBody('PUT', embeddingBody()));
+    toast('Đã lưu và áp dụng nhà cung cấp Embedding!', 'ok');
+    // Another model or address means another vector space: the old index is no longer searched.
+    $('emb-test-result').textContent = saved.namespace_changed
+      ? '⚠ Không gian vector đã đổi: tài liệu đã lập chỉ mục cần được xử lý lại thì mới tìm được.'
+      : '';
+    loadEmbeddingSettings();
+    refreshSummary();
+  } catch (err) {
+    toast(`Lỗi lưu Embedding: ${messageOf(err)}`, 'err');
+  }
+}
+
+/* ---------- Drive limits, connection and role ---------- */
+
+function applyRole() {
+  document.querySelectorAll<HTMLFieldSetElement>('#screen-settings fieldset').forEach((set) => (set.disabled = !canEdit));
+  $('set-readonly').hidden = canEdit;
+  updateSaveBar();
+}
+
+function renderDriveLimits(s: DriveSettings) {
+  const rows: [string, string][] = [
+    ['Tải lên tối đa mỗi tệp', formatBytes(s.max_upload_bytes)],
+    ['Lập chỉ mục tối đa mỗi tệp', formatBytes(s.max_index_bytes)],
+    ['Chép lời âm thanh và video', s.transcription ? 'Đã bật' : 'Chưa cấu hình (TRANSCRIBE_BASE_URL, TRANSCRIBE_MODEL)'],
+    ['Đăng nhập', s.auth_enabled ? 'Bắt buộc' : 'Không bật'],
+    ['Bạn', `${s.me.name} · ${ROLES[s.my_role] ?? s.my_role}`],
+  ];
+  $('drive-limits').innerHTML = `<div class="ml-group">${rows
+    .map(([label, value]) => `<div class="ml-row"><span class="ds-text-body ml-set__label">${label}</span><span class="ds-text-body ds-fg-secondary ml-set__value">${esc(value)}</span></div>`)
+    .join('')}</div>`;
+}
+
+function connectionStatus(state: '' | 'is-ok' | 'is-err', text: string) {
+  $('set-conn-dot').className = `ml-set__dot ${state}`;
+  $('set-conn-status').textContent = text;
+}
+
+/** The drive settings answer both "can we reach the server" and "who am I". */
+async function loadDriveSettings(): Promise<boolean> {
+  const mine = seq;
+  connectionStatus('', 'Đang kiểm tra…');
+  $('drive-limits').innerHTML = `<div class="ml-group">${skeleton(3)}</div>`;
+  try {
+    const settings = await driveApi.settings();
+    if (mine !== seq) return true;
+    canEdit = settings.my_role !== 'viewer';
+    connectionStatus('is-ok', 'Đã kết nối');
+    renderDriveLimits(settings);
+    applyRole();
+    loadSpaces();
+    return true;
+  } catch (err) {
+    if (mine !== seq) return false;
+    connectionStatus('is-err', `Không kết nối được: ${messageOf(err)}`);
+    showError($('drive-limits'), 'Không đọc được giới hạn tệp', err, loadDriveSettings);
+    showError($('set-space-list'), 'Không đọc được danh sách không gian', err, loadDriveSettings);
+    return false;
+  }
+}
+
+/* ---------- Spaces ---------- */
+
+function spaceRow(space: Space): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'ml-row ml-set__toggle';
+  row.dataset.space = space.bank_id;
+  const hint = (on: boolean) =>
+    `${formatNumber(space.file_count)} tệp · ${formatBytes(space.bytes)} · ${
+      on ? 'Tự lập chỉ mục khi tải lên' : 'Đang tắt: tệp vẫn xem được nhưng không vào tìm kiếm và Tri thức'
+    }`;
+  row.innerHTML = `<span class="ml-set__label">
+      <span class="ds-text-body ml-set__name" title="${esc(space.name)}">${esc(space.name)}</span>
+      <span class="ds-text-callout ds-fg-secondary" data-hint>${esc(hint(space.index_enabled))}</span>
+    </span>`;
+  const toggle = createSwitch({
+    label: `Lập chỉ mục không gian ${space.name}`,
+    checked: space.index_enabled,
+    onChange: async (on) => {
+      toggle.el.disabled = true;
+      try {
+        await driveApi.updateSpace(space.bank_id, { index_enabled: on });
+        row.querySelector('[data-hint]')!.textContent = hint(on);
+        toast(on ? `Đã bật lập chỉ mục cho ${space.name}` : `Đã tắt lập chỉ mục cho ${space.name}`, 'ok');
+        refreshSummary();
+      } catch (err) {
+        toggle.set(!on);
+        toast(`Không đổi được: ${messageOf(err)}`, 'err');
+      }
+      toggle.el.disabled = false;
+    },
+  });
+  toggle.el.disabled = !canEdit || space.my_access !== 'edit';
+  row.append(toggle.el);
+  return row;
+}
+
+async function loadSpaces() {
+  const mine = seq;
+  $('set-space-list').innerHTML = `<div class="ml-group">${skeleton(2)}</div>`;
+  try {
+    const spaces = await driveApi.spaces();
+    if (mine !== seq) return;
+    const group = document.createElement('div');
+    group.className = 'ml-group';
+    group.append(...spaces.map(spaceRow));
+    $('set-space-list').replaceChildren(group);
+  } catch (err) {
+    if (mine === seq) showError($('set-space-list'), 'Không đọc được danh sách không gian', err, loadSpaces);
+  }
+}
+
+/* ---------- Original file storage ---------- */
+
+function renderUsage(u: any) {
+  const line = (g: any) => `${formatBytes(g.bytes)} · ${formatNumber(g.documents)} tài liệu`;
+  const sources = u.sources.map((g: any) => ({ ...g, ...(SOURCES[g.source] ?? { label: g.source, tone: 'var(--systemGray)' }) }));
+  const total = sources.reduce((sum: number, g: any) => sum + g.bytes, 0);
+  const extra = [
+    u.trash.documents ? `Thùng rác: ${line(u.trash)}` : '',
+    ...(u.banks.length > 1 ? u.banks.map((g: any) => `Bank ${g.bank_id}: ${line(g)} · ${formatNumber(g.chunks)} đoạn`) : []),
+    ...(u.types.length > 1 ? u.types.map((g: any) => `${g.mime_type}: ${line(g)}`) : []),
+  ].filter(Boolean);
+
+  const limit = u.limits.max_storage_bytes;
+  $('storage-total').innerHTML = `${esc(formatBytes(u.bytes))} <span class="ml-set__limit">${limit ? `trên hạn mức ${esc(formatBytes(limit))}` : 'đang dùng'}</span>`;
+  $('storage-usage').innerHTML = `
+    ${
+      total
+        ? `<div class="ml-set__composition" aria-hidden="true">${sources
+            .map((g: any) => `<span style="--w:${((g.bytes / total) * 100).toFixed(2)}%;--tone:${g.tone}"></span>`)
+            .join('')}</div>`
+        : ''
+    }
+    ${sources.length ? `<ul class="ml-set__legend">${sources.map((g: any) => `<li><i style="--tone:${g.tone}" aria-hidden="true"></i>${esc(g.label)} · ${esc(line(g))}</li>`).join('')}</ul>` : ''}
+    ${extra.length ? `<div class="ml-set__extra">${extra.map(esc).join('<br />')}</div>` : ''}`;
+}
+
+async function loadStorageStatus() {
+  const mine = seq;
+  const summary = $('storage-summary');
+  const button = $<HTMLButtonElement>('btn-storage-check');
+  summary.textContent = 'Đang tải…';
+  button.disabled = true;
+
+  const [backend, usage] = await Promise.allSettled([apiFetch('/settings/storage'), apiFetch('/storage/usage')]);
+  button.disabled = false;
+  if (mine !== seq) return;
+
+  let where: string;
+  if (backend.status === 'rejected') where = `Không thể đọc trạng thái kho: ${messageOf(backend.reason)}`;
+  else if (backend.value.backend === 'local') where = 'Ổ đĩa máy chủ. Đặt các biến S3_* trong .env để dùng kho S3.';
+  else {
+    const s3 = backend.value;
+    where = `${s3.ok ? '✓ Đã kết nối' : `⚠ Không kết nối được (${s3.error})`} · S3 ${s3.endpoint_url} · bucket ${s3.bucket}.`;
+  }
+
+  if (usage.status === 'rejected') {
+    $('storage-total').textContent = '';
+    $('storage-usage').replaceChildren();
+    summary.textContent = `${where} Không thể đọc dung lượng: ${messageOf(usage.reason)}`;
+    return;
+  }
+  renderUsage(usage.value);
+  summary.textContent = `${formatNumber(usage.value.documents)} tài liệu · ${formatNumber(usage.value.chunks)} đoạn. ${where}`;
+}
+
+/* ---------- Screen ---------- */
+
+function loadAll(): Promise<boolean> {
+  seq++;
+  loadEmbeddingSettings();
+  loadFeatureSettings();
+  loadStorageStatus();
+  return loadDriveSettings();
+}
+
+function toggleSwitch(button: HTMLElement): boolean {
+  const on = button.getAttribute('aria-checked') !== 'true';
+  button.setAttribute('aria-checked', String(on));
+  return on;
+}
+
+function initFeatureForm() {
+  unit = createSegmented({
+    label: 'Đơn vị kích thước đoạn',
+    options: [
+      { value: 'chars', label: 'Ký tự' },
+      { value: 'tokens', label: 'Token' },
+    ],
+    value: 'tokens',
+    onChange: (value: string) => {
+      const [size, overlap] = DEFAULT_SIZES[value];
+      $input('feat-size').value = String(size);
+      $input('feat-overlap').value = String(overlap);
+      updateSaveBar();
+    },
+  });
+  unit.el.id = 'feat-size-unit';
+  unit.el.dataset.feature = 'size_unit';
+  $('feat-unit-slot').replaceWith(unit.el);
+
+  const form = $<HTMLFormElement>('feat-form');
+  form.querySelectorAll<HTMLButtonElement>('button[role="switch"]').forEach((button) => {
+    button.addEventListener('click', () => {
+      toggleSwitch(button);
+      updateSaveBar();
+    });
+  });
+  form.addEventListener('input', updateSaveBar);
+  form.addEventListener('change', () => {
+    updateFeatureKeyWarning();
+    updateSaveBar();
+  });
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    // Send changed fields only, so the untouched ones keep following .env.
+    const body = changedFeatures();
+    if (!Object.keys(body).length) return;
+    if ('chunk_size' in body || 'overlap' in body) body.size_unit = unit.value;
+    writeFeatures(() => apiFetch('/settings/features', jsonBody('PUT', body)), 'Đã lưu và áp dụng cài đặt', 'Lỗi lưu cài đặt');
+  });
+  $('btn-feat-reset').addEventListener('click', () => {
+    writeFeatures(() => apiFetch('/settings/features', { method: 'DELETE' }), 'Đã về mặc định của máy chủ', 'Lỗi đặt lại cài đặt');
+  });
+}
+
 export function init() {
   const connection = getConnection();
   $input('api-endpoint').value = connection.endpoint;
   $input('tenant-id').value = connection.tenant;
 
-  $input('dev-mode-toggle').addEventListener('change', () => {
-    const on = $input('dev-mode-toggle').checked;
+  theme = createSegmented<Theme>({
+    label: 'Giao diện',
+    options: [
+      { value: 'auto', label: 'Tự động' },
+      { value: 'light', label: 'Sáng' },
+      { value: 'dark', label: 'Tối' },
+    ],
+    value: getTheme(),
+    onChange: setTheme,
+  });
+  $('theme-picker').append(theme.el);
+
+  $('dev-mode-toggle').addEventListener('click', () => {
+    const on = toggleSwitch($('dev-mode-toggle'));
     setDevMode(on);
     toast(on ? 'Đã bật Chế độ nhà phát triển' : 'Đã tắt Chế độ nhà phát triển', 'ok');
   });
+
+  initFeatureForm();
 
   document.querySelectorAll<HTMLButtonElement>('[data-emb-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -128,66 +459,17 @@ export function init() {
       $select('emb-provider').value = p.provider;
       $input('emb-base-url').value = p.base_url;
       $input('emb-model').value = p.model;
+      markPreset();
     });
   });
-
-  $('btn-emb-test').addEventListener('click', async () => {
-    const resEl = $('emb-test-result');
-    resEl.textContent = 'Đang kiểm tra…';
-    try {
-      const data = await apiFetch('/settings/embedding/test', jsonBody('POST', embeddingBody()));
-      resEl.textContent = data.ok ? `✓ Kết nối thành công (chiều vector: ${data.dimensions}, ${data.latency_ms} ms)` : `⚠ ${data.error}`;
-    } catch (err: any) {
-      resEl.textContent = `⚠ ${err.message}`;
-    }
-  });
-
-  $('emb-settings-form').addEventListener('submit', async (ev) => {
+  $select('emb-provider').addEventListener('change', markPreset);
+  $('btn-emb-test').addEventListener('click', testEmbedding);
+  $('emb-settings-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    try {
-      await apiFetch('/settings/embedding', jsonBody('PUT', embeddingBody()));
-      toast('Đã lưu và áp dụng nhà cung cấp Embedding!', 'ok');
-      loadEmbeddingSettings();
-    } catch (err: any) {
-      toast(`Lỗi lưu Embedding: ${err.message}`, 'err');
-    }
+    saveEmbedding();
   });
 
-  $select('feat-size-unit').addEventListener('change', () => {
-    const [size, overlap] = DEFAULT_SIZES[$select('feat-size-unit').value];
-    $input('feat-size').value = String(size);
-    $input('feat-overlap').value = String(overlap);
-  });
-  $select('feat-reranker').addEventListener('change', updateFeatureKeyWarning);
-  $select('feat-classifier').addEventListener('change', updateFeatureKeyWarning);
   $('btn-storage-check').addEventListener('click', loadStorageStatus);
-
-  $('feat-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      // Send changed fields only, so the untouched ones keep following .env.
-      const body: Record<string, unknown> = Object.fromEntries(
-        featureFields()
-          .map((el) => [el.dataset.feature!, readFeatureField(el)] as const)
-          .filter(([name, value]) => value !== savedFeatures[name]),
-      );
-      if ('chunk_size' in body || 'overlap' in body) body.size_unit = $select('feat-size-unit').value;
-      showFeatureSettings(await apiFetch('/settings/features', jsonBody('PUT', body)));
-      refreshSummary();
-      toast('Đã lưu và áp dụng cài đặt', 'ok');
-    } catch (err: any) {
-      toast(`Lỗi lưu cài đặt: ${err.message}`, 'err');
-    }
-  });
-
-  $('btn-feat-reset').addEventListener('click', async () => {
-    try {
-      showFeatureSettings(await apiFetch('/settings/features', { method: 'DELETE' }));
-      toast('Đã về mặc định của máy chủ', 'ok');
-    } catch (err: any) {
-      toast(`Lỗi đặt lại cài đặt: ${err.message}`, 'err');
-    }
-  });
 
   $('api-conn-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -196,16 +478,21 @@ export function init() {
       tenant: $input('tenant-id').value,
       apiKey: $input('api-key').value,
     });
-    await Promise.all([checkHealth(), refreshSummary(), loadEmbeddingSettings(), loadFeatureSettings(), loadStorageStatus()]);
-    toast('Đã cập nhật kết nối API', 'ok');
+    $('emb-test-result').textContent = '';
+    checkHealth();
+    refreshSummary();
+    if (await loadAll()) toast('Đã cập nhật kết nối API', 'ok');
+    else toast('Đã lưu kết nối nhưng chưa gọi được máy chủ', 'err');
   });
 }
 
 export function show(_route: Route) {
-  $input('dev-mode-toggle').checked = isDevMode();
-  loadEmbeddingSettings();
-  loadFeatureSettings();
-  loadStorageStatus();
+  theme.set(getTheme());
+  $('dev-mode-toggle').setAttribute('aria-checked', String(isDevMode()));
+  $('emb-test-result').textContent = '';
+  loadAll();
 }
 
-export function hide() {}
+export function hide() {
+  seq++;
+}

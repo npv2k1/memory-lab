@@ -1,3 +1,6 @@
+/** Drawings of the "Tri thức" screen: topic treemap and ego graph. Colours come from explore.css only. */
+import { esc } from './core/dom';
+
 export interface TopicEntity {
   id: string;
   name: string;
@@ -7,7 +10,7 @@ export interface TopicEntity {
 
 export interface TopicChunk {
   id: string;
-  source_type: "document" | "memory";
+  source_type: 'document' | 'memory';
   source_label: string;
   document_id?: string | null;
   version?: string | null;
@@ -66,571 +69,507 @@ export interface EgoGraphPayload {
   nodes: EgoNode[];
   edges: EgoEdge[];
   hidden_cooccurrence_count: number;
-  stats: {
-    node_count: number;
-    edge_count: number;
-    explicit_edge_count: number;
-  };
+  stats: { node_count: number; edge_count: number; explicit_edge_count: number };
 }
 
-// Harmonious editorial source colors (muted natural inks with high-contrast text)
-const SOURCE_PALETTE = [
-  { bg: "#e8f3ee", border: "#b7dbc9", accent: "#146c43", ink: "#0f3d28" }, // Forest
-  { bg: "#eaf1fa", border: "#bfd5f1", accent: "#1d5fa7", ink: "#13355c" }, // Slate Blue
-  { bg: "#fbf0e6", border: "#ecccb0", accent: "#b45309", ink: "#5a2b07" }, // Warm Ochre
-  { bg: "#f4edf7", border: "#dac4e3", accent: "#7c3f99", ink: "#3f1d50" }, // Muted Plum
-  { bg: "#e8f4f5", border: "#b5dce0", accent: "#0f766e", ink: "#11423e" }, // Deep Teal
-  { bg: "#f9ecec", border: "#e7c1c1", accent: "#a63232", ink: "#541818" }, // Terracotta
-  { bg: "#f1f4e6", border: "#d2dcb1", accent: "#4d7c0f", ink: "#284107" }, // Olive
-  { bg: "#eff1f5", border: "#cfd6e2", accent: "#475569", ink: "#1e293b" }, // Cool Slate
-];
+export const isCooccurrence = (edge: EgoEdge) => edge.predicate === 'co_occurs_with';
 
-export const ENTITY_TYPE_META: Record<string, { label: string; color: string; bg: string }> = {
-  person: { label: "Người", color: "#b45309", bg: "#fef3c7" },
-  organization: { label: "Tổ chức", color: "#1d5fa7", bg: "#dbeafe" },
-  technology: { label: "Công nghệ", color: "#146c43", bg: "#dcfce7" },
-  location: { label: "Địa điểm", color: "#0f766e", bg: "#ccfbf1" },
-  date: { label: "Thời gian", color: "#7c3f99", bg: "#f3e8ff" },
-  concept: { label: "Khái niệm", color: "#475569", bg: "#f1f5f9" },
-  other: { label: "Khác", color: "#64748b", bg: "#f1f5f9" },
+// The tone is only a second cue: the type is always written next to it.
+export const ENTITY_TYPES: Record<string, { label: string; tone: string }> = {
+  person: { label: 'Người', tone: 'orange' },
+  organization: { label: 'Tổ chức', tone: 'green' },
+  technology: { label: 'Công nghệ', tone: 'blue' },
+  concept: { label: 'Khái niệm', tone: 'purple' },
+  location: { label: 'Địa điểm', tone: 'brown' },
+  date: { label: 'Thời gian', tone: 'pink' },
+  other: { label: 'Khác', tone: 'neutral' },
 };
 
-export function entityTypeLabel(type: string): string {
-  return ENTITY_TYPE_META[type]?.label || "Khái niệm";
+export const entityType = (type: string) => ENTITY_TYPES[type] ?? ENTITY_TYPES.other;
+
+export function typeBadge(type: string): string {
+  const { label, tone } = entityType(type);
+  return `<span class="ds-badge ml-ex-type ml-ex-type--${tone}">${label}</span>`;
 }
 
-function hashSource(label: string): number {
-  let h = 0;
-  for (let i = 0; i < label.length; i++) {
-    h = (h * 31 + label.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h) % SOURCE_PALETTE.length;
+// ---------- Topic treemap ----------
+const TILE_TONES = ['blue', 'green', 'orange', 'purple', 'teal', 'pink', 'indigo', 'brown'];
+
+function sourceTone(label: string): string {
+  let hash = 0;
+  for (let i = 0; i < label.length; i++) hash = (hash * 31 + label.charCodeAt(i)) | 0;
+  return TILE_TONES[Math.abs(hash) % TILE_TONES.length];
 }
 
-export function sourcePaletteFor(label: string) {
-  return SOURCE_PALETTE[hashSource(label || "default")];
-}
+type Rect = { x: number; y: number; w: number; h: number; topic: TopicCluster };
 
-function escapeHtml(s: string): string {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-interface LayoutRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  topic: TopicCluster;
-}
-
-/**
- * Squarified treemap layout (Bruls, Huizing, van Wijk) in normalized [0..100] percentage coordinates.
- */
-function squarifyTopics(topics: TopicCluster[], x = 0, y = 0, w = 100, h = 100): LayoutRect[] {
+/** Squarified treemap (Bruls, Huizing, van Wijk) in percent of the box. */
+function squarify(topics: TopicCluster[]): Rect[] {
   const valid = topics.filter((t) => t.item_count > 0).sort((a, b) => b.item_count - a.item_count);
-  if (!valid.length) return [];
+  const total = valid.reduce((sum, t) => sum + t.item_count, 0);
+  const items = valid.map((topic) => ({ topic, area: (topic.item_count / total) * 10000 }));
 
-  const totalValue = valid.reduce((acc, t) => acc + t.item_count, 0);
-  const totalArea = w * h;
-  const items = valid.map((t) => ({ topic: t, area: (t.item_count / totalValue) * totalArea }));
-
-  const rects: LayoutRect[] = [];
-  let rx = x;
-  let ry = y;
-  let rw = w;
-  let rh = h;
-  let idx = 0;
-
-  const worstRatio = (row: { area: number }[], side: number): number => {
-    if (!row.length || side <= 0) return Infinity;
+  const worst = (row: { area: number }[], side: number) => {
     const sum = row.reduce((a, b) => a + b.area, 0);
-    const maxA = Math.max(...row.map((r) => r.area));
-    const minA = Math.min(...row.map((r) => r.area));
-    if (minA <= 0 || sum <= 0) return Infinity;
-    const s2 = side * side;
-    const sum2 = sum * sum;
-    return Math.max((s2 * maxA) / sum2, sum2 / (s2 * minA));
+    const max = Math.max(...row.map((r) => r.area));
+    const min = Math.min(...row.map((r) => r.area));
+    return Math.max((side * side * max) / (sum * sum), (sum * sum) / (side * side * min));
   };
 
-  while (idx < items.length) {
-    const horizontal = rw >= rh;
-    const side = horizontal ? rh : rw;
-    const row: { topic: TopicCluster; area: number }[] = [items[idx++]];
+  const rects: Rect[] = [];
+  let x = 0;
+  let y = 0;
+  let w = 100;
+  let h = 100;
+  let i = 0;
+  while (i < items.length) {
+    const wide = w >= h;
+    const side = (wide ? h : w) || 1;
+    const row = [items[i++]];
+    while (i < items.length && worst([...row, items[i]], side) <= worst(row, side)) row.push(items[i++]);
 
-    while (idx < items.length) {
-      const next = items[idx];
-      const curWorst = worstRatio(row, side);
-      const nextWorst = worstRatio([...row, next], side);
-      if (nextWorst <= curWorst) {
-        row.push(next);
-        idx++;
-      } else {
-        break;
-      }
+    const thickness = row.reduce((a, b) => a + b.area, 0) / side;
+    let offset = wide ? y : x;
+    for (const item of row) {
+      const length = item.area / thickness;
+      rects.push(
+        wide
+          ? { x, y: offset, w: thickness, h: length, topic: item.topic }
+          : { x: offset, y, w: length, h: thickness, topic: item.topic },
+      );
+      offset += length;
     }
-
-    const rowSum = row.reduce((a, b) => a + b.area, 0);
-    if (horizontal) {
-      const colW = side > 0 ? rowSum / side : rw;
-      let cy = ry;
-      for (const item of row) {
-        const itemH = colW > 0 ? item.area / colW : rh / row.length;
-        rects.push({ x: rx, y: cy, w: colW, h: itemH, topic: item.topic });
-        cy += itemH;
-      }
-      rx += colW;
-      rw = Math.max(0, rw - colW);
+    if (wide) {
+      x += thickness;
+      w = Math.max(0, w - thickness);
     } else {
-      const rowH = side > 0 ? rowSum / side : rh;
-      let cx = rx;
-      for (const item of row) {
-        const itemW = rowH > 0 ? item.area / rowH : rw / row.length;
-        rects.push({ x: cx, y: ry, w: itemW, h: rowH, topic: item.topic });
-        cx += itemW;
-      }
-      ry += rowH;
-      rh = Math.max(0, rh - rowH);
+      y += thickness;
+      h = Math.max(0, h - thickness);
     }
   }
-
   return rects;
 }
 
 export function renderTopicTreemap(
   container: HTMLElement,
   data: TopicMapPayload,
-  selectedTopicId: string | null,
-  onSelect: (topic: TopicCluster) => void
+  selectedId: string | null,
+  onSelect: (topic: TopicCluster) => void,
 ): void {
-  if (!data.topics || !data.topics.length) {
-    container.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-title">Chưa có đủ dữ liệu để lập bản đồ chủ đề</div>
-        <p class="empty-sub">Hãy tải lên ít nhất một tài liệu hoặc lưu một vài ký ức để hệ thống tự động phân nhóm chủ đề.</p>
-      </div>
-    `;
-    return;
-  }
-
-  const totalItems = Math.max(1, data.total_items || data.topics.reduce((a, t) => a + t.item_count, 0));
-  const rects = squarifyTopics(data.topics, 0, 0, 100, 100);
-  const tilesHtml = rects
-    .map((r) => {
-      const pal = sourcePaletteFor(r.topic.primary_source);
-      const isSelected = r.topic.id === selectedTopicId;
-      const isCompact = r.w < 24 || r.h < 26;
-      const isTiny = r.w < 16 || r.h < 18;
-      const pct = r.topic.share_pct ?? Math.round((r.topic.item_count * 1000) / totalItems) / 10;
-      const chips = !isCompact
-        ? r.topic.top_entities
-            .slice(0, 3)
-            .map((e) => `<span class="tm-chip">${escapeHtml(e.name)}</span>`)
-            .join("")
-        : "";
-      return `
-        <button
-          type="button"
-          class="tm-tile ${isSelected ? "is-selected" : ""} ${isCompact ? "is-compact" : ""} ${isTiny ? "is-tiny" : ""}"
-          data-topic-id="${escapeHtml(r.topic.id)}"
-          style="
-            left: calc(${r.x.toFixed(3)}% + 3px);
-            top: calc(${r.y.toFixed(3)}% + 3px);
-            width: calc(${r.w.toFixed(3)}% - 6px);
-            height: calc(${r.h.toFixed(3)}% - 6px);
-            --tm-bg: ${pal.bg};
-            --tm-border: ${pal.border};
-            --tm-accent: ${pal.accent};
-            --tm-ink: ${pal.ink};
-          "
-          title="${escapeHtml(r.topic.label)} (${r.topic.item_count} đoạn · ${escapeHtml(r.topic.primary_source)})"
-        >
-          <div class="tm-top">
-            <span class="tm-count">${r.topic.item_count} đoạn</span>
-            ${!isTiny ? `<span class="tm-share">${pct}%</span>` : ""}
-          </div>
-          <div class="tm-label">${escapeHtml(r.topic.label)}</div>
-          ${!isTiny ? `<div class="tm-source">${escapeHtml(r.topic.primary_source)}</div>` : ""}
-          ${chips ? `<div class="tm-chips">${chips}</div>` : ""}
-        </button>
-      `;
-    })
-    .join("");
-
-  container.innerHTML = `<div class="treemap-stage">${tilesHtml}</div>`;
-  container.querySelectorAll<HTMLButtonElement>(".tm-tile").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tid = btn.dataset.topicId;
-      const found = data.topics.find((t) => t.id === tid);
-      if (found) onSelect(found);
-    });
+  const tiles = squarify(data.topics).map(({ x, y, w, h, topic }) => {
+    const compact = w < 24 || h < 26;
+    const tiny = w < 16 || h < 18;
+    const chips = compact ? '' : topic.top_entities.slice(0, 3).map((e) => `<span class="ml-tm-chip">${esc(e.name)}</span>`).join('');
+    return `<button type="button" class="tm-tile ml-tm--${sourceTone(topic.primary_source)}${tiny ? ' ml-tm--tiny' : ''}"
+        data-topic-id="${esc(topic.id)}" aria-pressed="${topic.id === selectedId}"
+        style="--x:${x.toFixed(3)}%;--y:${y.toFixed(3)}%;--w:${w.toFixed(3)}%;--h:${h.toFixed(3)}%"
+        title="${esc(`${topic.label} (${topic.item_count} đoạn · ${topic.primary_source})`)}">
+        <span class="ml-tm-top">${topic.item_count} đoạn · ${topic.share_pct}%</span>
+        <span class="ml-tm-label">${esc(topic.label)}</span>
+        <span class="ml-tm-source">${esc(topic.primary_source)}</span>
+        ${chips ? `<span class="ml-tm-chips">${chips}</span>` : ''}
+      </button>`;
   });
+  container.innerHTML = `<div class="ml-tm">${tiles.join('')}</div>`;
+  for (const tile of container.querySelectorAll<HTMLButtonElement>('.tm-tile')) {
+    tile.addEventListener('click', () => {
+      const topic = data.topics.find((t) => t.id === tile.dataset.topicId)!;
+      for (const other of container.querySelectorAll('.tm-tile')) other.setAttribute('aria-pressed', String(other === tile));
+      onSelect(topic);
+    });
+  }
 }
 
-/**
- * Interactive radial Ego Graph SVG renderer centered on 1 entity with labeled Vietnamese edges.
- */
+// ---------- Ego graph ----------
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MIN_HEIGHT = 520;
+const MAX_HEIGHT = 900;
+const CENTER_RADIUS = 48;
+
+function svg<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, parent?: Element) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, String(value));
+  parent?.append(el);
+  return el;
+}
+
+/** Shorten the text of an attached <text> until it fits. */
+function fit(el: SVGTextElement, full: string, max: number): number {
+  el.textContent = full;
+  let length = full.length;
+  while (length > 1 && el.getComputedTextLength() > max) el.textContent = `${full.slice(0, --length).trimEnd()}…`;
+  return el.getComputedTextLength();
+}
+
+type Box = { node: EgoNode; el: SVGGElement; x: number; y: number; w: number; h: number; explicit: boolean };
+
+/** Push overlapping boxes apart; the first one (the centre) does not move. */
+function separate(boxes: Box[], width: number, height: number): void {
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  for (let step = 0; step < 300; step++) {
+    let moved = false;
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        const label = i === 0 && b.explicit ? 34 : 0; // room for the relation's name on its line
+        const ox = (a.w + b.w) / 2 + 10 + label - Math.abs(b.x - a.x);
+        const oy = (a.h + b.h) / 2 + 8 + label - Math.abs(b.y - a.y);
+        if (ox <= 0 || oy <= 0) continue;
+        moved = true;
+        const axis = ox < oy ? 'x' : 'y';
+        const push = (Math.min(ox, oy) + 1) * (b[axis] >= a[axis] ? 1 : -1);
+        const share = i === 0 ? 1 : 0.5;
+        b[axis] += push * share;
+        if (i !== 0) a[axis] -= push * share;
+      }
+    }
+    for (const box of boxes.slice(1)) {
+      box.x = clamp(box.x, box.w / 2 + 6, width - box.w / 2 - 6);
+      box.y = clamp(box.y, box.h / 2 + 6, height - box.h / 2 - 48); // the legend and zoom bar sit below
+    }
+    if (!moved) return;
+  }
+}
+
+/** Start on an ellipse (and an outer one for the second hop), then remove overlaps. */
+function layout(boxes: Box[], edges: EgoEdge[], width: number, height: number): void {
+  const [center, ...others] = boxes;
+  const cx = width / 2;
+  const cy = height / 2;
+  center.x = cx;
+  center.y = cy;
+
+  const near = others.filter((b) => b.node.hop === 1);
+  const far = others.filter((b) => b.node.hop > 1);
+  const rx = Math.max(60, Math.min(width / 2 - 70, 230));
+  const ry = Math.max(90, Math.min(height / 2 - 60, far.length ? 140 : 180));
+  const angles = new Map<string, number>();
+  near.forEach((box, i) => {
+    let angle = -Math.PI / 2 + (2 * Math.PI * i) / near.length;
+    // A phone has no room beside the centre for a relation's name: tilt those lines.
+    if (width < 520 && Math.abs(Math.sin(angle)) < 0.35) angle += 0.6;
+    const ring = near.length > 9 && i % 2 ? 0.66 : 1;
+    angles.set(box.node.id, angle);
+    box.x = cx + Math.cos(angle) * rx * ring;
+    box.y = cy + Math.sin(angle) * ry * ring;
+  });
+
+  const children = new Map<string, number>();
+  far.forEach((box, i) => {
+    const id = box.node.id;
+    const edge = edges.find((e) => (e.source === id && angles.has(e.target)) || (e.target === id && angles.has(e.source)));
+    const parent = edge ? (edge.source === id ? edge.target : edge.source) : '';
+    const seen = children.get(parent) ?? 0;
+    children.set(parent, seen + 1);
+    const angle = (angles.get(parent) ?? (2 * Math.PI * i) / far.length) + (seen % 2 ? -1 : 1) * Math.ceil(seen / 2) * 0.35;
+    box.x = cx + Math.cos(angle) * (width / 2 - 60);
+    box.y = cy + Math.sin(angle) * (height / 2 - 40);
+  });
+  separate(boxes, width, height);
+}
+
+/** Distance from a node's middle to its outline in direction (ux, uy). */
+function reach(box: Box, ux: number, uy: number): number {
+  if (box.node.hop === 0) return CENTER_RADIUS + 6;
+  return Math.min(box.w / 2 / Math.abs(ux || 1e-6), box.h / 2 / Math.abs(uy || 1e-6)) + 2;
+}
+
+/** One centred entity, its neighbours as buttons, relations drawn between them. */
 export class EgoGraphRenderer {
-  private container: HTMLElement;
-  private tooltipEl: HTMLElement;
-  private onFocusEntity: (entityId: string) => void;
-  private onSelectNode: (node: EgoNode) => void;
+  private data: EgoGraphPayload | null = null;
+  private viewport: SVGGElement | null = null;
+  private width = 0;
+  private height = 0;
   private zoom = 1;
   private panX = 0;
   private panY = 0;
-  private dragging = false;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private svgEl: SVGSVGElement | null = null;
-  private viewportG: SVGGElement | null = null;
+  private pointers = new Map<number, { x: number; y: number }>();
+  private pressed = { x: 0, y: 0 };
+  private dragged = false;
+  private refocus = false;
+  private tips = new Map<Element, string>();
 
   constructor(
-    container: HTMLElement,
-    tooltipEl: HTMLElement,
-    onFocusEntity: (entityId: string) => void,
-    onSelectNode: (node: EgoNode) => void
+    private stage: HTMLElement,
+    private tooltip: HTMLElement,
+    private onFocusEntity: (id: string) => void,
+    private onShowCenter: () => void,
   ) {
-    this.container = container;
-    this.tooltipEl = tooltipEl;
-    this.onFocusEntity = onFocusEntity;
-    this.onSelectNode = onSelectNode;
+    this.bind();
+    // A hidden stage reports width 0; a window resize or rotation needs a new layout.
+    new ResizeObserver(() => {
+      const { clientWidth } = this.stage;
+      if (this.data && clientWidth && Math.abs(clientWidth - this.width) > 20) this.render(this.data);
+    }).observe(stage);
   }
 
-  public resetView(): void {
-    this.zoom = 1;
-    this.panX = 0;
-    this.panY = 0;
-    this.applyTransform();
+  /** Forget the graph; the stage is free for a message. */
+  clear(): void {
+    this.data = null;
+    this.viewport = null;
+    this.tips.clear();
+    this.tooltip.hidden = true;
+    this.stage.style.height = '';
+    this.stage.style.touchAction = '';
   }
 
-  public zoomBy(factor: number): void {
+  zoomBy(factor: number): void {
     this.zoom = Math.max(0.55, Math.min(2.2, this.zoom * factor));
-    this.applyTransform();
+    this.apply();
   }
 
-  private applyTransform(): void {
-    if (this.viewportG) {
-      this.viewportG.setAttribute("transform", `translate(${this.panX.toFixed(1)}, ${this.panY.toFixed(1)}) scale(${this.zoom.toFixed(3)})`);
-    }
-  }
-
-  public render(data: EgoGraphPayload): void {
+  resetView(): void {
     this.zoom = 1;
     this.panX = 0;
     this.panY = 0;
+    this.apply();
+  }
 
-    const width = Math.max(640, this.container.clientWidth || 760);
-    const height = Math.max(460, this.container.clientHeight || 500);
-    const cx = width / 2;
-    const cy = height / 2;
+  private apply(): void {
+    if (!this.viewport) return;
+    const x = this.panX + (this.width / 2) * (1 - this.zoom);
+    const y = this.panY + (this.height / 2) * (1 - this.zoom);
+    this.viewport.setAttribute('transform', `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${this.zoom.toFixed(3)})`);
+    // Zoomed in, one finger moves the graph; otherwise it scrolls the page.
+    this.stage.style.touchAction = this.zoom > 1.05 ? 'none' : 'pan-y';
+  }
 
-    const hop1 = data.nodes.filter((n) => n.hop === 1);
-    const hop2 = data.nodes.filter((n) => n.hop === 2);
+  render(data: EgoGraphPayload): void {
+    this.clear();
+    this.data = data;
+    this.width = this.stage.clientWidth || 640;
 
-    const pos = new Map<string, { x: number; y: number }>();
-    pos.set(data.center.id, { x: cx, y: cy });
-
-    const r1 = Math.min(width, height) * (hop2.length ? 0.27 : 0.34);
-    const r2 = Math.min(width, height) * 0.44;
-
-    hop1.forEach((node, i) => {
-      const angle = (2 * Math.PI * i) / Math.max(1, hop1.length) - Math.PI / 2;
-      pos.set(node.id, {
-        x: cx + Math.cos(angle) * r1 * 1.12,
-        y: cy + Math.sin(angle) * r1 * 0.94,
-      });
+    const root = svg('svg', {
+      class: 'ego-svg',
+      role: 'group',
+      tabindex: 0,
+      'aria-label': `Đồ thị liên kết quanh ${data.center.name}. Phím mũi tên để di chuyển, cộng trừ để thu phóng, 0 để đặt lại.`,
     });
+    this.stage.replaceChildren(root); // attached first, so that labels can be measured
+    const marker = svg('marker', { id: 'ml-eg-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto' }, svg('defs', {}, root));
+    svg('path', { d: 'M0 1.5 9 5 0 8.5z', class: 'ml-eg-arrow' }, marker);
+    this.viewport = svg('g', {}, root);
+    const edgeLayer = svg('g', {}, this.viewport);
+    const nodeLayer = svg('g', {}, this.viewport);
 
-    // Position 2-hop nodes near their connected 1-hop parent angle
-    const hop1Angle = new Map<string, number>();
-    hop1.forEach((node, i) => {
-      hop1Angle.set(node.id, (2 * Math.PI * i) / Math.max(1, hop1.length) - Math.PI / 2);
-    });
-    const usedAngles: number[] = [];
-    hop2.forEach((node, i) => {
-      const parentEdge = data.edges.find(
-        (e) =>
-          (e.source === node.id && hop1Angle.has(e.target)) ||
-          (e.target === node.id && hop1Angle.has(e.source))
-      );
-      const parentId = parentEdge
-        ? parentEdge.source === node.id
-          ? parentEdge.target
-          : parentEdge.source
-        : null;
-      let angle = parentId && hop1Angle.has(parentId)
-        ? hop1Angle.get(parentId)! + ((i % 3) - 1) * 0.24
-        : (2 * Math.PI * i) / Math.max(1, hop2.length) - Math.PI / 3;
-      while (usedAngles.some((a) => Math.abs(Math.atan2(Math.sin(a - angle), Math.cos(a - angle))) < 0.22)) {
-        angle += 0.22;
-      }
-      usedAngles.push(angle);
-      pos.set(node.id, {
-        x: cx + Math.cos(angle) * r2 * 1.15,
-        y: cy + Math.sin(angle) * r2 * 0.96,
-      });
-    });
+    const explicit = new Set(data.edges.filter((e) => !isCooccurrence(e)).flatMap((e) => [e.source, e.target]));
+    // The centre first, then the neighbours with a stated relation, so that they take the top places.
+    const ordered = [...data.nodes].sort((a, b) => a.hop - b.hop || Number(explicit.has(b.id)) - Number(explicit.has(a.id)));
+    const boxes = ordered.map((node) => this.drawNode(nodeLayer, node, explicit.has(node.id)));
 
-    const svgNS = "http://www.w3.org/2000/svg";
-    this.container.innerHTML = "";
+    const area = boxes.reduce((sum, b) => sum + (b.w + 16) * (b.h + 16), 0);
+    this.height = Math.round(Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, (area * 2.6) / this.width)));
+    this.stage.style.height = `${this.height}px`;
+    root.setAttribute('viewBox', `0 0 ${this.width} ${this.height}`);
 
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("class", "ego-svg");
-    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    svg.setAttribute("width", "100%");
-    svg.setAttribute("height", "100%");
+    layout(boxes, data.edges, this.width, this.height);
+    for (const box of boxes) box.el.setAttribute('transform', `translate(${box.x.toFixed(1)} ${box.y.toFixed(1)})`);
+    this.drawEdges(edgeLayer, boxes, data.edges);
+    this.resetView();
 
-    // Arrowhead markers
-    const defs = document.createElementNS(svgNS, "defs");
-    defs.innerHTML = `
-      <marker id="ego-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569" />
-      </marker>
-      <marker id="ego-arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
-      </marker>
-    `;
-    svg.appendChild(defs);
+    if (this.refocus) boxes[0].el.focus();
+    this.refocus = false;
+  }
 
-    const viewport = document.createElementNS(svgNS, "g");
-    viewport.setAttribute("class", "ego-viewport");
-    svg.appendChild(viewport);
-
-    // Subtle orbit rings
-    const ring1 = document.createElementNS(svgNS, "ellipse");
-    ring1.setAttribute("cx", String(cx));
-    ring1.setAttribute("cy", String(cy));
-    ring1.setAttribute("rx", String(r1 * 1.12));
-    ring1.setAttribute("ry", String(r1 * 0.94));
-    ring1.setAttribute("class", "ego-orbit");
-    viewport.appendChild(ring1);
-
-    if (hop2.length) {
-      const ring2 = document.createElementNS(svgNS, "ellipse");
-      ring2.setAttribute("cx", String(cx));
-      ring2.setAttribute("cy", String(cy));
-      ring2.setAttribute("rx", String(r2 * 1.15));
-      ring2.setAttribute("ry", String(r2 * 0.96));
-      ring2.setAttribute("class", "ego-orbit ego-orbit-outer");
-      viewport.appendChild(ring2);
-    }
-
-    // Track parallel edges between the same node pair to offset curvature
-    const pairCount = new Map<string, number>();
-
-    const edgesLayer = document.createElementNS(svgNS, "g");
-    viewport.appendChild(edgesLayer);
-
-    for (const edge of data.edges) {
-      const p1 = pos.get(edge.source);
-      const p2 = pos.get(edge.target);
-      if (!p1 || !p2) continue;
-
-      const pairKey = [edge.source, edge.target].sort().join("|");
-      const seen = pairCount.get(pairKey) || 0;
-      pairCount.set(pairKey, seen + 1);
-
-      const dx = p2.x - p1.x;
-      const dy = p2.y - p1.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-
-      const rStart = edge.source === data.center.id ? 34 : 23;
-      const rEnd = edge.target === data.center.id ? 38 : 27;
-      const sx = p1.x + ux * rStart;
-      const sy = p1.y + uy * rStart;
-      const tx = p2.x - ux * rEnd;
-      const ty = p2.y - uy * rEnd;
-
-      const curveOffset = (seen === 0 ? 14 : (seen % 2 === 1 ? -1 : 1) * (22 + seen * 14));
-      const mx = (sx + tx) / 2 - uy * curveOffset;
-      const my = (sy + ty) / 2 + ux * curveOffset;
-
-      const isCooccur = edge.predicate === "co_occurs_with";
-      const strokeWidth = Math.min(4.4, 1.4 + Math.log2(Math.max(1, edge.weight)) * 1.15);
-
-      const edgeG = document.createElementNS(svgNS, "g");
-      edgeG.setAttribute("class", `ego-edge-group ${isCooccur ? "is-cooccur" : ""}`);
-
-      const path = document.createElementNS(svgNS, "path");
-      path.setAttribute("d", `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${tx.toFixed(1)} ${ty.toFixed(1)}`);
-      path.setAttribute("fill", "none");
-      path.setAttribute("stroke", isCooccur ? "#cbd5e1" : "#64748b");
-      path.setAttribute("stroke-width", strokeWidth.toFixed(2));
-      if (isCooccur) {
-        path.setAttribute("stroke-dasharray", "5 4");
-      } else {
-        path.setAttribute("marker-end", "url(#ego-arrow)");
-      }
-      edgeG.appendChild(path);
-
-      // Edge label pill at quadratic midpoint t=0.5
-      const lx = 0.25 * sx + 0.5 * mx + 0.25 * tx;
-      const ly = 0.25 * sy + 0.5 * my + 0.25 * ty;
-      const labelText = edge.weight > 1 ? `${edge.predicate_label} (${edge.weight})` : edge.predicate_label;
-
-      const pillW = Math.max(46, labelText.length * 6.3 + 12);
-      const pill = document.createElementNS(svgNS, "rect");
-      pill.setAttribute("x", String(lx - pillW / 2));
-      pill.setAttribute("y", String(ly - 9));
-      pill.setAttribute("width", String(pillW));
-      pill.setAttribute("height", "18");
-      pill.setAttribute("rx", "9");
-      pill.setAttribute("class", `ego-edge-pill ${isCooccur ? "is-cooccur" : ""}`);
-      edgeG.appendChild(pill);
-
-      const textEl = document.createElementNS(svgNS, "text");
-      textEl.setAttribute("x", String(lx));
-      textEl.setAttribute("y", String(ly + 3.5));
-      textEl.setAttribute("text-anchor", "middle");
-      textEl.setAttribute("class", `ego-edge-label ${isCooccur ? "is-cooccur" : ""}`);
-      textEl.textContent = labelText;
-      edgeG.appendChild(textEl);
-
-      edgeG.addEventListener("mouseenter", (ev) => {
-        const srcNode = data.nodes.find((n) => n.id === edge.source)?.name || edge.source;
-        const tgtNode = data.nodes.find((n) => n.id === edge.target)?.name || edge.target;
-        this.showTooltip(
-          ev,
-          `<strong>${escapeHtml(srcNode)}</strong> <span class="tt-pred">${escapeHtml(edge.predicate_label)}</span> <strong>${escapeHtml(tgtNode)}</strong>` +
-            `<div class="tt-meta">Xuất hiện ${edge.weight} lần · Nguồn: ${escapeHtml(edge.source_label)}</div>` +
-            (edge.evidence_sentence ? `<div class="tt-quote">“${escapeHtml(edge.evidence_sentence)}”</div>` : "")
-        );
-      });
-      edgeG.addEventListener("mousemove", (ev) => this.moveTooltip(ev));
-      edgeG.addEventListener("mouseleave", () => this.hideTooltip());
-
-      edgesLayer.appendChild(edgeG);
-    }
-
-    // Draw nodes on top
-    const nodesLayer = document.createElementNS(svgNS, "g");
-    viewport.appendChild(nodesLayer);
-
-    for (const node of data.nodes) {
-      const p = pos.get(node.id);
-      if (!p) continue;
-      const meta = ENTITY_TYPE_META[node.type] || ENTITY_TYPE_META.concept;
-      const isCenter = node.hop === 0;
-      const radius = isCenter ? 30 : node.hop === 1 ? Math.min(24, 15 + Math.log2(node.mentions + 1) * 3) : 14;
-
-      const nodeG = document.createElementNS(svgNS, "g");
-      nodeG.setAttribute("class", `ego-node-group hop-${node.hop}`);
-      nodeG.setAttribute("data-entity-id", node.id);
-      nodeG.setAttribute("transform", `translate(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`);
-
-      if (isCenter) {
-        const halo = document.createElementNS(svgNS, "circle");
-        halo.setAttribute("r", String(radius + 7));
-        halo.setAttribute("fill", meta.bg);
-        halo.setAttribute("stroke", meta.color);
-        halo.setAttribute("stroke-opacity", "0.35");
-        halo.setAttribute("stroke-width", "1.5");
-        nodeG.appendChild(halo);
-      }
-
-      const circle = document.createElementNS(svgNS, "circle");
-      circle.setAttribute("r", String(radius));
-      circle.setAttribute("fill", isCenter ? meta.color : "#ffffff");
-      circle.setAttribute("stroke", meta.color);
-      circle.setAttribute("stroke-width", isCenter ? "3" : "2.4");
-      nodeG.appendChild(circle);
-
-      // Initials / count inside circle
-      const badge = document.createElementNS(svgNS, "text");
-      badge.setAttribute("y", "4");
-      badge.setAttribute("text-anchor", "middle");
-      badge.setAttribute("class", isCenter ? "ego-node-badge is-center" : "ego-node-badge");
-      badge.setAttribute("fill", isCenter ? "#ffffff" : meta.color);
-      badge.textContent = String(node.mentions);
-      nodeG.appendChild(badge);
-
-      // Readable label below node with soft white halo
-      const displayLabel = node.name.length > 26 ? node.name.slice(0, 24) + "…" : node.name;
-      const label = document.createElementNS(svgNS, "text");
-      label.setAttribute("y", String(radius + 16));
-      label.setAttribute("text-anchor", "middle");
-      label.setAttribute("class", isCenter ? "ego-node-label is-center" : "ego-node-label");
-      label.textContent = displayLabel;
-      nodeG.appendChild(label);
-
-      nodeG.addEventListener("mouseenter", (ev) => {
-        this.showTooltip(
-          ev,
-          `<strong>${escapeHtml(node.name)}</strong> <span class="tt-badge" style="background:${meta.bg};color:${meta.color}">${escapeHtml(meta.label)}</span>` +
-            `<div class="tt-meta">${node.mentions} lần nhắc · ${node.degree} liên kết trực tiếp</div>` +
-            (node.evidence_sentence ? `<div class="tt-quote">“${escapeHtml(node.evidence_sentence)}”</div>` : "") +
-            (!isCenter ? `<div class="tt-hint">Bấm để xoay đồ thị quanh thực thể này</div>` : "")
-        );
-      });
-      nodeG.addEventListener("mousemove", (ev) => this.moveTooltip(ev));
-      nodeG.addEventListener("mouseleave", () => this.hideTooltip());
-      nodeG.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.hideTooltip();
-        if (isCenter) {
-          this.onSelectNode(node);
-        } else {
-          this.onFocusEntity(node.id);
-        }
-      });
-
-      nodesLayer.appendChild(nodeG);
-    }
-
-    // Pan & Zoom interactions
-    svg.addEventListener("mousedown", (ev) => {
-      if ((ev.target as Element).closest(".ego-node-group")) return;
-      this.dragging = true;
-      this.dragStartX = ev.clientX - this.panX;
-      this.dragStartY = ev.clientY - this.panY;
-      svg.classList.add("is-dragging");
-    });
-    window.addEventListener("mousemove", (ev) => {
-      if (!this.dragging) return;
-      this.panX = ev.clientX - this.dragStartX;
-      this.panY = ev.clientY - this.dragStartY;
-      this.applyTransform();
-    });
-    window.addEventListener("mouseup", () => {
-      if (!this.dragging) return;
-      this.dragging = false;
-      svg.classList.remove("is-dragging");
-    });
-    svg.addEventListener(
-      "wheel",
-      (ev) => {
-        ev.preventDefault();
-        const factor = ev.deltaY < 0 ? 1.08 : 0.92;
-        this.zoomBy(factor);
+  private drawNode(layer: SVGGElement, node: EgoNode, explicit: boolean): Box {
+    const isCenter = node.hop === 0;
+    const type = entityType(node.type).label;
+    const g = svg(
+      'g',
+      {
+        class: `ego-node-group ${isCenter ? 'ml-eg-center' : 'ml-eg-peer'}${explicit ? ' is-explicit' : ''}${node.hop > 1 ? ' is-far' : ''}`,
+        'data-entity-id': node.id,
+        tabindex: 0,
+        role: 'button',
+        'aria-label': `${node.name}, ${type}, ${node.mentions} lần nhắc${isCenter ? ', đang xem' : '. Xem liên kết quanh thực thể này'}`,
       },
-      { passive: false }
+      layer,
     );
+    this.tips.set(
+      g,
+      `<strong>${esc(node.name)}</strong><span class="ml-ex-tip-meta">${type} · ${node.mentions} lần nhắc</span>` +
+        (node.evidence_sentence ? `<span>“${esc(node.evidence_sentence)}”</span>` : ''),
+    );
+    const box = { node, el: g, x: 0, y: 0, w: 0, h: 0, explicit };
 
-    this.svgEl = svg;
-    this.viewportG = viewport;
-    this.container.appendChild(svg);
+    if (isCenter) {
+      svg('circle', { r: CENTER_RADIUS + 8, class: 'ml-eg-halo' }, g);
+      svg('circle', { r: CENTER_RADIUS, class: 'ml-eg-core' }, g);
+      // The name on up to two lines, the count under it.
+      const words = node.name.split(/\s+/);
+      const first = svg('text', { class: 'ml-eg-name' }, g);
+      let used = 1;
+      while (used < words.length) {
+        first.textContent = words.slice(0, used + 1).join(' ');
+        if (first.getComputedTextLength() > CENTER_RADIUS * 1.7) break;
+        used++;
+      }
+      fit(first, words.slice(0, used).join(' '), CENTER_RADIUS * 1.75);
+      const rest = words.slice(used).join(' ');
+      if (rest) fit(svg('text', { class: 'ml-eg-name', y: 8 }, g), rest, CENTER_RADIUS * 1.65);
+      first.setAttribute('y', rest ? '-8' : '-1');
+      svg('text', { class: 'ml-eg-count', y: rest ? 26 : 17 }, g).textContent = `${node.mentions} lần nhắc`;
+      box.w = box.h = (CENTER_RADIUS + 8) * 2;
+      return box;
+    }
+
+    const hit = svg('rect', { class: 'ml-eg-hit' }, g);
+    const pill = svg('rect', { class: 'ml-eg-pill' }, g);
+    const text = svg('text', { class: 'ml-eg-label' }, g);
+    const count = explicit ? ` · ${node.mentions}` : '';
+    const max = Math.min(180, this.width * 0.36);
+    let textWidth = fit(text, node.name, max);
+    if (count) {
+      text.textContent += count;
+      textWidth = text.getComputedTextLength();
+    }
+    box.w = textWidth + 26;
+    box.h = 32;
+    for (const [rect, height] of [[hit, 44], [pill, box.h]] as const) {
+      for (const [name, value] of Object.entries({ x: -box.w / 2, y: -height / 2, width: box.w, height, rx: height / 2 })) {
+        rect.setAttribute(name, String(value));
+      }
+    }
+    return box;
   }
 
-  private showTooltip(ev: MouseEvent, html: string): void {
-    this.tooltipEl.innerHTML = html;
-    this.tooltipEl.hidden = false;
-    this.moveTooltip(ev);
+  private drawEdges(layer: SVGGElement, boxes: Box[], edges: EgoEdge[]): void {
+    const byId = new Map(boxes.map((b) => [b.node.id, b]));
+    // Several relations between the same two entities share one line.
+    const pairs = new Map<string, EgoEdge[]>();
+    for (const edge of edges) {
+      const key = [edge.source, edge.target].sort().join('\n');
+      pairs.set(key, [...(pairs.get(key) ?? []), edge]);
+    }
+    const lines = svg('g', {}, layer);
+    const labels = svg('g', {}, layer);
+    for (const pair of pairs.values()) {
+      const stated = pair.filter((e) => !isCooccurrence(e));
+      const main = stated[0] ?? pair[0];
+      const from = byId.get(main.source);
+      const to = byId.get(main.target);
+      if (!from || !to) continue;
+      const length = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+      const ux = (to.x - from.x) / length;
+      const uy = (to.y - from.y) / length;
+      const start = reach(from, ux, uy);
+      const end = reach(to, ux, uy);
+      const points = { x1: from.x + ux * start, y1: from.y + uy * start, x2: to.x - ux * end, y2: to.y - uy * end };
+      const line = svg('line', { ...points, class: stated.length ? 'ml-eg-edge' : 'ml-eg-edge is-cooccur' }, lines);
+      if (stated.length) line.setAttribute('marker-end', 'url(#ml-eg-arrow)');
+
+      const tip = pair
+        .map(
+          (e) =>
+            `<strong>${esc(byId.get(e.source)?.node.name ?? e.source)} ${esc(e.predicate_label)} ${esc(byId.get(e.target)?.node.name ?? e.target)}</strong>` +
+            `<span class="ml-ex-tip-meta">${e.weight} lần · ${esc(e.source_label)}</span>`,
+        )
+        .join('');
+      this.tips.set(line, tip);
+      if (!stated.length) continue;
+
+      const group = svg('g', { class: 'ml-eg-tag' }, labels);
+      const rect = svg('rect', {}, group);
+      const text = svg('text', { x: (points.x1 + points.x2) / 2, y: (points.y1 + points.y2) / 2 }, group);
+      const weight = stated.reduce((sum, e) => sum + e.weight, 0);
+      const names = [...new Set(stated.map((e) => e.predicate_label))].join(' · ');
+      const width = fit(text, weight > 1 ? `${names} ×${weight}` : names, 150) + 14;
+      for (const [name, value] of Object.entries({ x: (points.x1 + points.x2) / 2 - width / 2, y: (points.y1 + points.y2) / 2 - 10, width, height: 20, rx: 10 })) {
+        rect.setAttribute(name, String(value));
+      }
+      this.tips.set(group, tip);
+    }
   }
 
-  private moveTooltip(ev: MouseEvent): void {
-    const rect = this.container.getBoundingClientRect();
-    const x = Math.min(rect.width - 280, Math.max(12, ev.clientX - rect.left + 14));
-    const y = Math.min(rect.height - 110, Math.max(12, ev.clientY - rect.top + 14));
-    this.tooltipEl.style.left = `${x}px`;
-    this.tooltipEl.style.top = `${y}px`;
+  private activate(id: string): void {
+    this.tooltip.hidden = true;
+    if (id === this.data?.center.id) this.onShowCenter();
+    else this.onFocusEntity(id);
   }
 
-  private hideTooltip(): void {
-    this.tooltipEl.hidden = true;
+  private showTip(event: PointerEvent): void {
+    let el = event.target as Element | null;
+    while (el && el !== this.stage && !this.tips.has(el)) el = el.parentElement;
+    const tip = el && this.tips.get(el);
+    this.tooltip.hidden = !tip;
+    if (!tip) return;
+    this.tooltip.innerHTML = tip; // built from escaped values
+    const rect = this.stage.getBoundingClientRect();
+    const x = Math.min(rect.width - this.tooltip.offsetWidth - 8, event.clientX - rect.left + 14);
+    const y = Math.min(rect.height - this.tooltip.offsetHeight - 8, event.clientY - rect.top + 14);
+    this.tooltip.style.left = `${Math.max(8, x)}px`;
+    this.tooltip.style.top = `${Math.max(8, y)}px`;
+  }
+
+  /** All listeners sit on the stage, so redrawing never adds one. */
+  private bind(): void {
+    const stage = this.stage;
+    const distance = () => {
+      const [a, b] = [...this.pointers.values()];
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    };
+    stage.addEventListener('pointerdown', (ev) => {
+      if (!this.data || ev.button !== 0) return;
+      if (!this.pointers.size) {
+        this.dragged = false;
+        this.pressed = { x: ev.clientX, y: ev.clientY };
+      }
+      this.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    });
+    stage.addEventListener('pointermove', (ev) => {
+      const last = this.pointers.get(ev.pointerId);
+      if (!last) {
+        if (ev.pointerType === 'mouse') this.showTip(ev);
+        return;
+      }
+      if (!this.dragged && this.pointers.size < 2 && Math.hypot(ev.clientX - this.pressed.x, ev.clientY - this.pressed.y) < 5) return;
+      if (!this.dragged) stage.setPointerCapture(ev.pointerId);
+      this.dragged = true;
+      this.tooltip.hidden = true;
+      const before = this.pointers.size === 2 ? distance() : 0;
+      this.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (before) return this.zoomBy(distance() / before);
+      this.panX += ev.clientX - last.x;
+      this.panY += ev.clientY - last.y;
+      this.apply();
+    });
+    const release = (ev: PointerEvent) => this.pointers.delete(ev.pointerId);
+    stage.addEventListener('pointerup', release);
+    stage.addEventListener('pointercancel', release);
+    stage.addEventListener('pointerleave', (ev) => {
+      release(ev);
+      this.tooltip.hidden = true;
+    });
+    stage.addEventListener('click', (ev) => {
+      const node = (ev.target as Element).closest<SVGGElement>('[data-entity-id]');
+      if (node && !this.dragged) this.activate(node.dataset.entityId!);
+    });
+    stage.addEventListener('keydown', (ev) => {
+      if (!this.data || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const node = (ev.target as Element).closest<SVGGElement>('[data-entity-id]');
+      const pans: Record<string, [number, number]> = { ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40] };
+      if (node && (ev.key === 'Enter' || ev.key === ' ')) {
+        this.refocus = true;
+        this.activate(node.dataset.entityId!);
+      } else if (pans[ev.key]) {
+        this.panX += pans[ev.key][0];
+        this.panY += pans[ev.key][1];
+        this.apply();
+      } else if (ev.key === '+' || ev.key === '=') this.zoomBy(1.18);
+      else if (ev.key === '-') this.zoomBy(0.84);
+      else if (ev.key === '0') this.resetView();
+      else return;
+      ev.preventDefault();
+    });
+    stage.addEventListener(
+      'wheel',
+      (ev) => {
+        if (!this.data) return;
+        ev.preventDefault();
+        this.zoomBy(ev.deltaY < 0 ? 1.08 : 0.92);
+      },
+      { passive: false },
+    );
   }
 }

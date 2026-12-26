@@ -1,1 +1,57 @@
-/* Styles of the settings screen only. */
+/* "Cài đặt": one column of grouped rows, label left and control right. */
+.ml-set { max-width: 760px; gap: 28px; }
+.ml-set h1, .ml-set h2, .ml-set p { margin: 0; }
+.ml-set__head { display: flex; flex-direction: column; gap: 4px; }
+.ml-set__section { display: flex; flex-direction: column; gap: 8px; }
+.ml-set__fieldset { border: none; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 28px; }
+.ml-set__note { padding-inline: 4px; }
+.ml-set .ml-group > .ds-stack { padding: 16px; }
+.ml-set .ml-group > .ds-empty { border: none; }
+#feat-state:empty, #emb-state:empty { display: none; }
+.ml-set .ml-row { flex-wrap: wrap; min-height: 48px; }
+.ml-set__label { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.ml-set__control { flex: 0 1 260px; inline-size: 260px; }
+.ml-set__number { flex: 0 0 120px; inline-size: 120px; }
+/* A switch stays beside its text, however narrow the screen. */
+.ml-set .ml-set__toggle { flex-wrap: nowrap; }
+.ml-set__toggle .ml-set__label { flex-basis: 0; }
+.ml-set__toggle .ds-switch { flex: 0 0 auto; }
+.ml-set__status { flex: 1 1 200px; min-width: 0; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.ml-set__dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: var(--radius-pill); background-color: var(--systemGray); }
+.ml-set__dot.is-ok { background-color: var(--systemGreen); }
+.ml-set__dot.is-err { background-color: var(--systemRed); }
+.ml-set__presets > span:first-child { flex: 1 1 100%; overflow-wrap: anywhere; }
+.ml-set__chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.ml-set__actions { justify-content: flex-end; }
+.ml-set__actions .ml-set__label:empty { flex-basis: 0; }
+.ml-set__value { text-align: end; overflow-wrap: anywhere; min-width: 0; }
+.ml-set__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.ml-set__storage { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.ml-set__storage-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.ml-set__limit { font-weight: 400; color: var(--systemSecondary); }
+.ml-set__composition { display: flex; height: 8px; border-radius: var(--radius-pill); background-color: var(--systemQuaternary); overflow: hidden; }
+.ml-set__composition span { width: var(--w); background-color: var(--tone); }
+.ml-set__legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 12px 0 0; padding: 0; list-style: none; font: var(--font-callout); }
+.ml-set__legend li { display: flex; align-items: center; gap: 6px; }
+.ml-set__legend i { width: 8px; height: 8px; border-radius: var(--radius-pill); background-color: var(--tone); }
+.ml-set__extra { margin-top: 10px; font: var(--font-callout); color: var(--systemSecondary); overflow-wrap: anywhere; }
+
+.ml-set__bar {
+  position: sticky; bottom: 0; z-index: 5;
+  margin-inline: -16px;
+  padding: 12px 16px;
+  border: var(--keyline-border-style);
+  border-radius: var(--radius-large);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px;
+}
+.ml-set__bar #feat-count { flex: 1; }
+
+@media (max-width: 719.98px) {
+  .ml-set__control { flex: 1 1 100%; inline-size: 100%; }
+  /* On a phone the bar only follows the screen while there is something to save. */
+  .ml-set__bar { margin-inline: -8px; }
+  .ml-set__bar:not(.is-dirty) { position: static; }
+  .ml-set__bar #feat-count { flex-basis: 100%; }
+  .ml-set__bar .ds-btn { padding-inline: 10px; font: var(--font-callout-emphasized); }
+}

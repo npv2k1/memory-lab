@@ -1,22 +1,40 @@
-<section id="screen-dev-atlas" class="screen screen-wide" hidden>
-  <div class="page-header">
-    <div>
-      <h1 class="page-title">Embedding Atlas (Chế độ nhà phát triển)</h1>
-      <p class="page-subtitle">Chiếu 2D không gian vector embedding kèm phân cụm và mật độ phục vụ gỡ lỗi truy xuất.</p>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <select id="dev-atlas-source" class="filter-select">
-        <option value="all">Tất cả nguồn</option>
-        <option value="documents">Tài liệu</option>
-        <option value="memory">Ký ức</option>
-      </select>
-      <button type="button" class="btn btn-sm" id="btn-dev-atlas-reload">Tải lại bản đồ</button>
-    </div>
-  </div>
+---
+import { icon } from '../../lib/ui/icons';
+---
+<section id="screen-dev-atlas" hidden>
+  <div class="ml-content ml-dev">
+    <header class="ml-dev__head">
+      <div>
+        <h1 class="ds-text-large-title-em">Embedding Atlas</h1>
+        <p class="ds-text-title-3 ds-fg-secondary">Chiếu 2D không gian vector embedding kèm phân cụm và mật độ phục vụ gỡ lỗi truy xuất.</p>
+      </div>
+      <div class="ml-dev__actions">
+        <div class="ds-select-wrap ml-dev__select">
+          <select id="dev-atlas-source" class="ds-select" aria-label="Nguồn">
+            <option value="all">Tất cả nguồn</option>
+            <option value="documents">Tài liệu</option>
+            <option value="memory">Ký ức</option>
+          </select>
+          <Fragment set:html={icon('chevronDown', { size: 14, className: 'ds-select-wrap__chevron' })} />
+        </div>
+        <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-dev-atlas-reload">Tải lại bản đồ</button>
+      </div>
+    </header>
 
-  <div class="atlas-dev-canvas-wrap">
-    <canvas id="dev-atlas-canvas"></canvas>
-    <div id="dev-atlas-tooltip" class="viz-tooltip" hidden></div>
+    <div class="ml-group ml-dev__atlas">
+      <canvas
+        id="dev-atlas-canvas"
+        tabindex="0"
+        role="application"
+        aria-label="Bản đồ embedding. Phím mũi tên để di chuyển, cộng trừ để thu phóng, 0 để đặt lại, Enter để chọn điểm tiếp theo."></canvas>
+      <div id="dev-atlas-state" class="ml-dev__overlay" hidden></div>
+      <div id="dev-atlas-tooltip" class="ml-dev__tip" hidden></div>
+      <div class="ml-dev__zoom ml-glass">
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-atlas-zoom="in" aria-label="Phóng to">+</button>
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-atlas-zoom="out" aria-label="Thu nhỏ">−</button>
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-atlas-zoom="reset">Đặt lại</button>
+      </div>
+    </div>
+    <div id="dev-atlas-selected" class="ml-group ml-dev__selected" aria-live="polite" hidden></div>
   </div>
-  <div id="dev-atlas-selected" class="card card-pad" style="margin-top:14px;" hidden></div>
 </section>

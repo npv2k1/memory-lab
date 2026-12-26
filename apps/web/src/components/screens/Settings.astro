@@ -1,227 +1,221 @@
-<section id="screen-settings" class="screen" hidden>
-  <div class="page-header">
-    <div>
-      <h1 class="page-title">Cài đặt</h1>
-      <p class="page-subtitle">Bật tắt rerank, decision và các chiến lược; cấu hình embedding, kết nối máy chủ và chế độ nhà phát triển.</p>
-    </div>
-  </div>
+---
+import { icon } from '../../lib/ui/icons';
 
-  <div class="settings-stack">
-    <!-- Developer Mode Toggle -->
-    <div class="card card-pad">
-      <div class="switch-row">
-        <div>
-          <div style="font-weight:700;font-size:15px;">Chế độ nhà phát triển</div>
-          <p class="page-subtitle" style="margin-top:3px;">
-            Hiển thị thêm công cụ kỹ thuật: Pipeline Inspector (xem artifact &amp; invalidate), Embedding Atlas 2D, Thử nghiệm &amp; Eval, và tuỳ chọn Dense / Sparse / Hybrid.
-          </p>
+const chevron = icon('chevronDown', { size: 14, className: 'ds-select-wrap__chevron' });
+
+type Choice = [value: string, label: string];
+const selects: Record<string, { id: string; label: string; feature: string; choices: Choice[] }> = {
+  reranker: {
+    id: 'feat-reranker', label: 'Rerank kết quả Hybrid', feature: 'reranker',
+    choices: [['none', 'Tắt'], ['feature', 'Theo đặc trưng (chạy nội bộ)'], ['cross_encoder', 'Model rerank (gọi provider)']],
+  },
+  searchMode: {
+    id: 'feat-search-mode', label: 'Cách tìm tài liệu', feature: 'search_mode',
+    choices: [['hybrid', 'Hybrid (vector + từ khoá)'], ['dense', 'Chỉ vector'], ['sparse', 'Chỉ từ khoá (BM25)'], ['graph', 'Chỉ đồ thị thực thể']],
+  },
+  classifier: {
+    id: 'feat-classifier', label: 'Decision: phân loại ký ức khi lưu', feature: 'memory_classifier',
+    choices: [['off', 'Tắt'], ['rule', 'Luật từ khoá (chạy nội bộ)'], ['decisions', 'Decisions API (gọi provider)']],
+  },
+  strategy: {
+    id: 'feat-memory-strategy', label: 'Chiến lược ký ức', feature: 'memory_strategy',
+    choices: [['hybrid', 'Hybrid'], ['vector', 'Vector'], ['graph', 'Graph'], ['zero_token', 'Zero-token']],
+  },
+  parser: {
+    id: 'feat-parser', label: 'Trình đọc tài liệu', feature: 'parser',
+    choices: [['auto', 'Tự chọn theo loại tệp'], ['docling', 'Docling'], ['text', 'Văn bản thuần']],
+  },
+  chunker: {
+    id: 'feat-chunker', label: 'Cách chia đoạn', feature: 'chunker',
+    choices: [['auto', 'Tự chọn theo loại tệp'], ['heading', 'Theo tiêu đề'], ['hybrid', 'Theo cấu trúc Docling'], ['code', 'Theo hàm / class'], ['fixed', 'Độ dài cố định']],
+  },
+};
+
+const switches = [
+  { id: 'feat-contextual', feature: 'contextual_header', label: 'Thêm tiêu đề vào embedding', hint: 'Embed mỗi đoạn kèm tên tài liệu và mục chứa nó. Nội dung hiển thị không đổi.' },
+  { id: 'feat-enrich', feature: 'enrich', label: 'Trích thực thể từ tài liệu', hint: 'Lấy thực thể, quan hệ và mốc thời gian cho màn Tri thức.' },
+];
+---
+<section id="screen-settings" hidden>
+  <div class="ml-content ml-set">
+    <header class="ml-set__head">
+      <h1 class="ds-text-large-title-em">Cài đặt</h1>
+      <p id="feat-summary" class="ds-text-title-3 ds-fg-secondary" role="status">Đang tải…</p>
+    </header>
+
+    <section class="ml-set__section" aria-labelledby="set-look">
+      <h2 class="ml-section-label" id="set-look">Giao diện</h2>
+      <div class="ml-group">
+        <div class="ml-row">
+          <span class="ml-set__label"><span class="ds-text-body">Sáng hoặc tối</span><span class="ds-text-callout ds-fg-secondary">Tự động đi theo hệ điều hành.</span></span>
+          <div id="theme-picker"></div>
         </div>
-        <label class="toggle-switch" aria-label="Bật chế độ nhà phát triển">
-          <input type="checkbox" id="dev-mode-toggle" />
-          <span class="toggle-track"></span>
-        </label>
       </div>
-    </div>
+    </section>
 
-    <!-- Embedding Provider Settings -->
-    <div class="card card-pad">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
-        <div>
-          <div style="font-weight:700;font-size:15px;">Nhà cung cấp Embedding</div>
-          <div id="emb-active-summary" class="page-subtitle" style="margin-top:2px;">Đang tải cấu hình hiện tại…</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="chip" data-emb-preset="ollama">Ollama</button>
-          <button type="button" class="chip" data-emb-preset="openai">OpenAI</button>
-          <button type="button" class="chip" data-emb-preset="lmstudio">LM Studio</button>
-          <button type="button" class="chip" data-emb-preset="openrouter">OpenRouter</button>
-        </div>
-      </div>
-
-      <form id="emb-settings-form" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="form-grid-2">
-          <div>
-            <label class="field-label" for="emb-provider">Nhà cung cấp</label>
-            <select id="emb-provider" class="select">
-              <option value="ollama">Ollama (Local)</option>
-              <option value="openai">OpenAI</option>
-              <option value="lmstudio">LM Studio</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="custom">OpenAI-Compatible tuỳ chỉnh</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="emb-model">Tên Model</label>
-            <input id="emb-model" class="input" placeholder="nomic-embed-text" required />
-          </div>
-        </div>
-
-        <div>
-          <label class="field-label" for="emb-base-url">API Base URL</label>
-          <input id="emb-base-url" class="input" placeholder="http://ollama:11434/v1" required />
-        </div>
-
-        <div>
-          <label class="field-label" for="emb-api-key">API Key (để trống nếu giữ nguyên hoặc chạy local)</label>
-          <input id="emb-api-key" class="input" type="password" placeholder="sk-..." />
-        </div>
-
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="btn" id="btn-emb-test">Kiểm tra kết nối</button>
-          <button type="submit" class="btn btn-primary">Lưu &amp; Áp dụng</button>
-          <span id="emb-test-result" style="font-size:13px;color:var(--ink-secondary);"></span>
+    <section class="ml-set__section" aria-labelledby="set-conn">
+      <h2 class="ml-section-label" id="set-conn">Kết nối</h2>
+      <form id="api-conn-form" class="ml-group">
+        <div class="ml-row"><label for="api-endpoint" class="ds-text-body ml-set__label">API Endpoint</label><input id="api-endpoint" class="ds-input ml-set__control" value="/api" /></div>
+        <div class="ml-row"><label for="tenant-id" class="ds-text-body ml-set__label">Không gian làm việc (tenant)</label><input id="tenant-id" class="ds-input ml-set__control" placeholder="default" /></div>
+        <div class="ml-row"><label for="api-key" class="ds-text-body ml-set__label">API key hoặc Bearer token</label><input id="api-key" class="ds-input ml-set__control" type="password" autocomplete="off" placeholder="Tuỳ chọn" /></div>
+        <div class="ml-row">
+          <span class="ml-set__status" role="status"><span id="set-conn-dot" class="ml-set__dot" aria-hidden="true"></span><span id="set-conn-status" class="ds-text-body">Đang kiểm tra…</span></span>
+          <button type="submit" class="ds-btn ds-btn--secondary ds-btn--sm">Lưu và kiểm tra kết nối</button>
         </div>
       </form>
-    </div>
+    </section>
 
-    <!-- Feature switches: rerank, classifier, strategies, chunking -->
-    <div class="card card-pad">
-      <div style="font-weight:700;font-size:15px;">Tìm kiếm, ký ức &amp; xử lý tài liệu</div>
-      <div id="feat-summary" class="page-subtitle" style="margin:2px 0 14px;">Đang tải…</div>
-      <form id="feat-form" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="form-grid-2">
-          <div>
-            <label class="field-label" for="feat-reranker">Rerank kết quả tìm kiếm Hybrid</label>
-            <select id="feat-reranker" class="select" data-feature="reranker">
-              <option value="none">Tắt</option>
-              <option value="feature">Theo đặc trưng (chạy nội bộ)</option>
-              <option value="cross_encoder">Cross-encoder (gọi provider)</option>
-            </select>
+    <p id="set-readonly" class="ds-text-callout ds-fg-secondary ml-set__note" hidden>Bạn chỉ có quyền xem: cài đặt của máy chủ do người có quyền biên tập thay đổi.</p>
+    <div id="feat-state"></div>
+
+    <form id="feat-form" hidden>
+      <fieldset class="ml-set__fieldset">
+        <section class="ml-set__section" aria-labelledby="set-search">
+          <h2 class="ml-section-label" id="set-search">Tìm kiếm</h2>
+          <div class="ml-group">
+            {[selects.reranker, selects.searchMode].map((s) => (
+              <div class="ml-row">
+                <label for={s.id} class="ds-text-body ml-set__label">{s.label}</label>
+                <div class="ds-select-wrap ml-set__control">
+                  <select id={s.id} class="ds-select" data-feature={s.feature}>{s.choices.map(([value, label]) => <option value={value}>{label}</option>)}</select>
+                  <Fragment set:html={chevron} />
+                </div>
+              </div>
+            ))}
+            <div class="ml-row"><label for="feat-top-n" class="ds-text-body ml-set__label">Số kết quả đưa vào rerank</label><input id="feat-top-n" class="ds-input ml-set__number" type="number" min="1" max="200" required data-feature="rerank_top_n" /></div>
+            <div class="ml-row">
+              <span class="ml-set__label"><label for="feat-mmr" class="ds-text-body">Giảm trùng lặp MMR</label><span id="feat-mmr-hint" class="ds-text-callout ds-fg-secondary">0 đến 1, để trống là tắt</span></span>
+              <input id="feat-mmr" class="ds-input ml-set__number" type="number" min="0" max="1" step="0.05" placeholder="Tắt" aria-describedby="feat-mmr-hint" data-feature="mmr_lambda" />
+            </div>
           </div>
-          <div>
-            <label class="field-label" for="feat-classifier">Decision: phân loại ký ức khi lưu</label>
-            <select id="feat-classifier" class="select" data-feature="memory_classifier">
-              <option value="off">Tắt</option>
-              <option value="rule">Luật từ khoá (chạy nội bộ)</option>
-              <option value="decisions">Decisions API (gọi provider)</option>
-            </select>
+        </section>
+
+        <section class="ml-set__section" aria-labelledby="set-memory">
+          <h2 class="ml-section-label" id="set-memory">Ký ức</h2>
+          <div class="ml-group">
+            {[selects.classifier, selects.strategy].map((s) => (
+              <div class="ml-row">
+                <label for={s.id} class="ds-text-body ml-set__label">{s.label}</label>
+                <div class="ds-select-wrap ml-set__control">
+                  <select id={s.id} class="ds-select" data-feature={s.feature}>{s.choices.map(([value, label]) => <option value={value}>{label}</option>)}</select>
+                  <Fragment set:html={chevron} />
+                </div>
+              </div>
+            ))}
           </div>
-        </div>
-        <p id="feat-key-warning" class="page-subtitle" role="status" hidden></p>
-        <div class="form-grid-2">
-          <div>
-            <label class="field-label" for="feat-search-mode">Cách tìm tài liệu</label>
-            <select id="feat-search-mode" class="select" data-feature="search_mode">
-              <option value="hybrid">Hybrid (vector + từ khoá)</option>
-              <option value="dense">Chỉ vector</option>
-              <option value="sparse">Chỉ từ khoá (BM25)</option>
-              <option value="graph">Chỉ đồ thị thực thể</option>
-            </select>
+          <p id="feat-key-warning" class="ds-text-callout ds-fg-orange ml-set__note" role="status" hidden></p>
+        </section>
+
+        <section class="ml-set__section" aria-labelledby="set-index">
+          <h2 class="ml-section-label" id="set-index">Chỉ mục &amp; metadata</h2>
+          <div class="ml-group">
+            {[selects.parser, selects.chunker].map((s) => (
+              <div class="ml-row">
+                <label for={s.id} class="ds-text-body ml-set__label">{s.label}</label>
+                <div class="ds-select-wrap ml-set__control">
+                  <select id={s.id} class="ds-select" data-feature={s.feature}>{s.choices.map(([value, label]) => <option value={value}>{label}</option>)}</select>
+                  <Fragment set:html={chevron} />
+                </div>
+              </div>
+            ))}
+            <div class="ml-row"><span class="ds-text-body ml-set__label">Đơn vị kích thước đoạn</span><div id="feat-unit-slot"></div></div>
+            <div class="ml-row"><label for="feat-size" class="ds-text-body ml-set__label">Kích thước đoạn</label><input id="feat-size" class="ds-input ml-set__number" type="number" min="100" max="10000" required data-feature="chunk_size" /></div>
+            <div class="ml-row"><label for="feat-overlap" class="ds-text-body ml-set__label">Phần chồng lấp</label><input id="feat-overlap" class="ds-input ml-set__number" type="number" min="0" max="9999" required data-feature="overlap" /></div>
+            {switches.map((s) => (
+              <div class="ml-row ml-set__toggle">
+                <span class="ml-set__label"><span class="ds-text-body" id={`${s.id}-name`}>{s.label}</span><span class="ds-text-callout ds-fg-secondary" id={`${s.id}-hint`}>{s.hint}</span></span>
+                <button type="button" class="ds-switch ds-switch--key" role="switch" aria-checked="false" id={s.id} data-feature={s.feature} aria-labelledby={`${s.id}-name`} aria-describedby={`${s.id}-hint`}><span class="ds-switch__thumb"></span></button>
+              </div>
+            ))}
           </div>
-          <div>
-            <label class="field-label" for="feat-memory-strategy">Chiến lược ký ức</label>
-            <select id="feat-memory-strategy" class="select" data-feature="memory_strategy">
-              <option value="hybrid">Hybrid</option>
-              <option value="vector">Vector</option>
-              <option value="graph">Graph</option>
-              <option value="zero_token">Zero-token</option>
-            </select>
+          <p class="ds-text-callout ds-fg-secondary ml-set__note">Tìm kiếm và ký ức đổi ngay. Cách đọc và chia đoạn áp dụng cho lần xử lý tài liệu tiếp theo.</p>
+        </section>
+      </fieldset>
+    </form>
+
+    <section class="ml-set__section" aria-labelledby="set-emb">
+      <h2 class="ml-section-label" id="set-emb">Embedding</h2>
+      <div id="emb-state"></div>
+      <form id="emb-settings-form" hidden>
+        <fieldset class="ml-set__fieldset">
+          <div class="ml-group">
+            <div class="ml-row ml-set__presets">
+              <span id="emb-active-summary" class="ds-text-callout ds-fg-secondary"></span>
+              <span class="ml-set__chips" role="group" aria-label="Điền nhanh theo nhà cung cấp">
+                <button type="button" class="ml-pill-btn" data-emb-preset="ollama">Ollama</button>
+                <button type="button" class="ml-pill-btn" data-emb-preset="openai">OpenAI</button>
+                <button type="button" class="ml-pill-btn" data-emb-preset="lmstudio">LM Studio</button>
+                <button type="button" class="ml-pill-btn" data-emb-preset="openrouter">OpenRouter</button>
+              </span>
+            </div>
+            <div class="ml-row">
+              <label for="emb-provider" class="ds-text-body ml-set__label">Nhà cung cấp</label>
+              <div class="ds-select-wrap ml-set__control">
+                <select id="emb-provider" class="ds-select">
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="lmstudio">LM Studio</option>
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="custom">OpenAI-Compatible tuỳ chỉnh</option>
+                </select>
+                <Fragment set:html={chevron} />
+              </div>
+            </div>
+            <div class="ml-row"><label for="emb-model" class="ds-text-body ml-set__label">Tên model</label><input id="emb-model" class="ds-input ml-set__control" placeholder="nomic-embed-text" required /></div>
+            <div class="ml-row"><label for="emb-base-url" class="ds-text-body ml-set__label">API Base URL</label><input id="emb-base-url" class="ds-input ml-set__control" placeholder="http://ollama:11434/v1" required /></div>
+            <div class="ml-row">
+              <span class="ml-set__label"><label for="emb-api-key" class="ds-text-body">API key</label><span id="emb-key-hint" class="ds-text-callout ds-fg-secondary">Để trống nếu giữ nguyên hoặc chạy local</span></span>
+              <input id="emb-api-key" class="ds-input ml-set__control" type="password" autocomplete="new-password" aria-describedby="emb-key-hint" />
+            </div>
+            <div class="ml-row ml-set__actions">
+              <span id="emb-test-result" class="ds-text-callout ds-fg-secondary ml-set__label" role="status"></span>
+              <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-emb-test">Kiểm tra kết nối</button>
+              <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm">Lưu và áp dụng</button>
+            </div>
           </div>
-          <div>
-            <label class="field-label" for="feat-top-n">Số kết quả đưa vào rerank</label>
-            <input id="feat-top-n" class="input" type="number" min="1" max="200" required data-feature="rerank_top_n" />
-          </div>
-          <div>
-            <label class="field-label" for="feat-mmr">Giảm trùng lặp MMR (0–1, để trống = tắt)</label>
-            <input id="feat-mmr" class="input" type="number" min="0" max="1" step="0.05" placeholder="Tắt" data-feature="mmr_lambda" />
-          </div>
-          <div>
-            <label class="field-label" for="feat-parser">Trình đọc tài liệu</label>
-            <select id="feat-parser" class="select" data-feature="parser">
-              <option value="auto">Tự chọn theo loại tệp</option>
-              <option value="docling">Docling</option>
-              <option value="text">Văn bản thuần</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="feat-chunker">Cách chia đoạn</label>
-            <select id="feat-chunker" class="select" data-feature="chunker">
-              <option value="auto">Tự chọn theo loại tệp</option>
-              <option value="heading">Theo tiêu đề</option>
-              <option value="hybrid">Theo cấu trúc Docling</option>
-              <option value="code">Theo hàm / class</option>
-              <option value="fixed">Độ dài cố định</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="feat-size-unit">Đơn vị kích thước đoạn</label>
-            <select id="feat-size-unit" class="select" data-feature="size_unit">
-              <option value="tokens">Token</option>
-              <option value="chars">Ký tự</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="feat-size">Kích thước đoạn</label>
-            <input id="feat-size" class="input" type="number" min="100" max="10000" required data-feature="chunk_size" />
-          </div>
-          <div>
-            <label class="field-label" for="feat-overlap">Phần chồng lấp</label>
-            <input id="feat-overlap" class="input" type="number" min="0" max="9999" required data-feature="overlap" />
-          </div>
-        </div>
-        <div class="switch-row">
-          <div>
-            <div style="font-weight:600;">Thêm tiêu đề vào embedding</div>
-            <p class="page-subtitle">Embed mỗi đoạn kèm tên tài liệu và mục chứa nó. Nội dung hiển thị không đổi.</p>
-          </div>
-          <label class="toggle-switch" aria-label="Thêm tiêu đề vào embedding">
-            <input type="checkbox" id="feat-contextual" data-feature="contextual_header" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div class="switch-row">
-          <div>
-            <div style="font-weight:600;">Trích thực thể từ tài liệu</div>
-            <p class="page-subtitle">Lấy thực thể, quan hệ và mốc thời gian cho màn hình Khám phá.</p>
-          </div>
-          <label class="toggle-switch" aria-label="Trích thực thể từ tài liệu">
-            <input type="checkbox" id="feat-enrich" data-feature="enrich" />
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <p class="page-subtitle">Tìm kiếm và ký ức đổi ngay. Cách đọc và chia đoạn áp dụng cho lần xử lý tài liệu tiếp theo.</p>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <button type="submit" class="btn btn-primary" id="btn-feat-save" disabled>Lưu &amp; Áp dụng</button>
-          <button type="button" class="btn" id="btn-feat-reset" disabled>Về mặc định của máy chủ</button>
-        </div>
+        </fieldset>
       </form>
-    </div>
+    </section>
 
-    <!-- Original file storage (read-only: configured with BLOB_BACKEND and S3_*) -->
-    <div class="card card-pad">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-        <div>
-          <div style="font-weight:700;font-size:15px;">Kho tệp gốc</div>
-          <div id="storage-summary" class="page-subtitle" role="status" style="margin-top:2px;">Đang tải…</div>
-          <div id="storage-usage" class="page-subtitle" style="margin-top:6px;"></div>
+    <section class="ml-set__section" aria-labelledby="set-drive">
+      <h2 class="ml-section-label" id="set-drive">Tệp</h2>
+      <div id="drive-limits"></div>
+    </section>
+
+    <section class="ml-set__section" aria-labelledby="set-spaces">
+      <h2 class="ml-section-label" id="set-spaces">Không gian</h2>
+      <div id="set-space-list"></div>
+    </section>
+
+    <section class="ml-set__section" aria-labelledby="set-storage">
+      <h2 class="ml-section-label" id="set-storage">Kho tệp gốc</h2>
+      <div class="ml-group ml-set__storage">
+        <div class="ml-set__storage-head">
+          <div class="ml-set__label">
+            <span id="storage-total" class="ds-text-title-3-em"></span>
+            <span id="storage-summary" class="ds-text-callout ds-fg-secondary" role="status">Đang tải…</span>
+          </div>
+          <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-storage-check">Kiểm tra lại</button>
         </div>
-        <button type="button" class="btn" id="btn-storage-check">Kiểm tra lại</button>
+        <div id="storage-usage"></div>
       </div>
-    </div>
+    </section>
 
-    <!-- API & Workspace Connection -->
-    <div class="card card-pad">
-      <div style="font-weight:700;font-size:15px;margin-bottom:4px;">Kết nối API &amp; Workspace</div>
-      <p class="page-subtitle" style="margin-bottom:14px;">Cài đặt một lần cho địa chỉ máy chủ API, mã không gian làm việc (Tenant) và khoá xác thực.</p>
-      <form id="api-conn-form" style="display:flex;flex-direction:column;gap:14px;">
-        <div class="form-grid-2">
-          <div>
-            <label class="field-label" for="api-endpoint">API Endpoint</label>
-            <input id="api-endpoint" class="input" value="/api" />
-          </div>
-          <div>
-            <label class="field-label" for="tenant-id">Tenant / Workspace</label>
-            <input id="tenant-id" class="input" placeholder="default" />
-          </div>
+    <section class="ml-set__section" aria-labelledby="set-advanced">
+      <h2 class="ml-section-label" id="set-advanced">Nâng cao</h2>
+      <div class="ml-group">
+        <div class="ml-row ml-set__toggle">
+          <span class="ml-set__label"><span class="ds-text-body" id="dev-mode-name">Chế độ nhà phát triển</span><span class="ds-text-callout ds-fg-secondary" id="dev-mode-hint">Hiện Pipeline Inspector, Embedding Atlas, Thử nghiệm &amp; Eval và Action Log ở thanh bên.</span></span>
+          <button type="button" class="ds-switch ds-switch--key" role="switch" aria-checked="false" id="dev-mode-toggle" aria-labelledby="dev-mode-name" aria-describedby="dev-mode-hint"><span class="ds-switch__thumb"></span></button>
         </div>
-        <div>
-          <label class="field-label" for="api-key">API Key hoặc Bearer Token (tuỳ chọn)</label>
-          <input id="api-key" class="input" type="password" placeholder="mlab_... hoặc Bearer ..." />
-        </div>
-        <div>
-          <button type="submit" class="btn btn-primary">Lưu kết nối &amp; đồng bộ</button>
-        </div>
-      </form>
+      </div>
+    </section>
+
+    <div class="ml-glass ml-set__bar">
+      <span id="feat-count" class="ds-text-callout ds-fg-secondary" role="status">Chưa có thay đổi</span>
+      <button type="button" class="ds-btn ds-btn--ghost" id="btn-feat-reset" disabled>Về mặc định của máy chủ</button>
+      <button type="submit" form="feat-form" class="ds-btn ds-btn--primary" id="btn-feat-save" disabled>Lưu và áp dụng</button>
     </div>
   </div>
 </section>

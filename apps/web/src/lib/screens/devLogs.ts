@@ -2,8 +2,15 @@ import { apiFetch } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
 import type { Route } from '../core/router';
 import { confirmDialog } from '../ui/dialog';
+import { skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
+import { canWrite, showError } from './devCommon';
 
+const KIND_TONES: Record<string, string> = {
+  http: 'blue', embedding: 'purple', qdrant: 'orange', memory: 'green', search: 'blue', mcp: 'purple',
+};
+
+let seq = 0;
 let visible = false;
 let timer: number | undefined;
 let logsCache: any[] = [];
@@ -35,36 +42,44 @@ async function loadActionLogs() {
   if (q) params.set('q', q);
   if (rid) params.set('request_id', rid);
   const tbody = $('logs-tbody');
+  const mine = ++seq;
+  if (!tbody.children.length) tbody.innerHTML = wholeRow(skeleton(4));
   try {
-    logsCache = await apiFetch(`/logs/actions?${params}`);
+    const entries = await apiFetch(`/logs/actions?${params}`);
+    if (mine !== seq) return;
+    logsCache = entries;
     $('logs-meta').textContent = `${logsCache.length} bản ghi · ${logsCache.filter((e) => e.status === 'error').length} lỗi`;
-    if (!logsCache.length) {
-      tbody.innerHTML = `<tr><td colspan="7" style="color:var(--ink-muted);">Chưa có action nào khớp bộ lọc.</td></tr>`;
-      return;
-    }
-    tbody.innerHTML = logsCache
-      .map((e, i) => {
-        const time = new Date(e.ts).toLocaleTimeString('vi-VN', { hour12: false }) + '.' + String(new Date(e.ts).getMilliseconds()).padStart(3, '0');
-        return `
-          <tr class="${e.status === 'error' ? 'log-row-error' : ''}">
-            <td style="font-family:var(--font-mono);font-size:12px;white-space:nowrap;" title="${esc(e.ts)}">${esc(time)}</td>
-            <td><span class="tag-pill log-kind-${esc(e.kind)}">${esc(e.kind)}</span></td>
-            <td style="font-family:var(--font-mono);font-size:12.5px;">${esc(e.action)}</td>
-            <td><span class="log-status ${e.status === 'error' ? 'is-err' : 'is-ok'}">${esc(e.status)}</span></td>
-            <td style="text-align:right;font-family:var(--font-mono);font-size:12px;">${e.duration_ms ?? ''}</td>
-            <td>${e.request_id ? `<button type="button" class="btn btn-ghost btn-sm log-rid" data-log-rid="${esc(e.request_id)}">${esc(e.request_id)}</button>` : ''}</td>
-            <td style="font-size:12.5px;color:var(--ink-secondary);">
-              ${e.error ? `<div style="color:var(--danger);">${esc(e.error)}</div>` : ''}
-              <div>${esc(logSummary(e))}</div>
-              <button type="button" class="btn btn-ghost btn-sm" style="padding:2px 0;" data-log-detail="${i}">JSON</button>
-              <pre class="code-box" data-log-pre="${i}" hidden></pre>
-            </td>
-          </tr>`;
-      })
-      .join('');
-  } catch (err: any) {
-    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--danger);">${esc(err.message)}</td></tr>`;
+    tbody.innerHTML = logsCache.length
+      ? logsCache.map(logRow).join('')
+      : wholeRow('<p class="ds-text-callout ds-fg-secondary">Chưa có action nào khớp bộ lọc.</p>');
+  } catch (err) {
+    if (mine !== seq) return;
+    $('logs-meta').textContent = '';
+    tbody.innerHTML = wholeRow('');
+    showError(tbody.querySelector('td')!, 'Không tải được action log', err, loadActionLogs);
   }
+}
+
+const wholeRow = (html: string) => `<tr><td colspan="7">${html}</td></tr>`;
+
+function logRow(e: any, i: number): string {
+  const at = new Date(e.ts);
+  const time = `${at.toLocaleTimeString('vi-VN', { hour12: false })}.${String(at.getMilliseconds()).padStart(3, '0')}`;
+  const failed = e.status === 'error';
+  return `<tr class="${failed ? 'is-error' : ''}">
+    <td class="ml-code ml-dev__nowrap" title="${esc(e.ts)}">${esc(time)}</td>
+    <td><span class="ds-badge ds-badge--${KIND_TONES[e.kind] ?? 'neutral'}">${esc(e.kind)}</span></td>
+    <td class="ml-code">${esc(e.action)}</td>
+    <td class="${failed ? 'ds-fg-red' : ''}">${esc(e.status)}</td>
+    <td class="ml-code is-num">${esc(e.duration_ms ?? '')}</td>
+    <td>${e.request_id ? `<button type="button" class="ds-btn ds-btn--ghost ds-btn--sm ml-code" data-log-rid="${esc(e.request_id)}" title="Lọc theo request_id này">${esc(e.request_id)}</button>` : ''}</td>
+    <td class="ds-text-callout ml-dev__detail">
+      ${e.error ? `<div class="ds-fg-red">${esc(e.error)}</div>` : ''}
+      <div class="ds-fg-secondary">${esc(logSummary(e))}</div>
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" data-log-detail="${i}" aria-expanded="false">JSON</button>
+      <pre class="ml-code ml-dev__code" data-log-pre="${i}" hidden></pre>
+    </td>
+  </tr>`;
 }
 
 function syncAutoRefresh() {
@@ -81,11 +96,13 @@ export function init() {
       loadActionLogs();
       return;
     }
-    const idx = target.closest<HTMLElement>('[data-log-detail]')?.dataset.logDetail;
+    const toggle = target.closest<HTMLElement>('[data-log-detail]');
+    const idx = toggle?.dataset.logDetail;
     if (idx === undefined) return;
     const pre = document.querySelector<HTMLElement>(`[data-log-pre="${idx}"]`);
     if (!pre) return;
     pre.hidden = !pre.hidden;
+    toggle!.setAttribute('aria-expanded', String(!pre.hidden));
     if (!pre.hidden) pre.textContent = JSON.stringify(logsCache[Number(idx)], null, 2);
   });
   ['logs-kind', 'logs-status'].forEach((id) => $(id).addEventListener('change', loadActionLogs));
@@ -116,11 +133,13 @@ export function init() {
 
 export function show(_route: Route) {
   visible = true;
+  canWrite().then((writable) => ($('btn-logs-clear').hidden = !writable));
   loadActionLogs();
   syncAutoRefresh();
 }
 
 export function hide() {
   visible = false;
+  seq++;
   syncAutoRefresh();
 }

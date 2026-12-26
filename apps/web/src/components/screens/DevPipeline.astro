@@ -1,20 +1,22 @@
-<section id="screen-dev-pipeline" class="screen screen-wide" hidden>
-  <div class="page-header">
-    <div>
-      <h1 class="page-title">Pipeline Inspector</h1>
-      <p class="page-subtitle">Kiểm tra các phiên xử lý tài liệu, xem artifact từng giai đoạn và vô hiệu hóa stage cache.</p>
-    </div>
-    <button type="button" class="btn btn-sm" id="btn-dev-refresh-runs">Làm mới</button>
-  </div>
-
-  <div class="topic-layout">
-    <div id="dev-runs-list" class="doc-list"></div>
-    <div class="card card-pad">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-        <strong id="dev-artifact-title">Chọn một artifact để kiểm tra</strong>
-        <span id="dev-artifact-meta" style="font-size:12px;color:var(--ink-muted);"></span>
+<section id="screen-dev-pipeline" hidden>
+  <div class="ml-content ml-dev">
+    <header class="ml-dev__head">
+      <div>
+        <h1 class="ds-text-large-title-em">Pipeline Inspector</h1>
+        <p class="ds-text-title-3 ds-fg-secondary">Kiểm tra các phiên xử lý tài liệu, xem artifact từng giai đoạn và vô hiệu hoá stage cache.</p>
       </div>
-      <pre id="dev-artifact-viewer" class="code-box">Bấm vào manifest / normalized / chunks / enriched ở danh sách bên trái.</pre>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="btn-dev-refresh-runs">Làm mới</button>
+    </header>
+
+    <div class="ml-dev__split">
+      <div id="dev-runs-list" class="ml-dev__runs"></div>
+      <div class="ml-group ml-dev__viewer">
+        <div class="ml-dev__viewer-head">
+          <strong id="dev-artifact-title" class="ds-text-body-em">Chọn một artifact để kiểm tra</strong>
+          <span id="dev-artifact-meta" class="ds-text-callout ds-fg-secondary"></span>
+        </div>
+        <pre id="dev-artifact-viewer" class="ml-code ml-dev__code" tabindex="0" aria-label="Nội dung artifact">Bấm vào manifest / normalized / chunks / enriched ở danh sách phiên chạy.</pre>
+      </div>
     </div>
   </div>
 </section>
