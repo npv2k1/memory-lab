@@ -16,7 +16,7 @@ Một tệp trong Drive chính là một `Document` đã có: cùng định danh
 
 Quy tắc:
 
-- Tải cùng nội dung hai lần vào một không gian vẫn là một tệp (định danh theo hash). Nếu tệp đã có mà người tải không được xem, hệ thống tạo tệp mới với định danh khác, không tiết lộ tệp cũ.
+- Tải lại nội dung của phiên bản hiện tại vào cùng không gian vẫn là một tệp (định danh theo hash). Nội dung chỉ trùng một phiên bản cũ thì thành tệp mới. Nếu tệp đã có mà người tải không được xem, hệ thống tạo tệp mới với định danh khác, không tiết lộ tệp cũ.
 - Phiên bản mới thừa hưởng thư mục, nhãn và quyền của tệp.
 - Đổi tên không được đổi phần mở rộng. Thiếu phần mở rộng thì tự thêm.
 - Xoá thư mục: mọi tệp bên trong (đệ quy) vào thùng rác, bản ghi thư mục bị xoá. Khôi phục tệp có thư mục đã mất thì tệp về gốc không gian.
@@ -32,6 +32,9 @@ Quy tắc:
 - Chủ sở hữu tệp luôn có `edit` với tệp của mình. Vai trò `admin` luôn có `edit`. Vai trò `viewer` tối đa `view`.
 - Không có quyền xem: mọi API trả 404 như tệp không tồn tại, và tệp biến mất khỏi danh sách, tìm kiếm, đoạn trích, thực thể, đồ thị, chủ đề, atlas, run và công cụ MCP. Có `view` mà thử sửa: 403.
 - `index_enabled = false` (thư mục hoặc không gian): tệp vẫn xem được nhưng không xuất hiện trong tìm kiếm và Tri thức. `null` ở thư mục là thừa hưởng. Bật lại có hiệu lực ngay, không cần xử lý lại.
+- Bản chép lời đi theo quyền của bản ghi: đổi chia sẻ của bản ghi thì bản chép lời đổi theo.
+- Xoá thư mục có chia sẻ riêng: chính sách được chép sang từng tệp, nên tệp trong thùng rác hoặc được khôi phục không bị mở rộng quyền.
+- Người không phải admin chỉ thấy nhật ký hành động của chính mình.
 - `AUTH_MODE=disabled`: mọi người đều là admin, nên quyền được lưu nhưng chưa có tác dụng.
 
 ## API
@@ -57,7 +60,7 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | `GET /drive/files/{id}/diff?from=&to=` | viewer | `{from, to, rows: [{type: "same"\|"add"\|"del"\|"skip", text, a, b}], truncated}`; tệp không phải text: 422 |
 | `GET /drive/files/{id}/activity` | viewer | `Activity[]` mới nhất trước |
 | `GET /drive/files/{id}/citations` | viewer | các tìm kiếm **của chính người gọi** có trả về tệp: `[{query, chunk_id, chunk_index, heading, at}]` |
-| `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp → 201 `{folder: Folder, files: n, skipped: [{name, reason}]}` |
+| `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp, tối đa 500 tệp mỗi lần → 201 `{folder: Folder, files: n, file_ids: string[], skipped: [{name, reason}]}`. Không có tệp nào mới: 409, không tạo thư mục |
 | `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
 | `GET /drive/members` | viewer | `Person[]` có `role` |
 | `GET /drive/{files\|folders\|spaces}/{id}/access` | viewer | `Sharing` |
