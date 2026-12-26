@@ -3,6 +3,7 @@ import { sourceHref } from '../core/api';
 import { $, delegate, esc } from '../core/dom';
 import { links, navigate } from '../core/router';
 import { toast } from '../ui/toast';
+import { prose } from '../viz';
 import { memoryHref, type DocumentHit, type MemoryHit } from './askData';
 import type { Item } from './askResults';
 import { isWebAddress, memoryTime, passageHtml } from './askText';
@@ -44,11 +45,12 @@ function adjacent(label: string, text: string): string {
 
 function documentView(hit: DocumentHit, query: string) {
   const { chunk } = hit;
+  const plain = (text: string) => (isCode(hit) ? text : prose(text ?? ''));
   const subtitle = [hit.heading, position(hit), hit.page != null ? `trang ${hit.page}` : '', `bank ${chunk.bank_id}`];
   const body = `
-    ${adjacent('Đoạn trước', hit.adjacent.prev_text)}
+    ${adjacent('Đoạn trước', plain(hit.adjacent.prev_text))}
     <div class="ask-passage">${passageHtml(chunk.text, query, isCode(hit))}</div>
-    ${adjacent('Đoạn tiếp theo', hit.adjacent.next_text)}
+    ${adjacent('Đoạn tiếp theo', plain(hit.adjacent.next_text))}
     ${chips('Thực thể trong đoạn', hit.entities)}`;
 
   const source = sourceHref(chunk.document_id, chunk.version);

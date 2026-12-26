@@ -6,6 +6,7 @@ trang web mẫu phục vụ ở SITE_URL, và API bật WEB_ALLOW_PRIVATE=true n
     uv run --no-sync python demo/capture.py
 """
 import os
+import re
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -31,7 +32,6 @@ def main() -> None:
         )
         page = browser.new_page(viewport={"width": 1440, "height": 900}, locale="vi-VN", timezone_id="Asia/Ho_Chi_Minh")
         page.set_default_timeout(30000)
-        page.on("dialog", lambda dialog: dialog.accept())
         run(page)
         browser.close()
 
@@ -44,22 +44,25 @@ def shot(page, name: str, full_page: bool = False) -> None:
 
 
 def nav(page, screen: str) -> None:
-    page.locator(f"button.nav-item[data-screen='{screen}']").click()
+    page.locator(f"a.ds-nav-item[data-screen='{screen}']").click()
     expect(page.locator(f"#screen-{screen}")).to_be_visible()
 
 
 def run(page) -> None:
     page.goto(BASE_URL)
-    expect(page.locator("#conn-label")).to_have_text("Đã kết nối", timeout=15000)
+    expect(page.locator("#conn-label")).to_have_text("Đã kết nối API", timeout=15000)
     shot(page, "01-trang-chu-trong")
 
-    # Tài liệu: tải 4 tệp mẫu vào bank giao-hang
+    # Chỉ mục & metadata: tải 4 tệp mẫu vào bank giao-hang
     nav(page, "docs")
+    page.locator("#btn-pick-files").click()
     page.locator("#upload-bank").fill(BANK)
     page.locator("#upload-tags").fill("vận hành, nội bộ")
     shot(page, "02-tai-lieu-truoc-khi-tai-len")
     files = sorted(p for p in SAMPLES.iterdir() if p.is_file())
-    page.locator("#doc-file-input").set_input_files([str(p) for p in files])
+    with page.expect_file_chooser() as chooser:
+        page.locator("#doc-dropzone").click()
+    chooser.value.set_files([str(p) for p in files])
     for p in files:
         row = page.locator("#docs-list .doc-row").filter(has_text=p.name)
         expect(row).to_contain_text("Sẵn sàng", timeout=60000)
@@ -70,7 +73,20 @@ def run(page) -> None:
     expect(page.locator("#docs-detail-view")).to_be_visible()
     expect(page.locator("#doc-detail-chunks")).to_contain_text("NATS")
     shot(page, "04-chi-tiet-tai-lieu")
-    page.locator("#btn-back-docs").click()
+    nav(page, "docs")
+
+    # Tệp: cùng các tệp đó trong kho, và xem trước một tệp
+    nav(page, "drive")
+    expect(page.locator("#drive-space")).to_contain_text("Không gian", timeout=15000)
+    page.locator("#drive-space").click()
+    page.get_by_role("menuitem").filter(has_text=re.compile("giao.hang", re.I)).click()
+    expect(page.locator("#drive-body tr[data-file]")).to_have_count(len(files), timeout=15000)
+    shot(page, "23-tep")
+    page.locator("#drive-body tr[data-file]").filter(has_text="so-tay-van-hanh.md").locator("a.ml-drive__name").click()
+    expect(page.locator("#file-preview-body")).to_contain_text("NATS", timeout=15000)
+    shot(page, "24-xem-truoc-tep")
+    page.go_back()  # màn xem trước không có thanh bên
+    nav(page, "docs")
 
     # Nạp trang web
     page.locator("#btn-toggle-web-form").click()
@@ -80,7 +96,7 @@ def run(page) -> None:
     page.locator("#web-bank").fill(BANK)
     page.locator("#web-tags").fill("tài xế, hướng dẫn")
     shot(page, "05-nap-trang-web")
-    page.locator("#web-source-form button[type='submit']").click()
+    page.locator("button[form='web-source-form']").click()
     expect(page.locator("#web-sources")).to_be_visible(timeout=20000)
     web_rows = page.locator("#docs-list .doc-row").filter(has_text="giao-that-bai")
     expect(web_rows.first).to_contain_text("Sẵn sàng", timeout=90000)
@@ -104,13 +120,15 @@ def run(page) -> None:
     # Hỏi: tìm kiếm hợp nhất có bộ lọc
     nav(page, "ask")
     page.reload()
-    expect(page.locator("#conn-label")).to_have_text("Đã kết nối", timeout=15000)
+    expect(page.locator("#conn-label")).to_have_text("Đã kết nối API", timeout=15000)
     shot(page, "08-trang-chu-co-du-lieu")
     page.locator("#ask-input").fill("Redis Dispatch Service xử lý sự cố")
     page.locator("#ask-form button[type='submit']").click()
     expect(page.locator("#ask-results-list .result-card").first).to_be_visible(timeout=20000)
     shot(page, "09-tim-kiem-ket-qua")
-    page.locator("#ask-bank-filter").select_option(BANK)
+    page.locator("#ask-more-filters").click()
+    page.get_by_role("menuitem", name="Bank…").click()
+    page.get_by_role("menuitem", name=BANK, exact=True).click()
     page.locator("[data-ask-scope='documents']").click()
     page.wait_for_timeout(1500)
     expect(page.locator("#ask-results-list .result-card").first).to_be_visible(timeout=20000)
@@ -128,7 +146,7 @@ def run(page) -> None:
     page.locator("[data-explore-view='ego']").click()
     page.locator("#ego-entity-input").fill("Dispatch Service")
     page.locator("#ego-search-form").evaluate("f => f.requestSubmit()")
-    page.wait_for_timeout(2500)
+    expect(page.locator("#ego-stage g.ego-node-group").first).to_be_visible(timeout=20000)
     shot(page, "13-kham-pha-do-thi-thuc-the")
     page.locator("[data-explore-view='table']").click()
     page.locator("#ent-table-clean").uncheck()
@@ -137,30 +155,34 @@ def run(page) -> None:
 
     # Cài đặt: chiến lược và dung lượng
     nav(page, "settings")
-    page.locator("#feat-search-mode").evaluate("el => el.closest('.card').scrollIntoView({block: 'center'})")
+    page.locator("#feat-search-mode").evaluate("el => el.closest('.ml-group').scrollIntoView({block: 'center'})")
     shot(page, "15-cai-dat-chien-luoc")
-    page.locator("#storage-summary").evaluate("el => el.closest('.card').scrollIntoView({block: 'center'})")
+    page.locator("#storage-summary").evaluate("el => el.closest('.ml-group').scrollIntoView({block: 'center'})")
     expect(page.locator("#storage-summary")).not_to_have_text("Đang tải…", timeout=15000)
     shot(page, "16-cai-dat-dung-luong")
 
     # Thùng rác và khôi phục
     nav(page, "docs")
     row = page.locator("#docs-list .doc-row").filter(has_text="bien-ban-hop-sprint-12.txt")
-    row.locator("button[aria-label='Thao tác']").click()
-    row.get_by_role("button", name="Xoá tài liệu").click()
+    # Danh sách vẽ lại sau khi tải, và menu đóng khi trang cuộn: cuộn tới nút và chờ yên rồi mới mở.
+    row.locator("[data-menu]").scroll_into_view_if_needed()
+    page.wait_for_timeout(1000)
+    row.locator("[data-menu]").click()
+    page.get_by_role("menuitem", name="Chuyển vào thùng rác").click()
+    page.locator("dialog[open]").get_by_role("button", name="Chuyển vào thùng rác").click()
     expect(page.locator("#docs-list .doc-row").filter(has_text="bien-ban-hop-sprint-12.txt")).to_have_count(0, timeout=15000)
-    page.locator("[data-docs-source='trash']").click()
-    expect(page.locator("#docs-list")).to_contain_text("bien-ban-hop-sprint-12.txt", timeout=15000)
+    nav(page, "trash")
+    expect(page.locator("#trash-list")).to_contain_text("bien-ban-hop-sprint-12.txt", timeout=15000)
     shot(page, "17-thung-rac")
     page.locator("[data-trash-restore]").first.click()
-    page.wait_for_timeout(1500)
-    page.locator("[data-docs-source='upload']").click()
+    expect(page.locator("#trash-list [data-trash-restore]")).to_have_count(0, timeout=15000)
+    nav(page, "docs")
     expect(page.locator("#docs-list .doc-row").filter(has_text="bien-ban-hop-sprint-12.txt")).to_be_visible(timeout=15000)
     shot(page, "18-da-khoi-phuc")
 
     # Chế độ nhà phát triển
     nav(page, "settings")
-    page.locator(".toggle-switch:has(#dev-mode-toggle)").click()
+    page.locator("#dev-mode-toggle").click()
     expect(page.locator("#nav-dev-section")).to_be_visible()
     nav(page, "dev-pipeline")
     run_card = page.locator("#dev-runs-list .card").filter(has_text="so-tay-van-hanh.md").first
