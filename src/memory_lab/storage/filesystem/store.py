@@ -10,7 +10,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 from uuid import uuid4
-from memory_lab.core.models import Document, DocumentSource, DocumentStatus, utc_now_iso
+from memory_lab.core.models import AccessPolicy, Document, DocumentSource, DocumentStatus, utc_now_iso
+from memory_lab.drive import access as drive_access
 from memory_lab.storage.blob.documents import DocumentBlobs
 from memory_lab.storage.filesystem.mime import clean_filename, extension_of, sniff_mime
 
@@ -93,11 +94,12 @@ class FileStore:
         created_by: str | None = None,
         origin: dict[str, Any] | None = None,
         folder_id: str | None = None,
+        access: AccessPolicy | None = None,
     ) -> Document:
         """``origin`` holds the web fields of ``Document``; they are refreshed when the content is already stored.
 
-        ``folder_id`` places a new document. A new version of an existing one stays in its folder and
-        keeps its sharing, and its tags unless ``tags`` are given.
+        ``folder_id`` and ``access`` apply to a new document. A new version of an existing one stays in
+        its folder and keeps its sharing, and its tags unless ``tags`` are given.
         """
         stream = BytesIO(content) if isinstance(content, bytes) else content
         sha256, size, head = hashlib.sha256(), 0, b""
@@ -113,8 +115,17 @@ class FileStore:
             content_hash if bank_id == "default" else digest(f"{bank_id}:{content_hash}".encode())
         )
         filename = clean_filename(filename) or "document"
+        # Every way of adding a file comes through here (upload, extract, new version), so the rules
+        # for a caller who may not see or change what is already there are applied here.
+        caller = drive_access.current(self)
+        if document_id is None:
+            identity = caller.upload_identity(identity, bank_id, content_hash)
         with self.lock(identity):
             existing = self.versions(identity)
+            if document_id is not None and existing:
+                caller.require_file(identity, edit=True)
+            if document_id is None or not existing:
+                caller.require_place(bank_id, folder_id)
             if any(version.bank_id != bank_id for version in existing):
                 raise ValueError("document_id already belongs to another bank")
             key = f"documents/{identity}/{content_hash}"
@@ -123,7 +134,6 @@ class FileStore:
                 self._repair_original(doc, stream)
                 return self.save_document(doc.model_copy(update=origin)) if origin else doc
             tags = list(dict.fromkeys(t.strip() for t in tags or [] if t.strip()))
-            access = None
             if existing:
                 current = ([v for v in existing if v.status == "active"] or existing)[-1]
                 folder_id, access, tags = current.folder_id, current.access, tags or current.tags

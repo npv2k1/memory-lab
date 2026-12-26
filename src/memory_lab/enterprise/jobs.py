@@ -8,10 +8,12 @@ from memory_lab.core.config import Settings
 from memory_lab.core.models import PipelineConfig
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
+from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.store import EnterpriseStore
-from memory_lab.enterprise.tenant_registry import TenantContextRegistry
+from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices
+from memory_lab.storage.filesystem.mime import is_indexable
 
 logger = logging.getLogger(__name__)
 REDIS_QUEUE_KEY = "mlab:jobs:queue"
@@ -96,6 +98,11 @@ class JobQueue:
                 return self.store.update_job(
                     job_id, status="completed", progress=100, result=summary, worker_id=wid
                 ) or job
+            if job["job_type"] == TRANSCRIBE_JOB:
+                result = self._transcribe(job, tenant_services, registry.settings)
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=result, worker_id=wid
+                ) or job
             raise ValueError(f"Unsupported job_type: {job['job_type']}")
         except Exception as exc:
             logger.exception("worker_job_failed", extra={"job_id": job_id, "tenant_id": job["tenant_id"]})
@@ -106,6 +113,19 @@ class JobQueue:
                 error=f"{type(exc).__name__}: {exc}",
                 worker_id=wid,
             ) or job
+
+    def _transcribe(self, job: dict[str, Any], services: TenantServices, settings: Settings) -> dict[str, Any]:
+        client = TranscriptionClient.from_settings(settings)
+        payload = job["payload"]
+        doc = save_transcript(services, client, payload["document_id"], payload["version"])
+        result = {"document_id": doc.id, "version": doc.version}
+        if is_indexable(doc, settings.max_index_bytes):
+            config = FeatureSettingsService(settings).current(services.store).pipeline_config()
+            process = self.enqueue_document_process(
+                tenant_id=job["tenant_id"], document_id=doc.id, version=doc.version, config=config
+            )
+            result["process_job_id"] = process["id"]
+        return result
 
     def pop_and_execute(
         self,

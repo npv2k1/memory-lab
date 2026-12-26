@@ -1,6 +1,7 @@
 from collections import Counter
 import math
 from memory_lab.core.models import Chunk, Evidence
+from memory_lab.drive import access as drive_access
 from memory_lab.documents.enrichment.extractor import tokenize
 from memory_lab.storage.filesystem.store import FileStore
 
@@ -59,8 +60,9 @@ def _matches(payload: dict, field: str, value: str) -> bool:
     return value in actual if isinstance(actual, list) else actual == value
 
 
-def _searchable(payload: dict, filters: dict[str, str] | None) -> bool:
-    if payload.get("doc_status") == "trashed":
+def _searchable(payload: dict, filters: dict[str, str] | None, excluded: frozenset[str]) -> bool:
+    # ``excluded`` is left out before scoring: BM25 statistics must not hint at a hidden document.
+    if payload.get("doc_status") == "trashed" or payload.get("document_id") in excluded:
         return False
     return all(_matches(payload, field, value) for field, value in (filters or {}).items() if value)
 
@@ -96,8 +98,9 @@ class BM25Index:
     def get_many(self, chunk_ids: list[str], namespace: str, filters: dict[str, str] | None = None) -> list[Chunk]:
         """The indexed chunks among ``chunk_ids`` that match ``filters``, in the given order."""
         entries = self._load(namespace)
+        excluded = drive_access.current(self.store).excluded
         found = (entries[chunk_id] for chunk_id in chunk_ids if chunk_id in entries)
-        return [Chunk.model_validate(p) for p in found if _searchable(p, filters)]
+        return [Chunk.model_validate(p) for p in found if _searchable(p, filters, excluded)]
 
     def search(
         self, query: str, limit: int, namespace: str, filters: dict[str, str] | None = None
@@ -106,9 +109,10 @@ class BM25Index:
         if not entries:
             return []
 
+        excluded = drive_access.current(self.store).excluded
         filtered_chunks: dict[str, Chunk] = {}
         for chunk_id, payload in entries.items():
-            if not _searchable(payload, filters):
+            if not _searchable(payload, filters, excluded):
                 continue
             filtered_chunks[chunk_id] = Chunk.model_validate(payload)
 

@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -30,6 +31,7 @@ from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.service import ParsingService
+from memory_lab.drive import access, activity
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.retrieval.sparse import BM25Index
@@ -124,6 +126,8 @@ class DocumentPipeline:
         return doc, config, spec, run_id
 
     def require_active(self, identity: str, version: str) -> Document:
+        """What processing needs: an indexable document outside the trash that the caller may change."""
+        access.current(self.store).require_file(identity, edit=True)
         doc = self.store.document(identity, version)
         if doc.status == "trashed":
             raise ValueError("Document is in the trash: restore it first")
@@ -539,6 +543,7 @@ class DocumentPipeline:
         """Indexes first, metadata last: after an error the same call can be repeated."""
         trashed_at = utc_now_iso() if status == "trashed" else None
         changed = []
+        access.current(self.store).require_file(identity, edit=True)
         with self.store.lock(identity):
             for doc in self._versions(identity, version):
                 if doc.status != status:
@@ -552,6 +557,8 @@ class DocumentPipeline:
                     changed.append(doc.version)
                 elif status == "active":  # repairs an index that a crash left behind
                     self._set_index_status(doc, status)
+        if changed:
+            activity.record("trashed" if status == "trashed" else "restored", identity)
         return sorted(changed)
 
     def trash_document(self, identity: str, version: str | None = None) -> dict:
@@ -591,6 +598,7 @@ class DocumentPipeline:
         doc_root = self.store.path(f"documents/{identity}")
         if not doc_root.exists():
             raise FileNotFoundError(f"Document not found: {identity}")
+        access.current(self.store).require_file(identity, edit=True)
         with self.store.lock(identity):  # no upload, trash or restore in between
             if only_trashed and any(v.status != "trashed" for v in self._versions(identity, version)):
                 raise FileNotFoundError(f"Document is not in the trash: {identity}")
@@ -806,25 +814,31 @@ class DocumentPipeline:
         def select(hits: list[Evidence], count: int) -> list[Evidence]:
             return self._select_hits(hits, count, dedupe=should_dedupe, latest_only=latest_only)
 
+        excluded = access.current(self.store).excluded
+
+        def sparse(count: int) -> list[Evidence]:
+            return self._without(
+                excluded, lambda n: self.sparse_index.search(query, n, self.namespace, filters=filters), count
+            )
+
+        def dense(vector: list[float], count: int) -> list[Evidence]:
+            return self._without(excluded, lambda n: self._dense_search(vector, n, filters), count)
+
         if mode == "sparse":
-            raw = self.sparse_index.search(query, fetch_limit, self.namespace, filters=filters)
-            return select(raw, limit)
+            return select(sparse(fetch_limit), limit)
 
         if mode == "dense":
-            vector = self.embedding.embed([query])[0]
-            raw = self._dense_search(vector, fetch_limit, filters)
-            return select(raw, limit)
+            return select(dense(self.embedding.embed([query])[0], fetch_limit), limit)
 
         if mode == "graph":
-            return self._graph_search(query, limit, filters, latest_only, should_dedupe)
+            return self._graph_search(query, limit, filters, latest_only, should_dedupe, excluded)
 
         if mode == "hybrid":
             candidate_limit = max(fetch_limit * 2, 20)
-            sparse_hits = self.sparse_index.search(query, candidate_limit, self.namespace, filters=filters)
+            sparse_hits = sparse(candidate_limit)
             dense_hits: list[Evidence] = []
             try:
-                vector = self.embedding.embed([query])[0]
-                dense_hits = self._dense_search(vector, candidate_limit, filters)
+                dense_hits = dense(self.embedding.embed([query])[0], candidate_limit)
             except Exception as exc:
                 logger.warning("hybrid_search_dense_unavailable_falling_back_to_sparse")
                 action_log.record("search", "documents.hybrid.dense_fallback", status="error", error=f"{type(exc).__name__}: {exc}")
@@ -838,8 +852,27 @@ class DocumentPipeline:
 
         raise ValueError(f"Unsupported search mode: {mode}")
 
+    @staticmethod
+    def _without(
+        excluded: frozenset[str], search: Callable[[int], list[Evidence]], count: int
+    ) -> list[Evidence]:
+        """``count`` hits of ``search(n)`` outside ``excluded`` documents, asking for more while some are left."""
+        asked = count
+        while True:
+            raw = search(asked)
+            kept = [hit for hit in raw if hit.chunk.document_id not in excluded]
+            if len(kept) >= count or len(raw) < asked:
+                return kept[:count]
+            asked *= 4
+
     def _graph_search(
-        self, query: str, limit: int, filters: dict[str, str] | None, latest_only: bool, dedupe: bool
+        self,
+        query: str,
+        limit: int,
+        filters: dict[str, str] | None,
+        latest_only: bool,
+        dedupe: bool,
+        excluded: frozenset[str],
     ) -> list[Evidence]:
         """Chunks that mention entities named in the query, in the newest run of each version."""
         words = normalize_name(query).split()
@@ -852,7 +885,7 @@ class DocumentPipeline:
         run_ids = [
             run_id
             for (document_id, version), run_id in latest.runs.items()
-            if not latest_only or latest.versions[document_id] == version
+            if document_id not in excluded and (not latest_only or latest.versions[document_id] == version)
         ]
         if filters and filters.get("pipeline_run_id"):
             run_ids = [r for r in (filters["pipeline_run_id"],) if RUN_ID.fullmatch(r)]  # it becomes a file path

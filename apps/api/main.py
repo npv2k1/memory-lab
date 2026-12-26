@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -11,7 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from apps.api import drive
+from apps.api import drive, drive_access, drive_content
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
@@ -32,6 +33,7 @@ from memory_lab.core.models import (
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.sources import WebSourceCreate, WebSourceStore, WebSourceUpdate
+from memory_lab.drive import access, activity
 from memory_lab.enterprise.auth import AuthContext, AuthService, Role
 from memory_lab.enterprise.embedding_settings import (
     EmbeddingSettingsService,
@@ -216,6 +218,7 @@ def create_app(
         request_id = request.headers.get("X-Request-ID") or uuid4().hex[:16]
         request.state.request_id = request_id
         set_context(request_id=request_id, tenant_id=None, actor=None)
+        drive_access.unbind()
         started = time.perf_counter()
 
         rl_headers: dict[str, str] = {}
@@ -298,6 +301,8 @@ def create_app(
         set_context(tenant_id=ctx.tenant_id, actor=ctx.actor)
         services = registry.get(ctx.tenant_id)
         feature_settings.sync(services)
+        # Drive permissions (docs/drive.md): from here on this request only reaches what the caller may see.
+        drive_access.bind(request, ctx, services, ent_store, edit=required_role != "viewer")
         return ctx, services
 
     def resolve_admin(request: Request) -> tuple[AuthContext, TenantServices]:
@@ -399,6 +404,7 @@ def create_app(
     def auth_me(request: Request):
         ctx, svc = resolve(request, "viewer")
         tenant = ent_store.get_tenant(ctx.tenant_id) or {"id": ctx.tenant_id, "name": ctx.tenant_id}
+        hidden = access.current(svc.store).hidden
         return {
             "tenant": tenant,
             "actor": ctx.actor,
@@ -406,7 +412,7 @@ def create_app(
             "auth_method": ctx.auth_method,
             "auth_mode": settings.auth_mode,
             "usage": {
-                "documents": len(svc.store.documents()),
+                "documents": sum(1 for doc in svc.store.documents() if doc["id"] not in hidden),
                 "memories": len(svc.memory.list_records(limit=1000)),
             },
         }
@@ -469,7 +475,13 @@ def create_app(
         limit: int = Query(200, ge=1, le=2000),
     ):
         ctx, _svc = resolve(request, "viewer")
-        return action_log.query(tenant_id=ctx.tenant_id, kind=kind, status=status, request_id=request_id, q=q, limit=limit)
+        # Entries name the files, searches and errors of whoever caused them: only admins see everyone's.
+        everyone = ctx.role == "admin"
+        entries = action_log.query(
+            tenant_id=ctx.tenant_id, kind=kind, status=status, request_id=request_id, q=q,
+            limit=limit if everyone else sys.maxsize,
+        )
+        return entries if everyone else [entry for entry in entries if entry.get("actor") == ctx.actor][:limit]
 
     @app.delete("/logs/actions")
     def clear_action_logs(request: Request):
@@ -571,13 +583,14 @@ def create_app(
 
     @app.get("/jobs")
     def list_jobs(request: Request, limit: int = Query(50, ge=1, le=200)):
-        ctx, _svc = resolve(request, "viewer")
-        return ent_store.list_jobs(tenant_id=ctx.tenant_id, limit=limit)
+        ctx, svc = resolve(request, "viewer")
+        return drive_access.shown_jobs(svc, ent_store.list_jobs(tenant_id=ctx.tenant_id, limit=limit))
 
     @app.get("/jobs/{job_id}")
     def get_job(request: Request, job_id: str):
-        ctx, _svc = resolve(request, "viewer")
+        ctx, svc = resolve(request, "viewer")
         job = ent_store.get_job(job_id, tenant_id=ctx.tenant_id)
+        job = job and drive_access.shown_job(svc, job)
         if not job:
             raise HTTPException(404, "Job not found")
         return job
@@ -638,27 +651,30 @@ def create_app(
     @app.get("/sources")
     def list_web_sources(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return [source.public(pages=False) for source in WebSourceStore(svc.store).list()]
+        return drive_access.shown_sources(svc, WebSourceStore(svc.store).list())
 
     @app.get("/sources/{source_id}")
     def get_web_source(request: Request, source_id: UUID):
         _ctx, svc = resolve(request, "viewer")
-        return WebSourceStore(svc.store).get(str(source_id)).public()
+        return drive_access.get_source(svc, str(source_id))
 
     @app.post("/sources/{source_id}/refresh", status_code=202)
     def refresh_web_source(request: Request, source_id: UUID):
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.refresh(svc.pipeline, str(source_id))
 
     @app.patch("/sources/{source_id}")
     def update_web_source(request: Request, source_id: UUID, payload: WebSourceUpdate):
         """Partial update: only the fields sent change, from the next crawl on."""
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.update(svc.pipeline, str(source_id), payload).public()
 
     @app.delete("/sources/{source_id}")
     def delete_web_source(request: Request, source_id: UUID, delete_documents: bool = Query(False)):
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.delete(svc.pipeline, str(source_id), delete_documents=delete_documents)
 
     @app.delete("/documents/{identity}")
@@ -820,8 +836,8 @@ def create_app(
 
         ``versions=all`` also returns chunks of older document versions.
         """
-        _ctx, svc = resolve(request, "viewer")
-        return svc.pipeline.search(
+        ctx, svc = resolve(request, "viewer")
+        hits = svc.pipeline.search(
             q,
             limit,
             document_id=document_id,
@@ -837,6 +853,11 @@ def create_app(
             },
             versions=versions,
         )
+        cited = [
+            drive_access.cite(hit.chunk, " › ".join(hit.chunk.heading_path), hit.chunk.chunk_index) for hit in hits
+        ]
+        activity.record_citations(svc.store, ctx.actor, q, cited)
+        return hits
 
     # --- Phase 2 & 3: Agent Memory Foundation, Graph, Temporal Hierarchy & Advanced Strategies ---
 
@@ -1007,7 +1028,7 @@ def create_app(
     @app.get("/experiments/datasets")
     def list_datasets(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.list_datasets()
+        return [drive_access.shown_dataset(svc, dataset) for dataset in svc.experiments.list_datasets()]
 
     @app.post("/experiments/datasets", status_code=201)
     def create_dataset(request: Request, payload: BenchmarkDatasetCreate):
@@ -1017,7 +1038,7 @@ def create_app(
     @app.get("/experiments/datasets/{dataset_id}")
     def get_dataset(request: Request, dataset_id: str):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.get_dataset(dataset_id)
+        return drive_access.shown_dataset(svc, svc.experiments.get_dataset(dataset_id))
 
     @app.post("/experiments/run", status_code=201)
     def run_experiment(request: Request, payload: ExperimentRunRequest):
@@ -1027,18 +1048,18 @@ def create_app(
     @app.get("/experiments/reports")
     def list_reports(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.list_reports()
+        return [drive_access.shown_report(svc, report) for report in svc.experiments.list_reports()]
 
     @app.get("/experiments/reports/{report_id}")
     def get_report(request: Request, report_id: str):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.get_report(report_id)
+        return drive_access.shown_report(svc, svc.experiments.get_report(report_id))
 
     @app.get("/experiments/compare")
     def compare_reports(request: Request, ids: str = Query(min_length=1)):
         _ctx, svc = resolve(request, "viewer")
         report_ids = [part.strip() for part in ids.split(",") if part.strip()]
-        return svc.experiments.compare_reports(report_ids)
+        return drive_access.shown_comparison(svc, svc.experiments.compare_reports(report_ids))
 
     # --- Unified Knowledge Visualization (Tables, Interactive Graph, Embedding Atlas & Human Search) ---
 
@@ -1135,8 +1156,8 @@ def create_app(
         language: str | None = Query(None),
         versions: VersionScope = Query("latest"),
     ):
-        _ctx, svc = resolve(request, "viewer")
-        return svc.knowledge.search(
+        ctx, svc = resolve(request, "viewer")
+        found = svc.knowledge.search(
             q,
             scope=scope,
             doc_mode=doc_mode or feature_settings.current(svc.store).search_mode,
@@ -1150,6 +1171,9 @@ def create_app(
             },
             versions=versions,
         )
+        cited = [drive_access.cite(hit["chunk"], hit["heading"], hit["chunk_index"]) for hit in found["documents"]]
+        activity.record_citations(svc.store, ctx.actor, q, cited)
+        return found
 
     @app.get("/knowledge/atlas")
     def knowledge_atlas(
@@ -1164,6 +1188,8 @@ def create_app(
     # --- Drive; further Drive modules (previews, sharing, activity) register here ---
 
     drive.register(app, resolve, settings=settings, feature_settings=feature_settings)
+    drive_content.register(app, resolve, settings=settings, job_queue=job_queue)
+    drive_access.register(app, resolve, ent_store=ent_store)
 
     return app
 

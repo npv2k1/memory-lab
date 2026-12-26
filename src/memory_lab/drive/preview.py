@@ -490,7 +490,7 @@ def _archive_preview(path: Path, name: str, kind: str) -> dict[str, Any] | None:
 
 def _blocks_preview(blocks: list[dict[str, Any]] | None) -> dict[str, Any]:
     if not blocks:
-        return _none("Chưa có bản xem trước. Nội dung sẽ hiện sau khi tệp được xử lý.")
+        return _none("Tệp chưa được đọc")
     shown: list[dict[str, str]] = []
     left = MAX_TEXT_BYTES
     for block in blocks:
@@ -518,13 +518,13 @@ def _parsed_preview(path: Path, name: str, kind: str) -> dict[str, Any]:
     return _text_preview(path, name) or _none(NO_PREVIEW)
 
 
-def build_preview(
-    path: Path, *, filename: str, mime_type: str, kind: str, blocks: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
-    """The "type" field of a Preview and the fields that go with it."""
-    name = Path(filename).name
-    suffix = Path(name).suffix.lower()
-    if mime_type == "application/pdf":
+def preview_without_content(
+    *, filename: str, mime_type: str, kind: str, blocks: list[dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
+    """The preview when the file itself need not be opened (or downloaded from S3); None otherwise."""
+    suffix = Path(filename).suffix.lower()
+    # Metadata written before types were sniffed has no mime_type.
+    if mime_type == "application/pdf" or (not mime_type and suffix == ".pdf"):
         return {"type": "pdf"}
     if suffix == ".pdf":
         return _none("Tệp PDF bị hỏng hoặc không đúng định dạng")
@@ -537,8 +537,17 @@ def build_preview(
             return {"type": kind}
         if kind == "design":
             return _none(DESIGN_REASON)
-    if suffix == ".docx":
-        return _blocks_preview(blocks)
+    return _blocks_preview(blocks) if suffix == ".docx" else None
+
+
+def build_preview(
+    path: Path, *, filename: str, mime_type: str, kind: str, blocks: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """The "type" field of a Preview and the fields that go with it."""
+    known = preview_without_content(filename=filename, mime_type=mime_type, kind=kind, blocks=blocks)
+    if known:
+        return known
+    name = Path(filename).name
     try:
         return _parsed_preview(path, name, kind)
     except (FileNotFoundError, PermissionError):

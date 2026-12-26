@@ -4,6 +4,7 @@ from typing import Any, Literal
 import numpy as np
 from memory_lab.core.models import Chunk, Document, EnrichmentArtifact
 from memory_lab.documents.enrichment.extractor import STOPWORDS, fold_ascii, tokenize
+from memory_lab.drive import access
 from memory_lab.memory.service import MemoryService
 from memory_lab.storage.filesystem.store import FileStore
 
@@ -247,6 +248,7 @@ class EmbeddingAtlasService:
 
             seen_chunks: set[str] = set()
             trashed = self.store.trashed()
+            excluded = access.current(self.store).excluded
             for run_dir in sorted(self.store.root.glob("runs/*")):
                 chunks_path = run_dir / "chunks.json"
                 if not chunks_path.exists():
@@ -265,6 +267,8 @@ class EmbeddingAtlasService:
                 for idx, row in enumerate(chunk_rows):
                     chunk = Chunk.model_validate(row)
                     if chunk.id in seen_chunks or (chunk.document_id, chunk.version) in trashed:
+                        continue
+                    if chunk.document_id in excluded:
                         continue
                     seen_chunks.add(chunk.id)
                     doc = docs_map.get((chunk.document_id, chunk.version))

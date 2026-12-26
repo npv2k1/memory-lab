@@ -1,13 +1,29 @@
-"""Speech to text through an OpenAI-like ``POST {base_url}/audio/transcriptions``.
+"""Speech to text through an OpenAI-like ``POST {base_url}/audio/transcriptions``, and the transcript file.
 
 As in providers/og.py, the key only goes into the Authorization header and is never logged.
 """
 
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from memory_lab.core.config import Settings
+from memory_lab.core.models import Document
 from memory_lab.observability import action_log
+from memory_lab.storage.filesystem.mime import clean_filename
+from memory_lab.storage.filesystem.store import digest
+
+if TYPE_CHECKING:
+    from memory_lab.enterprise.jobs import JobQueue
+    from memory_lab.enterprise.tenant_registry import TenantServices
+
+JOB_TYPE = "transcribe"
+TRANSCRIPT_TAG = "chép lời"
+STALE_AFTER = timedelta(hours=1)  # far above the request timeout: the worker of such a job has died
 
 
 class TranscriptionError(RuntimeError):
@@ -29,6 +45,10 @@ class TranscriptionClient:
         self._api_key = api_key.strip()
         self.timeout = timeout
         self._transport = transport
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> TranscriptionClient:
+        return cls(settings.transcribe_base_url, settings.transcribe_model, settings.transcribe_api_key)
 
     @property
     def configured(self) -> bool:
@@ -57,7 +77,8 @@ class TranscriptionClient:
             span["http_status"] = response.status_code
             if response.is_error:
                 span["response_body"] = response.text[:300]
-                raise TranscriptionError(f"Dịch vụ chép lời trả về HTTP {response.status_code}")
+                reason = ": tệp quá lớn đối với dịch vụ" if response.status_code == 413 else ""
+                raise TranscriptionError(f"Dịch vụ chép lời trả về HTTP {response.status_code}{reason}")
             try:
                 text = response.json()["text"].strip()
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -66,3 +87,52 @@ class TranscriptionClient:
                 raise TranscriptionError("Không nhận được lời nào từ bản ghi")
             span["chars"] = len(text)
             return text
+
+
+def transcript_id(source: Document) -> str:
+    """One transcript per version of a recording, so repeating the work never makes a second file."""
+    return digest(f"transcript:{source.id}:{source.version}".encode())
+
+
+def _still_good(job: dict[str, Any], services: TenantServices, source: Document) -> bool:
+    if job["status"] == "queued":
+        return True
+    if job["status"] == "running":
+        return datetime.fromisoformat(job["updated_at"]) > datetime.now(UTC) - STALE_AFTER
+    return job["status"] == "completed" and bool(services.drive.versions(transcript_id(source)))
+
+
+def transcript_job(services: TenantServices, queue: JobQueue, source: Document) -> dict[str, Any]:
+    """The job transcribing this version: the one under way or done, else a new one."""
+    key = f"drive/transcripts/{source.id}-{source.version}.json"
+    with services.store.lock(f"transcript_{source.id}_{source.version}"):
+        if services.store.path(key).exists():
+            job = queue.store.get_job(services.store.get(key)["job_id"], tenant_id=services.tenant_id)
+            if job and _still_good(job, services, source):
+                return job
+        job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": source.id, "version": source.version})
+        services.store.put(key, {"job_id": job["id"]})
+        return job
+
+
+def save_transcript(services: TenantServices, client: TranscriptionClient, identity: str, version: str) -> Document:
+    """Transcribe a recording into a Markdown file next to it, shared the same way."""
+    source = services.drive.resolve_file(identity, version)
+    text = client.transcribe(services.store.raw_path(source), filename=source.filename, mime_type=source.mime_type)
+    # The provider takes minutes: the recording may have been moved, shared differently or trashed.
+    source = services.drive.resolve_file(identity, version)
+    title = f"Bản chép lời - {Path(source.filename).stem}"
+    output = transcript_id(source)
+    existing = services.store.versions(output)
+    doc = services.ingestion.ingest(
+        clean_filename(f"{title}.md"),
+        f"# {title}\n\n{text}\n".encode(),
+        output,
+        bank_id=source.bank_id,
+        tags=None if existing else [TRANSCRIPT_TAG],
+        # The recording's owner, so that owning it and owning its transcript go together.
+        created_by=min(services.store.versions(identity), key=lambda d: d.created_at or "").created_by,
+        folder_id=source.folder_id,
+        access=source.access,
+    )
+    return services.drive.revive(doc, source.folder_id) if doc.status == "trashed" else doc

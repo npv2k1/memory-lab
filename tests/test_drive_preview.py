@@ -1,17 +1,25 @@
 import gzip
 import io
+import json
 import tarfile
+import threading
 import zipfile
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 
+from memory_lab.core.models import AccessPolicy
 from memory_lab.drive import preview as preview_module
+from memory_lab.drive import transcribe as transcribe_module
 from memory_lab.drive.archive import ArchiveError, iter_zip_files
 from memory_lab.drive.diff import diff_text
 from memory_lab.drive.preview import build_preview
 from memory_lab.drive.transcribe import TranscriptionClient, TranscriptionError
 from memory_lab.observability import action_log
+from tests.s3_fake import FakeS3
+from tests.test_drive import MP4, PNG, add_version, detail, make_app, new_folder, process, upload
 
 
 def preview(tmp_path, filename, data, *, kind="other", mime="application/octet-stream", blocks=None):
@@ -404,3 +412,257 @@ def test_transcribe_unreachable_and_unconfigured(tmp_path):
     assert not unconfigured.configured
     with pytest.raises(TranscriptionError):
         unconfigured.transcribe(audio, filename="a.mp3", mime_type="audio/mpeg")
+
+
+# --- endpoints ---
+
+
+@pytest.fixture
+def app(tmp_path):
+    return make_app(tmp_path)
+
+
+def services(app):
+    return app.app.state.registry.default_services
+
+
+def get_preview(app, doc, **params):
+    response = app.get(f"/drive/files/{doc['id']}/preview", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_preview_endpoint_describes_the_version_asked_for(app):
+    first = upload(app, "a.csv", b"a,b\n1,2\n")
+    second = add_version(app, first["id"], "a.csv", b"a,b\n3,4\n5,6\n").json()
+    current = get_preview(app, first)
+    assert current["version"] == second["version"] and current["sheets"][0]["row_count"] == 3
+    assert (current["kind"], current["type"], current["filename"]) == ("sheet", "sheet", "a.csv")
+    old = get_preview(app, first, version=first["version"])
+    assert old["sheets"][0]["rows"] == [["a", "b"], ["1", "2"]] and old["size_bytes"] == 8
+    assert get_preview(app, upload(app, "p.png", PNG))["type"] == "image"
+    assert get_preview(app, upload(app, "v.mp4", MP4))["type"] == "video"
+    assert app.get(f"/drive/files/{first['id']}/preview", params={"version": "0" * 64}).status_code == 404
+    assert app.get(f"/drive/files/{'0' * 64}/preview").status_code == 404
+    app.delete(f"/documents/{first['id']}")
+    assert app.get(f"/drive/files/{first['id']}/preview").status_code == 404
+
+
+def test_preview_of_media_in_s3_does_not_download_it(tmp_path):
+    app = make_app(tmp_path, FakeS3().blobs())
+    video = upload(app, "v.mp4", MP4)
+    assert get_preview(app, video)["type"] == "video"
+    assert not (tmp_path / "cache").exists()
+    assert get_preview(app, upload(app, "a.txt", b"hello"))["text"] == "hello"
+
+
+def test_docx_preview_needs_a_run_and_then_shows_its_blocks(app):
+    doc = upload(app, "a.docx", make_zip([("word/document.xml", "<w/>")]))
+    assert get_preview(app, doc) == get_preview(app, doc) | {"type": "none", "reason": "Tệp chưa được đọc"}
+    run_id = "a" * 64
+    namespace = services(app).pipeline.namespace
+    manifest = {
+        "pipeline_run_id": run_id, "document_id": doc["id"], "version": doc["version"], "status": "completed",
+        "config": {"embedding_namespace": namespace},
+    }
+    services(app).store.put(f"runs/{run_id}/manifest.json", manifest)
+    services(app).store.put(f"runs/{run_id}/normalized.json", {"blocks": [{"id": "1", "type": "text", "text": "Nội dung"}]})
+    assert get_preview(app, doc)["blocks"] == [{"type": "text", "text": "Nội dung"}]
+
+
+def test_diff_endpoint(app):
+    first = upload(app, "a.md", b"one\ntwo\n")
+    second = add_version(app, first["id"], "a.md", b"one\nthree\n").json()
+    url = f"/drive/files/{first['id']}/diff"
+    result = app.get(url, params={"from": first["version"], "to": second["version"]}).json()
+    assert (result["from"], result["to"], result["truncated"]) == (first["version"], second["version"], False)
+    assert [(r["type"], r["text"]) for r in result["rows"]] == [("same", "one"), ("del", "two"), ("add", "three")]
+    assert app.get(url, params={"from": first["version"], "to": "0" * 64}).status_code == 404
+    image = upload(app, "p.png", PNG)
+    response = app.get(f"/drive/files/{image['id']}/diff", params={"from": image["version"], "to": image["version"]})
+    assert response.status_code == 422
+
+
+def extract_file(app, doc):
+    return app.post(f"/drive/files/{doc['id']}/extract")
+
+
+def files_in(app, folder_id):
+    files = app.get("/drive", params={"folder_id": folder_id, "recursive": True}).json()["files"]
+    return {"/".join([*(p["name"] for p in f["path"]), f["filename"]]) for f in files}
+
+
+def test_extract_keeps_the_structure_and_reports_what_is_left_out(app):
+    home = new_folder(app, "Nhận")
+    upload(app, "old.txt", b"already here")
+    data = make_zip([
+        ("a.txt", "alpha"), ("sâu/hơn/b.md", "# beta"), ("sâu/c.txt", "gamma"), ("copy.txt", "alpha"),
+        ("dup.txt", "already here"), ("empty.txt", ""), ("../evil.txt", "x"),
+    ])
+    archive = upload(app, "Hồ sơ.zip", data, folder_id=home["id"])
+    response = extract_file(app, archive)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["folder"]["name"] == "Hồ sơ" and result["folder"]["parent_id"] == home["id"]
+    assert result["files"] == 3 == len(result["file_ids"]) == result["folder"]["file_count"]
+    assert files_in(app, result["folder"]["id"]) == {
+        "Nhận/Hồ sơ/a.txt", "Nhận/Hồ sơ/sâu/hơn/b.md", "Nhận/Hồ sơ/sâu/c.txt"
+    }
+    assert {s["name"] for s in result["skipped"]} == {"copy.txt", "dup.txt", "empty.txt", "../evil.txt"}
+    again = extract_file(app, archive).json()
+    assert again["folder"]["name"] == "Hồ sơ (2)" and again["files"] == 0
+
+
+def test_extract_refuses_what_is_not_a_zip_and_makes_no_folder(app):
+    for name, content in (("a.txt", b"x"), ("b.zip", b"PK\x03\x04 broken"), ("c.tar.gz", gzip.compress(b"x"))):
+        assert extract_file(app, upload(app, name, content)).status_code == 422
+    assert app.get("/drive/folders").json() == []
+
+
+def test_extract_stops_at_the_quota_and_the_upload_limit(tmp_path):
+    app = make_app(tmp_path, max_upload_bytes=1000)
+    archive = upload(app, "a.zip", make_zip([("big.txt", "x" * 2000), ("1.txt", "1"), ("2.txt", "2"), ("3.txt", "3")]))
+    services(app).store.limits = lambda: {"max_documents": 2, "max_storage_bytes": 10**9}
+    result = extract_file(app, archive).json()
+    assert result["files"] == 1
+    skipped = {s["name"]: s["reason"] for s in result["skipped"]}
+    assert set(skipped) == {"big.txt", "2.txt", "3.txt"}
+    assert "giới hạn" in skipped["big.txt"] and "hạn mức" in skipped["2.txt"] and "hạn mức" in skipped["3.txt"]
+
+
+def test_extract_of_a_restricted_archive_stays_restricted(app):
+    archive = upload(app, "a.zip", make_zip([("a.txt", "alpha")]))
+    doc = services(app).store.document(archive["id"], archive["version"])
+    policy = AccessPolicy(everyone="none", people={"key:1:An": "edit"})
+    services(app).store.save_document(doc.model_copy(update={"access": policy}))
+    folder_id = extract_file(app, archive).json()["folder"]["id"]
+    access = services(app).drive.folder(folder_id).access
+    assert access.everyone == "none" and access.people["key:1:An"] == "edit" and access.people["local-dev"] == "edit"
+
+
+@pytest.mark.parametrize("view_only", ["file", "folder"])
+def test_view_only_access_cannot_extract_or_transcribe(app, monkeypatch, view_only):
+    folder = new_folder(app, "Chung")
+    archive = upload(app, "a.zip", make_zip([("a.txt", "alpha")]), folder_id=folder["id"])
+    drive = services(app).drive
+    name = "file_detail" if view_only == "file" else "folder_view"
+    real = getattr(drive, name)
+    monkeypatch.setattr(drive, name, lambda *args: {**real(*args), "my_access": "view"})
+    for action in ("extract", "transcribe"):
+        assert app.post(f"/drive/files/{archive['id']}/{action}").status_code == 403
+    assert get_preview(app, archive)["type"] == "archive"
+    assert len(app.get("/drive/folders").json()) == 1
+
+
+class FakeProvider(BaseHTTPRequestHandler):
+    status = 200
+    requests: list = []
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        type(self).requests.append((self.path, self.headers.get("Authorization"), body))
+        payload = json.dumps({"text": "xin chào cả nhà"}).encode()
+        self.send_response(type(self).status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def provider():
+    handler = type("Handler", (FakeProvider,), {"requests": [], "status": 200})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    handler.url = f"http://127.0.0.1:{server.server_port}/v1"
+    yield handler
+    server.shutdown()
+    server.server_close()
+
+
+def transcribing_app(tmp_path, provider):
+    return make_app(
+        tmp_path, transcribe_base_url=provider.url, transcribe_model="whisper-1", transcribe_api_key="test-key-not-real"
+    )
+
+
+def run_job(app):
+    state = app.app.state
+    return state.job_queue.pop_and_execute(state.registry)
+
+
+def start(app, doc):
+    response = app.post(f"/drive/files/{doc['id']}/transcribe")
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+def test_transcribe_needs_configuration_and_audio(tmp_path, provider):
+    unconfigured = make_app(tmp_path / "a")
+    audio = upload(unconfigured, "a.mp4", MP4)
+    assert unconfigured.post(f"/drive/files/{audio['id']}/transcribe").status_code == 409
+    app = transcribing_app(tmp_path / "b", provider)
+    text = upload(app, "a.txt", b"x")
+    assert app.post(f"/drive/files/{text['id']}/transcribe").status_code == 422
+    assert app.post(f"/drive/files/{'0' * 64}/transcribe").status_code == 404
+
+
+def test_transcribe_writes_a_searchable_file_once(tmp_path, provider):
+    app = transcribing_app(tmp_path, provider)
+    folder = new_folder(app, "Họp")
+    audio = upload(app, "giao ban.mp4", MP4, folder_id=folder["id"])
+    record = services(app).store.document(audio["id"], audio["version"])
+    policy = AccessPolicy(everyone="view", people={"key:1:An": "edit"})
+    services(app).store.save_document(record.model_copy(update={"access": policy}))
+
+    job = start(app, audio)
+    assert job["job_type"] == "transcribe" and job["status"] == "queued"
+    assert start(app, audio)["id"] == job["id"]
+    done = run_job(app)
+    assert done["status"] == "completed", done["error"]
+    path, auth, body = provider.requests[0]
+    assert (path, auth) == ("/v1/audio/transcriptions", "Bearer test-key-not-real") and MP4 in body
+
+    output = detail(app, done["result"]["document_id"])
+    assert output["filename"] == "Bản chép lời - giao ban.md" and output["folder_id"] == folder["id"]
+    assert output["tags"] == ["chép lời"] and output["shared"]
+    assert services(app).store.document(output["id"], output["version"]).access == policy
+    assert "xin chào cả nhà" in get_preview(app, output)["text"]
+
+    processed = run_job(app)
+    assert processed["id"] == done["result"]["process_job_id"] and processed["status"] == "completed"
+    assert detail(app, output["id"])["search"]["state"] == "searchable"
+    assert start(app, audio)["id"] == job["id"] and run_job(app) is None and len(provider.requests) == 1
+
+    # A transcript that was trashed comes back when asked for again.
+    app.delete(f"/documents/{output['id']}")
+    assert start(app, audio)["id"] != job["id"]
+    assert run_job(app)["result"]["document_id"] == output["id"]
+    assert detail(app, output["id"])["version_count"] == 1
+
+
+def test_transcribe_failure_is_on_the_job_and_can_be_retried(tmp_path, provider):
+    app = transcribing_app(tmp_path, provider)
+    audio = upload(app, "a.mp4", MP4)
+    provider.status = 413
+    job = start(app, audio)
+    failed = run_job(app)
+    assert failed["status"] == "failed" and "HTTP 413" in failed["error"] and "quá lớn" in failed["error"]
+    assert app.get(f"/jobs/{job['id']}").json()["status"] == "failed"
+    provider.status = 200
+    assert start(app, audio)["id"] != job["id"]
+    assert run_job(app)["status"] == "completed"
+
+
+def test_a_job_whose_worker_died_is_replaced(tmp_path, provider, monkeypatch):
+    app = transcribing_app(tmp_path, provider)
+    audio = upload(app, "a.mp4", MP4)
+    job = start(app, audio)
+    app.app.state.job_queue.store.update_job(job["id"], status="running", progress=25)
+    assert start(app, audio)["id"] == job["id"]
+    monkeypatch.setattr(transcribe_module, "STALE_AFTER", timedelta(seconds=-60))
+    assert start(app, audio)["id"] != job["id"]

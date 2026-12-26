@@ -9,6 +9,7 @@ from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import utc_iso, utc_now_iso
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.documents.web.crawler import WEB_FOLDER
 from memory_lab.documents.web.fetcher import FetchError
 from memory_lab.documents.web.sources import (
     WebSource,
@@ -18,12 +19,31 @@ from memory_lab.documents.web.sources import (
     normalize_url,
     web_source_id,
 )
+from memory_lab.drive import access
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry
 from memory_lab.memory.service import validate_bank_id
+from memory_lab.storage.filesystem.folders import FolderStore
+from memory_lab.storage.filesystem.store import FileStore
 
 logger = logging.getLogger(__name__)
 STALE_JOB_S = 3600  # a running job updates its row after every page; older means its worker died
+
+
+def require_source_change(store: FileStore, bank_id: str, source: WebSource | None) -> None:
+    """A source adds files under the web folder of its space, and changes the files of its pages."""
+    caller = access.current(store)
+    if caller.full:
+        return
+    folder = FolderStore(store).find(WEB_FOLDER, None, bank_id)
+    caller.require_place(bank_id, folder.id if folder else None)
+    for page in (source.pages.values() if source else []):
+        if not store.versions(page.document_id):
+            continue
+        try:
+            caller.require_file(page.document_id, edit=True)
+        except (FileNotFoundError, access.Forbidden):
+            raise access.Forbidden("Nguồn này có tệp mà bạn không được sửa") from None
 
 
 class WebSourceService:
@@ -47,6 +67,7 @@ class WebSourceService:
         options = request.model_dump(include={"max_depth", "max_pages", "tags", "refresh_interval_hours"})
         with sources.lock(source_id):
             existing = sources.find(source_id)
+            require_source_change(pipeline.store, bank_id, existing)
             sources.save(
                 existing.model_copy(update=options)
                 if existing

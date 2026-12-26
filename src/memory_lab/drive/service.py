@@ -8,45 +8,33 @@ from datetime import datetime, timedelta
 from functools import cached_property
 from typing import Any, BinaryIO
 
-from memory_lab.core.models import Document, EnrichmentArtifact, Folder, SpaceSettings, utc_iso, utc_now_iso
+from memory_lab.core.models import (
+    Document,
+    EnrichmentArtifact,
+    Folder,
+    SpaceSettings,
+    utc_iso,
+    utc_now_iso,
+)
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.drive import access, activity
+from memory_lab.drive.access import Forbidden, Level, chain, person, subtree
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.memory.service import MemoryService, validate_bank_id
 from memory_lab.storage.filesystem.folders import FolderStore, name_key
-from memory_lab.storage.filesystem.mime import Kind, clean_filename, extension_of, file_kind, is_indexable
+from memory_lab.storage.filesystem.mime import (
+    Kind,
+    clean_filename,
+    extension_of,
+    file_kind,
+    is_indexable,
+)
 from memory_lab.storage.filesystem.store import FileStore
 
 DEFAULT_SPACE = "default"
 Runs = tuple[dict | None, dict | None]  # newest run of a version, newest completed run
-
-
-def person(principal: str | None) -> dict[str, str]:
-    """``Person`` for an ``AuthContext.actor``."""
-    if principal is None:
-        return {"principal": "", "name": "Hệ thống"}
-    if principal == "local-dev":
-        return {"principal": principal, "name": "Bạn"}
-    parts = principal.split(":", 2)  # key:{id}:{name}
-    name = parts[2] if len(parts) == 3 and parts[0] == "key" else principal
-    return {"principal": principal, "name": name}
-
-
-def chain(folders: dict[str, Folder], folder_id: str | None) -> list[Folder]:
-    """The folder and its parents, root first. A missing or repeated parent ends the walk."""
-    found: list[Folder] = []
-    seen: set[str] = set()
-    while folder_id and folder_id not in seen and (folder := folders.get(folder_id)):
-        seen.add(folder_id)
-        found.append(folder)
-        folder_id = folder.parent_id
-    return found[::-1]
-
-
-def subtree(folders: dict[str, Folder], folder_id: str) -> set[str]:
-    """The ids of a folder and everything below it."""
-    return {f for f in folders if any(parent.id == folder_id for parent in chain(folders, f))}
 
 
 def _folder_name(name: str) -> str:
@@ -85,10 +73,23 @@ class View:
     def __init__(self, service: DriveService):
         self.service = service
         self.store = service.store
+        self.access = access.current(service.store)
+        self.access.invalidate()  # this request may have changed folders or sharing since it last read them
+
+    def level(self, item: Document | Folder) -> Level:
+        """What the caller may do with a file or folder; None = it does not exist for them."""
+        if self.access.full:
+            return "edit"
+        if isinstance(item, Folder):
+            return self.access.folder_level(item, self.folders, self.spaces)
+        return self.access.file_level(self.documents.get(item.id) or [item], self.folders, self.spaces)
 
     def visible(self, item: Document | Folder) -> bool:
-        """The one place that decides what listings, summaries, counts and the trash show."""
-        return True
+        """What listings, summaries, counts and the trash show."""
+        return self.level(item) is not None
+
+    def space_level(self, bank_id: str) -> Level:
+        return self.access.space_level(bank_id, self.spaces)
 
     @cached_property
     def folders(self) -> dict[str, Folder]:
@@ -137,7 +138,7 @@ class View:
         counts: dict[str, Counter] = {}
         for docs in self.files.values():
             kind = file_kind(docs[-1].filename, docs[-1].mime_type)
-            for folder in chain(self.folders, self.folder_of(docs[-1])):
+            for folder in self.path_to(self.folder_of(docs[-1])):
                 counts.setdefault(folder.id, Counter())[kind] += 1
         return counts
 
@@ -154,16 +155,25 @@ class View:
     def parent_of(self, folder: Folder) -> str | None:
         return folder.parent_id if folder.parent_id in self.folders else None
 
+    def path_to(self, folder_id: str | None) -> list[Folder]:
+        """The visible folders from the root down to ``folder_id``; hidden ones are left out."""
+        return [folder for folder in chain(self.folders, folder_id) if self.visible(folder)]
+
+    def shown_in(self, folder_id: str | None) -> str | None:
+        """Where the caller sees something that is in ``folder_id``: the nearest visible folder, else the root.
+
+        Something shared on its own inside a hidden folder stays reachable this way.
+        """
+        path = self.path_to(folder_id)
+        return path[-1].id if path else None
+
     def space_index_enabled(self, bank_id: str) -> bool:
         space = self.spaces.get(bank_id)
         return space.index_enabled if space else True
 
     def index_enabled(self, bank_id: str, folder_id: str | None) -> bool:
         """The nearest folder that says so decides, else the space."""
-        for folder in reversed(chain(self.folders, folder_id)):
-            if folder.index_enabled is not None:
-                return folder.index_enabled
-        return self.space_index_enabled(bank_id)
+        return access.index_enabled(bank_id, folder_id, self.folders, self.spaces)
 
 
 class DriveService:
@@ -186,7 +196,8 @@ class DriveService:
         return [doc for doc in self.store.versions(identity) if doc.status == "active"]
 
     def resolve_file(self, identity: str, version: str | None = None) -> Document:
-        """An active version of a file; ``None`` = the current one."""
+        """An active version of a file the caller may see; ``None`` = the current one."""
+        access.current(self.store).require_file(identity)
         versions = self.versions(identity)
         found = [doc for doc in versions if version in (None, doc.version)]
         if not found:
@@ -226,7 +237,8 @@ class DriveService:
         newest_upload = max(v.created_at or "" for v in versions)
         # A version that became current again (web page, same file uploaded) changed later than it was made.
         reverted = (doc.created_at or "") < newest_upload
-        folder_id = view.folder_of(doc)
+        place = view.folder_of(doc)
+        folder_id = view.shown_in(place)
         return {
             "id": doc.id,
             "version": doc.version,
@@ -241,15 +253,18 @@ class DriveService:
             "modified_by": person(doc.created_by),
             "bank_id": doc.bank_id,
             "folder_id": folder_id,
-            "path": [{"id": f.id, "name": f.name} for f in chain(view.folders, folder_id)],
+            "path": [{"id": f.id, "name": f.name} for f in view.path_to(folder_id)],
             "tags": doc.tags,
             "source": doc.source,
             "source_uri": doc.source_uri,
             "version_number": numbers.get(doc.version, len(versions)),
             "version_count": len(versions),
-            "search": self._search_state(view, doc, folder_id),
-            "auto_index": is_indexable(doc, self.pipeline.max_index_bytes),
-            "my_access": "edit",
+            "search": self._search_state(view, doc, place),
+            # A client processes what says True, so nothing is where indexing is turned off.
+            "auto_index": (
+                is_indexable(doc, self.pipeline.max_index_bytes) and view.index_enabled(doc.bank_id, place)
+            ),
+            "my_access": view.level(doc),
             "shared": doc.access is not None,
         }
 
@@ -283,6 +298,7 @@ class DriveService:
 
     def update_file(self, identity: str, changes: dict[str, Any]) -> Document:
         """Rename, move or retag a file: every version, trashed ones included."""
+        access.current(self.store).require_file(identity, edit=True)
         with self.store.lock(identity):
             current = self.resolve_file(identity)
             update: dict[str, Any] = {}
@@ -294,7 +310,11 @@ class DriveService:
                 folder_id = changes["folder_id"] or None
                 if folder_id and self.folder(folder_id).bank_id != current.bank_id:
                     raise ValueError("Thư mục thuộc không gian khác")
-                update["folder_id"] = folder_id
+                source = self.view().folder_of(current)
+                if folder_id != source:
+                    self._require_leaving(current.bank_id, source)
+                    access.current(self.store).require_place(current.bank_id, folder_id)
+                    update["folder_id"] = folder_id
             for doc in self.store.versions(identity):
                 own = dict(update)
                 if "filename" in own:
@@ -304,10 +324,27 @@ class DriveService:
                     self.pipeline.sync_metadata(changed)  # indexes first: after an error, send it again
                 if changed != doc:
                     self.store.save_document(changed, keep_order=True)
+        self._record_changes(identity, current, update)
         return self.resolve_file(identity)
+
+    def _require_leaving(self, bank_id: str, folder_id: str | None) -> None:
+        """Moving something out changes that place too. A hidden one is refused without saying what it is."""
+        try:
+            access.current(self.store).require_place(bank_id, folder_id)
+        except FileNotFoundError:
+            raise Forbidden("Bạn không có quyền chuyển mục này ra khỏi nơi đang chứa nó") from None
+
+    def _record_changes(self, identity: str, before: Document, update: dict[str, Any]) -> None:
+        if update.get("filename", before.filename) != before.filename:
+            activity.record("renamed", identity, detail=f"{before.filename} → {update['filename']}")
+        if update.get("tags", before.tags) != before.tags:
+            activity.record("tagged", identity, detail=", ".join(update["tags"]))
+        if "folder_id" in update:
+            activity.record("moved", identity, folder_id=update["folder_id"])
 
     def add_version(self, identity: str, filename: str, content: BinaryIO, created_by: str) -> Document:
         """A new current version; it keeps the file's name, folder, sharing and tags."""
+        access.current(self.store).require_file(identity, edit=True)
         current = self.resolve_file(identity)
         extension = extension_of(current.filename)
         if extension_of(clean_filename(filename)).lower() != extension.lower():
@@ -320,6 +357,7 @@ class DriveService:
             doc = self.store.document(doc.id, doc.version)
         if self.resolve_file(identity).version != doc.version:  # the content of an older version
             doc = self.store.save_document(doc.model_copy(update={"fetched_at": utc_now_iso()}))
+            activity.record("versioned", identity, detail="Dùng lại nội dung cũ", version=doc.version)
         return doc
 
     def revive(self, doc: Document, folder_id: str | None) -> Document:
@@ -327,7 +365,10 @@ class DriveService:
         was_gone = not self.versions(doc.id)
         self.pipeline.restore_document(doc.id, doc.version)
         if was_gone:
-            self.update_file(doc.id, {"folder_id": folder_id})
+            try:
+                self.update_file(doc.id, {"folder_id": folder_id})
+            except Forbidden:  # it may not leave the folder it was trashed from, so it is restored there
+                pass
         return self.store.document(doc.id, doc.version)
 
     # --- Folders ------------------------------------------------------------------------
@@ -353,9 +394,11 @@ class DriveService:
     def _check_name_free(
         self, view: View, name: str, parent_id: str | None, bank_id: str, folder_id: str | None = None
     ) -> None:
+        """Against visible folders only: a clash must not tell that a hidden one exists."""
         wanted = (bank_id, parent_id, name_key(name))
         for other in view.folders.values():
-            if other.id != folder_id and (other.bank_id, view.parent_of(other), name_key(other.name)) == wanted:
+            found = (other.bank_id, view.parent_of(other), name_key(other.name))
+            if other.id != folder_id and found == wanted and view.visible(other):
                 raise Conflict(f"Đã có thư mục “{name}” ở đây")
 
     def _check_parent(self, view: View, parent_id: str | None, bank_id: str) -> None:
@@ -367,6 +410,7 @@ class DriveService:
         with self.records.lock(bank_id):
             view = self.view()
             self._check_parent(view, parent_id, bank_id)
+            view.access.require_place(bank_id, parent_id)
             self._check_name_free(view, name, parent_id, bank_id)
             return self.records.new(name, parent_id, bank_id, created_by)
 
@@ -378,6 +422,7 @@ class DriveService:
         with self.records.lock(self.folder(folder_id).bank_id):
             view = self.view()
             folder = view.folder(folder_id)
+            view.access.require_folder(folder_id, edit=True)
             name = folder.name if changes.get("name") is None else _folder_name(changes["name"])
             parent_id = (changes["parent_id"] or None) if "parent_id" in changes else folder.parent_id
             update: dict[str, Any] = {"name": name, "parent_id": parent_id}
@@ -387,6 +432,8 @@ class DriveService:
                 self._check_parent(view, parent_id, folder.bank_id)
                 if parent_id and parent_id in subtree(view.folders, folder_id):
                     raise ValueError("Không thể chuyển thư mục vào chính nó hoặc thư mục con")
+                self._require_leaving(folder.bank_id, view.parent_of(folder))
+                view.access.require_place(folder.bank_id, parent_id)
             if (name, parent_id) != (folder.name, folder.parent_id):
                 self._check_name_free(view, name, parent_id, folder.bank_id, folder_id)
             return self.records.save_folder(folder.model_copy(update=update))
@@ -394,8 +441,11 @@ class DriveService:
     def delete_folder(self, folder_id: str) -> dict[str, Any]:
         """Trash every file inside, subfolders included, then delete the folders."""
         with self.records.lock(self.folder(folder_id).bank_id):
-            folders = self.records.folders()
+            view = self.view()
+            folders = view.folders
             inside = subtree(folders, folder_id)
+            self._check_all_editable(view, inside)
+            self._keep_sharing(view, inside)
             trashed = 0
             for identity, docs in self.store.files().items():
                 active = [d for d in docs if d.status == "active"]
@@ -410,6 +460,31 @@ class DriveService:
                 self.records.delete_folder(inner)
         return {"deleted": True, "trashed_files": trashed, "folders": len(inside)}
 
+    def _check_all_editable(self, view: View, inside: set[str]) -> None:
+        """Deleting a tree changes everything in it, so the caller must be allowed to change all of it."""
+        folders = [view.folders[folder_id] for folder_id in inside]
+        # From ``documents``, not ``files``: the hidden ones are exactly what must stop the delete.
+        files = [
+            docs[-1] for docs in view.documents.values()
+            if any(d.status == "active" for d in docs) and access.current_of(docs).folder_id in inside
+        ]
+        if any(view.level(item) != "edit" for item in (*folders, *files)):
+            raise Forbidden("Thư mục có tệp hoặc thư mục con mà bạn không được sửa")
+
+    def _keep_sharing(self, view: View, inside: set[str]) -> None:
+        """Files outlive their folders (in the trash, then at the root), so copy onto them what they inherit."""
+        for identity, docs in view.documents.items():
+            if access.current_of(docs).folder_id not in inside:
+                continue
+            rule = access.file_rule(docs, view.folders, view.spaces)
+            if rule.source is None or rule.source[0] != "folders":
+                continue  # its own sharing, or that of the space, stays with it anyway
+            people = {**rule.policy.people, rule.owner: "edit"} if rule.owner else rule.policy.people
+            policy = rule.policy.model_copy(update={"people": people})
+            with self.store.lock(identity):
+                for doc in self.store.versions(identity):
+                    self.store.save_document(doc.model_copy(update={"access": policy}), keep_order=True)
+
     def folder_view(self, folder: Folder) -> dict[str, Any]:
         return self._folder(self.view(), folder)
 
@@ -419,19 +494,19 @@ class DriveService:
 
     def _folder(self, view: View, folder: Folder) -> dict[str, Any]:
         kinds = view.kinds_by_folder.get(folder.id, Counter())
-        parent_id = view.parent_of(folder)
+        parent_id = view.shown_in(view.parent_of(folder))
         return {
             "id": folder.id,
             "name": folder.name,
             "bank_id": folder.bank_id,
             "parent_id": parent_id,
-            "path": [{"id": f.id, "name": f.name} for f in chain(view.folders, folder.id)[:-1]],
+            "path": [{"id": f.id, "name": f.name} for f in view.path_to(view.parent_of(folder))],
             "owner": person(folder.created_by),
             "created_at": folder.created_at,
             "file_count": sum(kinds.values()),
             "kinds": dict(kinds),
             "index_enabled": view.index_enabled(folder.bank_id, folder.id),
-            "my_access": "edit",
+            "my_access": view.level(folder),
             "shared": folder.access is not None,
             "shared_with": len(folder.access.people) if folder.access else 0,
         }
@@ -447,9 +522,11 @@ class DriveService:
 
     def _bank_ids(self, view: View) -> list[str]:
         banks = {DEFAULT_SPACE, *(bank.id for bank in self.memory.list_banks()), *view.spaces}
+        banks = {bank for bank in banks if view.space_level(bank) is not None}
+        # A space the caller may not see is still listed when something in it is shared with them.
         banks.update(folder.bank_id for folder in view.folders.values() if view.visible(folder))
         banks.update(docs[-1].bank_id for docs in view.files.values())
-        return sorted(banks, key=lambda bank: (bank != DEFAULT_SPACE, bank))
+        return sorted(banks | {DEFAULT_SPACE}, key=lambda bank: (bank != DEFAULT_SPACE, bank))
 
     def spaces(self) -> list[dict[str, Any]]:
         view = self.view()
@@ -459,8 +536,11 @@ class DriveService:
         return self._space(self.view(), bank_id)
 
     def _space(self, view: View, bank_id: str) -> dict[str, Any]:
-        bank = self.memory.get_bank(bank_id) if self.memory.bank_exists(bank_id) else None
+        level = view.space_level(bank_id)
         files = [docs for docs in view.files.values() if docs[-1].bank_id == bank_id]
+        if level is None and bank_id != DEFAULT_SPACE and bank_id not in self._bank_ids(view):
+            return self._unknown_space(view, bank_id)  # hidden looks exactly like never used
+        bank = self.memory.get_bank(bank_id) if self.memory.bank_exists(bank_id) else None
         settings = view.spaces.get(bank_id)
         return {
             "bank_id": bank_id,
@@ -469,8 +549,14 @@ class DriveService:
             "index_enabled": view.space_index_enabled(bank_id),
             "file_count": len(files),
             "bytes": sum(self.store.raw_info(doc)[0] for docs in files for doc in docs),
-            "my_access": "edit",
+            "my_access": level or "view",
             "shared": bool(settings and settings.access),
+        }
+
+    def _unknown_space(self, view: View, bank_id: str) -> dict[str, Any]:
+        return {
+            "bank_id": bank_id, "name": bank_id, "description": "", "index_enabled": True, "file_count": 0,
+            "bytes": 0, "my_access": view.access.level(access.folder_rule(None, bank_id, {}, {})), "shared": False,
         }
 
     def update_space(self, bank_id: str, index_enabled: bool) -> dict[str, Any]:
@@ -479,6 +565,7 @@ class DriveService:
             view = self.view()
             if bank_id not in self._bank_ids(view):
                 raise FileNotFoundError(f"Space not found: {bank_id}")
+            view.access.require_space(bank_id, edit=True)
             settings = view.spaces.get(bank_id) or SpaceSettings(bank_id=bank_id)
             self.records.save_space(settings.model_copy(update={"index_enabled": index_enabled}))
         return self.space_view(bank_id)
@@ -510,7 +597,7 @@ class DriveService:
             current = docs[-1]
             if current.bank_id != bank_id:
                 continue
-            if places is not None and view.folder_of(current) not in places:
+            if places is not None and view.shown_in(view.folder_of(current)) not in places:
                 continue
             if wanted not in _fold(current.filename):
                 continue
@@ -519,7 +606,7 @@ class DriveService:
             files.append(self._file(view, current))
         children = [
             f for f in view.folders.values()
-            if f.bank_id == bank_id and view.parent_of(f) == folder_id and view.visible(f)
+            if f.bank_id == bank_id and view.visible(f) and view.shown_in(view.parent_of(f)) == folder_id
         ]
         return {
             "space": self._space(view, bank_id),
@@ -610,7 +697,7 @@ class DriveService:
         view = self.view()
         purged: set[str] = set()
         for identity, docs in view.documents.items():
-            if not view.visible(docs[-1]):
+            if view.level(docs[-1]) != "edit":
                 continue
             for doc in docs:
                 if doc.status != "trashed":
