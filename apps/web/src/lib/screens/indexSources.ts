@@ -1,5 +1,5 @@
 /** "Nguồn đưa vào chỉ mục": the spaces of Tệp, the web sources and Ký ức. */
-import { apiFetch } from '../core/api';
+import { apiFetch, ApiError } from '../core/api';
 import { $, esc } from '../core/dom';
 import { formatNumber, formatRelativeTime } from '../core/format';
 import { links } from '../core/router';
@@ -93,6 +93,7 @@ export async function loadSources(): Promise<void> {
     sources = next;
   } catch (err) {
     if (mine !== seq) return;
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) sources = [];
     $('web-sources').hidden = false;
     $('web-sources-list').innerHTML = `<div class="ml-row" role="alert">
       <span class="idx-row__text"><span class="ds-text-body-em">Không thể tải nguồn web</span><span class="ds-text-callout idx-danger">${esc((err as Error).message)}</span></span>
@@ -109,6 +110,16 @@ export async function loadSources(): Promise<void> {
       refreshSummary();
     }
   }, POLL_MS);
+}
+
+/** Another identity, or access was refused: nothing read before may stay on screen. */
+export function resetSources(): void {
+  stopSources();
+  sources = [];
+  spaces = [];
+  $('idx-spaces').replaceChildren();
+  $('web-sources').hidden = true;
+  $('web-sources-list').innerHTML = '';
 }
 
 /** The screen is closed: drop pending answers and the poller. */
@@ -142,6 +153,9 @@ function renderSources(): void {
   if (focus?.id) wrap.querySelector<HTMLElement>(`[data-source="${CSS.escape(focus.id)}"] [data-act="${focus.act}"]`)?.focus();
 }
 
+/** A source writes into its bank: no changes where that space is view only. */
+const canEdit = (s: WebSourceRecord) => canWrite && spaces.find((space) => space.bank_id === s.bank_id)?.my_access !== 'view';
+
 function sourceRow(s: WebSourceRecord): string {
   const meta = [
     `${formatNumber(s.page_count)} trang`,
@@ -162,7 +176,7 @@ function sourceRow(s: WebSourceRecord): string {
       ${s.error ? `<span class="ds-text-callout idx-danger">Lý do: ${esc(s.error)}</span>` : ''}
     </span>
     ${badge ? `<span class="ds-badge ds-badge--${badge[0]} ds-badge--pill" role="status">${badge[1]}</span>` : ''}
-    ${canWrite ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-act="refresh" ${busy(s) ? 'disabled' : ''} aria-label="Cập nhật nguồn ${esc(host)}">Cập nhật</button>` : ''}
+    ${canEdit(s) ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-act="refresh" ${busy(s) ? 'disabled' : ''} aria-label="Cập nhật nguồn ${esc(host)}">Cập nhật</button>` : ''}
     <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-act="menu" aria-label="Thao tác nguồn web ${esc(host)}" aria-haspopup="menu">${icon('dots', { size: 16 })}</button>
   </div>`;
 }
@@ -185,7 +199,7 @@ function menuItems(source: WebSourceRecord): MenuItem[] {
     { label: 'Mở trang web', onSelect: () => window.open(source.root_url, '_blank', 'noopener') },
     { label: 'Các trang đã nạp…', onSelect: () => showPages(source) },
   ];
-  if (!canWrite) return items;
+  if (!canEdit(source)) return items;
   items.push({ label: 'Sửa tuỳ chọn…', onSelect: () => openWebSheet({ source, banks: [], onSaved: loadSources }) });
   if (source.refresh_interval_hours) items.push({ label: 'Tạm dừng tự cập nhật', onSelect: () => pause(source) });
   items.push(

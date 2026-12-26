@@ -30,7 +30,13 @@
 
 .dd-layout { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 20px; }
 .dd-aside { flex: 1 1 240px; max-width: 280px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
-.dd-section { display: flex; flex-direction: column; gap: 8px; }
+.dd-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+#doc-detail-relations { display: flex; flex-direction: column; gap: 8px; }
+/* One unbroken word (a heading, a topic, a tag, a symbol) must not widen the page. */
+/* Not a pill: a long topic wraps over several lines, and a pill's round ends would cover the text. */
+#doc-detail-topics .ds-chip { min-width: 0; max-width: 100%; height: auto; border-radius: 14px; padding-block: 4px; white-space: normal; overflow-wrap: anywhere; }
+#doc-detail-meta .ds-badge, .dd-chunk__marks .ds-badge { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#doc-detail-meta, .dd-chunk__marks, .dd-chunk__head > span { min-width: 0; max-width: 100%; }
 .dd-muted { padding-inline: 4px; }
 .dd-row { inline-size: 100%; padding-block: 9px; border-inline: 0; border-block-start: 0; background: transparent; text-align: start; color: inherit; }
 button.dd-row { cursor: pointer; }

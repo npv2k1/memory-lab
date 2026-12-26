@@ -36,7 +36,7 @@
 .ds-select-wrap.idx-sort { inline-size: 190px; }
 .idx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .idx-chips--source { margin-inline-start: auto; }
-.idx-chip__count { opacity: 0.7; font-weight: 400; }
+.idx-chip__count { font-weight: 400; }
 .idx-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .idx-bulk__gap { flex: 1; }
 

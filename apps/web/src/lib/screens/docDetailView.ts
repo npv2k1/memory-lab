@@ -60,6 +60,24 @@ export type Enriched = {
 
 const SHOWN_ENTITIES = 5;
 const SHOWN_RELATIONS = 8;
+const SHOWN_SHARED = 5;
+const COOCCURRENCE = 'co_occurs_with';
+/** The Vietnamese labels Tri thức shows (PREDICATE_LABELS_VI of the server's extractor). */
+const PREDICATES: Record<string, string> = {
+  reports_to: 'báo cáo cho',
+  manages: 'quản lý',
+  works_at: 'làm việc tại',
+  works_on: 'tham gia',
+  deployed_on: 'triển khai trên',
+  prefers: 'ưa thích',
+  uses: 'sử dụng',
+  depends_on: 'phụ thuộc',
+  integrates_with: 'tích hợp với',
+  stores: 'lưu trữ',
+  created: 'xây dựng',
+  is_a: 'là một',
+  belongs_to: 'thuộc về',
+};
 const HEADING = /^\s*#{1,6}\s+(.+?)\s*#*$/;
 
 const badge = (tone: string, text: string, pill = false) =>
@@ -125,7 +143,7 @@ export function knowledgePath(detail: Detail, enriched: Enriched | null, state: 
     [stageTone(run, 'chunk'), count ? `Chia ${formatNumber(count)} đoạn` : 'Chia đoạn'],
     skipped ? ['neutral', 'Trích thực thể: tắt'] : [stageTone(run, 'enrich'), 'Metadata: mục lục, chủ đề, nhãn'],
     ...(enriched
-      ? [['green', `${formatNumber(enriched.entities.length)} thực thể, ${formatNumber(enriched.relations.length)} quan hệ`] as [string, string]]
+      ? [['green', `${formatNumber(enriched.entities.length)} thực thể, ${formatNumber(splitRelations(enriched).stated.length)} quan hệ`] as [string, string]]
       : []),
     state === 'searchable' ? ['blue', 'Tìm được'] : ['neutral', state === 'excluded' ? 'Tắt tìm kiếm' : 'Chưa tìm được'],
   ];
@@ -153,7 +171,7 @@ const COUNTS: Record<string, string> = {
   block_count: 'khối',
   chunk_count: 'đoạn',
   entity_count: 'thực thể',
-  relation_count: 'quan hệ',
+  relation_count: 'liên kết',
   temporal_count: 'mốc thời gian',
 };
 const CONFIG: [string, string][] = [
@@ -240,16 +258,39 @@ export function entities(detail: Detail, enriched: Enriched | null): string {
     .join('')}<a class="ml-row dd-row ds-text-body-medium dd-key" href="${esc(links.explore('do-thi'))}">${more}</a></div>`;
 }
 
-export function relations(enriched: Enriched, all: boolean): string {
+type Relation = Enriched['relations'][number];
+
+/** Stated relations and mere co-occurrence, each once, keyed as Tri thức does. */
+function splitRelations(enriched: Enriched): { stated: Relation[]; shared: Relation[] } {
+  const stated = new Map<string, Relation>();
+  const shared = new Map<string, Relation>();
+  for (const r of enriched.relations) {
+    if (r.subject === r.object) continue;
+    if (r.predicate === COOCCURRENCE) shared.set(JSON.stringify([r.subject, r.object].sort()), r);
+    else stated.set(JSON.stringify([r.subject, r.predicate, r.object]), r);
+  }
+  return { stated: [...stated.values()], shared: [...shared.values()] };
+}
+
+export function relations(enriched: Enriched, all: { stated: boolean; shared: boolean }): string {
   const names = new Map(enriched.entities.map((e) => [e.normalized_name, e.name]));
-  const shown = all ? enriched.relations : enriched.relations.slice(0, SHOWN_RELATIONS);
-  const rows = shown.map(
-    (r) => `<a class="ml-row dd-row ds-text-callout" href="${esc(links.explore('do-thi', r.subject))}">
-      <span class="dd-row__name"><strong>${esc(names.get(r.subject) ?? r.subject)}</strong> <span class="ds-fg-secondary">${esc(r.predicate.replace(/_/g, ' '))}</span> <strong>${esc(names.get(r.object) ?? r.object)}</strong></span></a>`,
-  );
-  const rest = enriched.relations.length - shown.length;
-  const more = rest > 0 ? `<button type="button" class="ml-row dd-row ds-text-body-medium dd-key" data-all-relations>Xem thêm ${formatNumber(rest)} quan hệ</button>` : '';
-  return `<div class="ml-group">${rows.join('')}${more}</div>`;
+  const name = (key: string) => `<strong>${esc(names.get(key) ?? key)}</strong>`;
+  const group = (kind: 'stated' | 'shared', found: Relation[], limit: number, noun: string) => {
+    const shown = all[kind] ? found : found.slice(0, limit);
+    const rows = shown.map((r) => {
+      const link = kind === 'stated' ? (PREDICATES[r.predicate] ?? r.predicate.replace(/_/g, ' ')) : '·';
+      return `<a class="ml-row dd-row ds-text-callout" href="${esc(links.explore('do-thi', r.subject))}">
+        <span class="dd-row__name">${name(r.subject)} <span class="ds-fg-secondary">${esc(link)}</span> ${name(r.object)}</span></a>`;
+    });
+    const rest = found.length - shown.length;
+    const more = rest > 0 ? `<button type="button" class="ml-row dd-row ds-text-body-medium dd-key" data-all-relations="${kind}">Xem thêm ${formatNumber(rest)} ${noun}</button>` : '';
+    return `<div class="ml-group">${rows.join('')}${more}</div>`;
+  };
+  const { stated, shared } = splitRelations(enriched);
+  return [
+    stated.length ? group('stated', stated, SHOWN_RELATIONS, 'quan hệ') : muted('Chưa có quan hệ được nêu rõ.'),
+    shared.length ? `<h3 class="ml-section-label">Liên kết cùng ngữ cảnh</h3>${group('shared', shared, SHOWN_SHARED, 'liên kết')}` : '',
+  ].join('');
 }
 
 export function versions(file: DriveFileDetail, shown: string): string {

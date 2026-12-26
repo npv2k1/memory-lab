@@ -1,8 +1,9 @@
 /** "Thùng rác": restore, delete for good, or empty it. */
-import { apiFetch } from '../core/api';
+import { apiFetch, onIdentityChange } from '../core/api';
 import { $, esc } from '../core/dom';
 import { extensionOf, formatBytes, formatNumber, formatRelativeTime } from '../core/format';
 import { links, navigate, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { refreshSummary } from '../core/store';
 import { driveApi, type Listing } from '../core/types';
 import { confirmDialog } from '../ui/dialog';
@@ -11,7 +12,7 @@ import { icon } from '../ui/icons';
 import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 
-type Trashed = Awaited<ReturnType<typeof driveApi.trashed>>[number];
+type Trashed = Awaited<ReturnType<typeof driveApi.trashed>>[number] & { my_access?: 'edit' | 'view' };
 /** One file of the trash with every version of it that is there. */
 type Entry = { id: string; filename: string; bank_id: string; versions: Trashed[] };
 
@@ -20,7 +21,11 @@ const DAY_MS = 86_400_000;
 let entries: Entry[] = [];
 let canWrite = false;
 let seq = 0;
+let shows = 0;
 let busy = false;
+
+/** Restoring and deleting for good need edit access to every version that is here. */
+const editable = (entry: Entry) => canWrite && entry.versions.every((v) => v.my_access !== 'view');
 
 function group(records: Trashed[]): Entry[] {
   const found = new Map<string, Entry>();
@@ -104,6 +109,7 @@ function row(entry: Entry): string {
     chunks ? `${formatNumber(chunks)} đoạn` : '',
     entry.versions.length > 1 ? `${entry.versions.length} phiên bản` : '',
     entry.bank_id,
+    editable(entry) ? '' : 'chỉ xem',
   ].filter(Boolean);
   const name = esc(entry.filename);
   const id = esc(entry.id);
@@ -114,7 +120,7 @@ function row(entry: Entry): string {
       <span class="ds-text-callout ds-fg-secondary">${esc(meta.join(' · '))}</span>
     </span>
     ${
-      canWrite
+      editable(entry)
         ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-trash-restore="${id}" aria-label="Khôi phục ${name}">Khôi phục</button>
            <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-trash-purge="${id}" aria-label="Xoá hẳn ${name}" title="Xoá hẳn">${icon('trash', { size: 15 })}</button>`
         : ''
@@ -126,7 +132,7 @@ function render(): void {
   const days = keepDays();
   $('tr-subtitle').textContent = `Tệp đã xoá bị ẩn khỏi Tệp, chỉ mục và tìm kiếm, ${days === null ? 'rồi tự xoá hẳn khi hết thời hạn lưu giữ' : `tự xoá hẳn sau ${days} ngày`}.`;
   $('tr-count').textContent = entries.length ? `${formatNumber(entries.length)} tệp` : 'Thùng rác';
-  $('btn-empty-trash').hidden = !entries.length || !canWrite;
+  $('btn-empty-trash').hidden = !entries.some(editable);
   $('tr-warning').hidden = !entries.length;
   $('trash-list').innerHTML = entries.length
     ? `<div class="ml-group">${entries.map(row).join('')}</div>`
@@ -183,20 +189,32 @@ async function purge(entry: Entry): Promise<void> {
 }
 
 async function emptyTrash(): Promise<void> {
+  const mine = entries.filter(editable).length;
+  const others = entries.length - mine;
+  const kept = others ? ` ${formatNumber(others)} tệp bạn chỉ được xem vẫn ở lại.` : '';
   const confirmed = await confirmDialog({
     title: 'Dọn sạch thùng rác?',
-    message: `Xoá hẳn mọi tệp trong thùng rác mà bạn được sửa (đang thấy ${entries.length} tệp)? Không khôi phục lại được.`,
+    message: `Xoá hẳn ${formatNumber(mine)} tệp trong thùng rác mà bạn được sửa? Không khôi phục lại được.${kept}`,
     confirmLabel: 'Dọn sạch',
     destructive: true,
   });
   if (!confirmed) return;
   await change(async () => {
     const { purged } = await driveApi.emptyTrash();
-    toast(`Đã xoá hẳn ${formatNumber(purged)} tệp`, 'ok');
+    if (purged) toast(`Đã xoá hẳn ${formatNumber(purged)} tệp`, 'ok');
+    else toast('Không có tệp nào được xoá hẳn.', 'err');
   }, 'Không dọn được thùng rác');
 }
 
 export function init() {
+  onIdentityChange(() => {
+    seq++;
+    entries = [];
+    canWrite = false;
+    if ($('screen-trash').hidden) return;
+    $('trash-list').innerHTML = skeleton(2);
+    load();
+  });
   $('btn-empty-trash').addEventListener('click', emptyTrash);
   $('trash-list').addEventListener('click', (ev) => {
     const button = (ev.target as Element).closest<HTMLButtonElement>('button');
@@ -218,9 +236,13 @@ export function show(_route: Route) {
     $('tr-count').textContent = 'Đang tải…';
     $('trash-list').innerHTML = skeleton(2);
   }
-  load();
+  const shown = ++shows;
+  load().then(() => {
+    if (shown === shows) restoreScroll();
+  });
 }
 
 export function hide() {
+  shows++;
   seq++;
 }

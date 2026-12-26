@@ -1,8 +1,9 @@
 /** One document of the index: #/chi-muc/{docId}?v=&doan= */
-import { apiFetch, ApiError, sourceHref } from '../core/api';
+import { apiFetch, ApiError, onIdentityChange, sourceHref } from '../core/api';
 import { $, esc } from '../core/dom';
 import { splitTags } from '../core/format';
 import { links, navigate, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { isDevMode, refreshSummary, subscribe } from '../core/store';
 import { driveApi, type DriveFileDetail, type SearchState } from '../core/types';
 import { askReprocessOptions } from '../reprocess';
@@ -25,7 +26,7 @@ type Loaded = {
 let current: Loaded | null = null;
 let wanted: { id: string; version: string; chunk: string | null } | null = null;
 let seq = 0;
-let allRelations = false;
+const allRelations = { stated: false, shared: false };
 
 const id = encodeURIComponent;
 
@@ -63,17 +64,22 @@ async function load(keep = false): Promise<void> {
     current = loaded;
   } catch (err) {
     if (mine !== seq) return;
-    if (keep && current) toast(`Không tải lại được: ${(err as Error).message}`, 'err');
+    const refused = err instanceof ApiError && (err.status === 401 || err.status === 403);
+    if (keep && current && !refused) toast(`Không tải lại được: ${(err as Error).message}`, 'err');
     else showFailure(err);
     return;
   }
   render();
   const run = current.detail.latest_run;
   if (run?.status === 'processing') trackRun(run.pipeline_run_id, current.detail.document.id, current.detail.document.version);
-  if (!keep && target.chunk !== null) showChunk(target.chunk, false);
+  if (keep) return;
+  if (target.chunk !== null) showChunk(target.chunk, false);
+  restoreScroll(); // coming back: the place the reader left wins over ?doan
 }
 
 function showFailure(err: unknown): void {
+  current = null;
+  $('dd-body').hidden = true;
   const missing = err instanceof ApiError && err.status === 404;
   $('dd-state').innerHTML = missing
     ? emptyState({
@@ -305,6 +311,12 @@ function onRun({ docId, version, manifest, finished }: RunChange): void {
 
 export function init() {
   onRunChange(onRun);
+  onIdentityChange(() => {
+    seq++;
+    current = null;
+    $('dd-body').hidden = true;
+    if (!$('screen-doc-detail').hidden) load();
+  });
   subscribe(() => {
     if (current) $('doc-detail-dev-bar').hidden = !isDevMode();
   });
@@ -319,15 +331,16 @@ export function init() {
     if (row) showChunk(row.dataset.scrollChunk!, true, row);
   });
   $('doc-detail-relations').addEventListener('click', (ev) => {
-    if (!(ev.target as Element).closest('[data-all-relations]')) return;
-    allRelations = true;
+    const more = (ev.target as Element).closest<HTMLElement>('[data-all-relations]');
+    if (!more) return;
+    allRelations[more.dataset.allRelations as keyof typeof allRelations] = true;
     renderRelations();
   });
 }
 
 export function show(route: Route) {
   wanted = { id: route.docId!, version: route.query.get('v') ?? '', chunk: route.query.get('doan') };
-  allRelations = false;
+  allRelations.stated = allRelations.shared = false;
   $<HTMLDetailsElement>('dd-run').open = false;
   load();
 }

@@ -1,8 +1,9 @@
 /** "Chỉ mục & metadata": counts, sources and the files that can be searched. */
-import { apiFetch, openSource } from '../core/api';
+import { apiFetch, ApiError, onIdentityChange, openSource } from '../core/api';
 import { $, $input, $select, esc } from '../core/dom';
 import { fileTypeMeta, formatBytes, formatNumber, formatRelativeTime, toDate } from '../core/format';
 import { links, type Route } from '../core/router';
+import { restoreScroll } from '../core/scroll';
 import { getSpace, getSummary, getSummaryError, refreshSummary, subscribe } from '../core/store';
 import { driveApi, type DriveFile, type RunManifest, type SearchState, type Space } from '../core/types';
 import { askReprocessOptions, type ProcessConfig } from '../reprocess';
@@ -14,7 +15,7 @@ import { mountPipelineBar } from '../ui/pipelineBar';
 import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 import { openWebSheet } from '../ui/webSheet';
-import { initSources, loadSources, renderSpaces, stopSources } from './indexSources';
+import { initSources, loadSources, renderSpaces, resetSources, stopSources } from './indexSources';
 import { dismissUpload, initUploads, openUploadSheet, uploadFiles, uploads } from './indexUpload';
 
 type LiveManifest = RunManifest & { stage_details?: { chunk?: { chunk_count?: number } } };
@@ -44,6 +45,8 @@ let seq = 0;
 let files: DriveFile[] | null = null; // indexable files of the space(s) shown
 let spaces: Space[] = [];
 let canWrite = true;
+let editableBanks: string[] = []; // spaces the user may add to
+let shows = 0;
 let loadError: unknown = null;
 let loadedSpace: string | null = null;
 let query = '';
@@ -66,6 +69,7 @@ async function load(): Promise<void> {
     if (mine !== seq) return;
     spaces = shown;
     canWrite = settings.my_role !== 'viewer';
+    editableBanks = canWrite ? all.filter((s) => s.my_access === 'edit').map((s) => s.bank_id) : [];
     files = listings.flatMap((l) => l.files).filter((f) => f.search.state !== 'storage_only');
     loadError = null;
     for (const f of files) {
@@ -76,8 +80,19 @@ async function load(): Promise<void> {
   } catch (err) {
     if (mine !== seq) return;
     loadError = err;
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) forget(); // no access: keep nothing of the old answer
   }
   render();
+}
+
+/** Drop everything read for the previous identity or access. */
+function forget(): void {
+  files = null;
+  spaces = [];
+  editableBanks = [];
+  selecting = false;
+  selected.clear();
+  resetSources();
 }
 
 function onRun({ docId, version, manifest, finished }: RunChange): void {
@@ -149,7 +164,7 @@ function renderStats(): void {
     stat('Tệp đã lập chỉ mục', n(s?.indexed_files), error ? 'Không tải được số liệu' : `${n(s?.storage_only_files)} tệp chỉ lưu trữ`, `/ ${n(s?.files)}`),
     stat('Đoạn', n(s?.chunks), sizes),
     stat('Thực thể &amp; quan hệ', `${n(s?.entities)} · ${n(s?.relations)}`, 'Xem ở Tri thức'),
-    stat('Hàng đợi', n(s?.processing), s?.failed ? `${n(s.failed)} tệp lỗi cần xem` : 'Không có tệp lỗi', 'đang chạy'),
+    stat('Hàng đợi', n(s?.processing), !s ? '' : s.failed ? `${n(s.failed)} tệp lỗi cần xem` : 'Không có tệp lỗi', 'đang chạy'),
   ].join('');
 }
 
@@ -158,7 +173,8 @@ function renderList(): void {
   const rows = $('idx-rows');
   const label = $('idx-list-label');
   $('idx-toolbar').hidden = !files?.length;
-  $('btn-pick-files').hidden = $('btn-toggle-web-form').hidden = !canWrite;
+  renderHeadActions();
+  if (selecting && !hasEditable()) selecting = false;
 
   if (!files) {
     attention.hidden = !uploads.length;
@@ -194,6 +210,24 @@ function renderList(): void {
     rows.innerHTML = `${stale}<div class="ml-group">${rest.slice(0, limit).map(row).join('')}</div>${more}`;
   }
   renderBulk();
+}
+
+const hasEditable = () => canWrite && Boolean(files?.some((f) => f.my_access === 'edit'));
+
+/** Adding needs a space the user may edit; until that is known the buttons wait. */
+function renderHeadActions(): void {
+  const known = files !== null;
+  for (const id of ['btn-pick-files', 'btn-toggle-web-form']) {
+    const button = $<HTMLButtonElement>(id);
+    button.hidden = known ? !editableBanks.length : Boolean(loadError);
+    button.disabled = !known;
+  }
+}
+
+/** The bank a sheet or a drop starts with: the chosen space, else one that can be written. */
+function startBank(): string {
+  const space = getSpace();
+  return editableBanks.includes(space ?? 'default') ? (space ?? '') : (editableBanks[0] ?? '');
 }
 
 function renderFilters(found: DriveFile[]): void {
@@ -384,13 +418,13 @@ const selectable = () => [...$('docs-list').querySelectorAll<HTMLInputElement>('
 function setSelecting(on: boolean): void {
   selecting = on;
   if (!on) selected.clear();
-  $('idx-select').textContent = on ? 'Xong' : 'Chọn';
-  $('idx-select').setAttribute('aria-pressed', String(on));
   renderList();
 }
 
 function renderBulk(): void {
-  $('idx-select').hidden = !canWrite;
+  $('idx-select').hidden = !hasEditable();
+  $('idx-select').textContent = selecting ? 'Xong' : 'Chọn';
+  $('idx-select').setAttribute('aria-pressed', String(selecting));
   $('idx-bulk').hidden = !selecting;
   $('idx-bulk-count').textContent = `Đã chọn ${formatNumber(selected.size)}`;
   $<HTMLButtonElement>('idx-bulk-run').disabled = $<HTMLButtonElement>('idx-bulk-options').disabled = !selected.size;
@@ -425,7 +459,7 @@ function onListClick(ev: Event): void {
 
 function initDrop(): void {
   const screen = $('screen-docs');
-  const hasFiles = (ev: DragEvent) => canWrite && Boolean(ev.dataTransfer?.types.includes('Files'));
+  const hasFiles = (ev: DragEvent) => editableBanks.length > 0 && Boolean(ev.dataTransfer?.types.includes('Files'));
   screen.addEventListener('dragover', (ev) => {
     if (!hasFiles(ev)) return;
     ev.preventDefault();
@@ -438,7 +472,7 @@ function initDrop(): void {
     screen.classList.remove('is-dragover');
     if (!hasFiles(ev)) return;
     ev.preventDefault();
-    if (ev.dataTransfer!.files.length) uploadFiles(Array.from(ev.dataTransfer!.files), getSpace() ?? '');
+    if (ev.dataTransfer!.files.length) uploadFiles(Array.from(ev.dataTransfer!.files), startBank());
   });
 }
 
@@ -464,10 +498,18 @@ export function init() {
     }
   });
 
-  const banks = () => spaces.map((s) => s.bank_id);
-  $('btn-pick-files').addEventListener('click', () => openUploadSheet(getSpace() ?? '', banks()));
+  onIdentityChange(() => {
+    seq++;
+    forget();
+    loadError = null;
+    if (!visible) return;
+    render();
+    load();
+    loadSources();
+  });
+  $('btn-pick-files').addEventListener('click', () => openUploadSheet(startBank(), editableBanks));
   $('btn-toggle-web-form').addEventListener('click', () =>
-    openWebSheet({ bank: getSpace() ?? '', banks: banks(), onSaved: () => loadSources() }),
+    openWebSheet({ bank: startBank(), banks: editableBanks, onSaved: () => loadSources() }),
   );
   $('docs-list').addEventListener('click', onListClick);
   $('docs-list').addEventListener('change', (ev) => {
@@ -513,8 +555,11 @@ export function show(_route: Route) {
   visible = true;
   if (getSpace() !== loadedSpace) files = null;
   render();
-  load();
-  loadSources();
+  const shown = ++shows;
+  // The sources sit above the list: the saved position only holds once both are there.
+  Promise.all([load(), loadSources()]).then(() => {
+    if (visible && shown === shows) restoreScroll();
+  });
 }
 
 export function hide() {
