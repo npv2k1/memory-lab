@@ -13,5 +13,7 @@ def create_app():
     store = FileStore(settings.data_dir)
     embeddings = OpenAIEmbeddings(settings.embedding_base_url, "", settings.embedding_model)
     index = QdrantIndex(QdrantClient(location=":memory:"), settings.qdrant_collection)
-    pipeline = DocumentPipeline(store, embeddings, index, settings.embedding_model)
+    # Same identity as apps/api/main.py: saving the embedding settings unchanged must keep the namespace.
+    identity = f"{settings.embedding_base_url}:{settings.embedding_model}"
+    pipeline = DocumentPipeline(store, embeddings, index, identity)
     return api(settings, pipeline)
