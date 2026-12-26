@@ -78,6 +78,7 @@ class WebSource(WebSourceOptions):
     error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     created_by: str | None = None
+    created_by_admin: bool = False
     last_crawled_at: str | None = None
     next_crawl_at: str | None = None
     last_job_id: str | None = None

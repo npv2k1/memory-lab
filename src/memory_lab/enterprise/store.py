@@ -406,16 +406,19 @@ class EnterpriseStore:
                 ),
             )
 
-    def list_audit_logs(self, *, tenant_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_audit_logs(
+        self, *, tenant_id: str | None = None, limit: int = 100, resource: str | None = None, action_prefix: str = ""
+    ) -> list[dict[str, Any]]:
+        """Newest first. ``action_prefix`` is a literal prefix without SQL wildcards."""
+        conditions = {"tenant_id = ?": tenant_id, "resource = ?": resource}
+        if action_prefix:
+            conditions["action LIKE ?"] = f"{action_prefix}%"
+        used = {condition: value for condition, value in conditions.items() if value}
+        where = f"WHERE {' AND '.join(used)} " if used else ""
         with self._conn() as conn:
-            if tenant_id:
-                rows = self._fetchall(
-                    conn,
-                    "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT ?",
-                    (tenant_id, limit),
-                )
-            else:
-                rows = self._fetchall(conn, "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?", (limit,))
+            rows = self._fetchall(
+                conn, f"SELECT * FROM audit_logs {where}ORDER BY created_at DESC LIMIT ?", (*used.values(), limit)
+            )
             for r in rows:
                 r["metadata"] = json.loads(r.pop("metadata_json"))
             return rows

@@ -70,16 +70,17 @@ export interface AtlasFilterState {
   brushIds: Set<string> | null;
 }
 
+/** Design system tokens: the theme decides the actual colours. */
 const PALETTE = [
-  "#0f766e", // Botanical Teal
-  "#2563eb", // Ocean Blue
-  "#d97706", // Warm Amber
-  "#be123c", // Crimson Rose
-  "#4f46e5", // Indigo
-  "#4d7c0f", // Olive Leaf
-  "#0891b2", // Cyan
-  "#c2410c", // Terracotta
-  "#475569", // Slate
+  "--systemTeal",
+  "--systemBlue",
+  "--systemOrange",
+  "--systemPink",
+  "--systemIndigo",
+  "--systemGreen",
+  "--systemPurple",
+  "--systemBrown",
+  "--systemGray",
 ];
 
 function hashIndex(text: string): number {
@@ -90,16 +91,17 @@ function hashIndex(text: string): number {
   return Math.abs(h) % PALETTE.length;
 }
 
+/** Name of the token that colours a point. */
 export function atlasColorForPoint(point: AtlasPoint, colorBy: AtlasColorBy): string {
   if (colorBy === "cluster") return PALETTE[point.cluster_id % PALETTE.length];
-  if (colorBy === "source_type") return point.source_type === "document" ? "#0f766e" : "#2563eb";
+  if (colorBy === "source_type") return point.source_type === "document" ? "--systemTeal" : "--systemBlue";
   if (colorBy === "strategy") {
     const map: Record<string, string> = {
-      document_chunk: "#0f766e",
-      hybrid: "#2563eb",
-      zero_token: "#d97706",
-      graph: "#4d7c0f",
-      vector: "#0891b2",
+      document_chunk: "--systemTeal",
+      hybrid: "--systemBlue",
+      zero_token: "--systemOrange",
+      graph: "--systemGreen",
+      vector: "--systemIndigo",
     };
     return map[point.strategy] || PALETTE[hashIndex(point.strategy)];
   }
@@ -161,6 +163,16 @@ export class EmbeddingAtlasCanvas {
     this.onBrushChange = callbacks.onBrushChange;
     this.onClusterClick = callbacks.onClusterClick;
     this.bindEvents();
+    new ResizeObserver(() => {
+      const rect = this.canvas.getBoundingClientRect();
+      // Hidden screens measure zero: keep the last size.
+      if (!this.payload || !rect.width || (rect.width === this.width && rect.height === this.height)) return;
+      this.resize();
+      this.draw();
+    }).observe(canvas);
+    new MutationObserver(() => {
+      if (this.payload) this.draw();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
   public setData(payload: AtlasPayload) {
@@ -175,6 +187,17 @@ export class EmbeddingAtlasCanvas {
       this.onSelectPoint(payload.points[0]);
     }
     this.resize();
+    this.draw();
+  }
+
+  public clear() {
+    this.payload = null;
+    this.selectedId = null;
+    this.hoveredId = null;
+    this.activeIds.clear();
+    this.searchMatchedIds.clear();
+    this.labelBoxes = [];
+    this.tooltipEl.hidden = true;
     this.draw();
   }
 
@@ -210,7 +233,13 @@ export class EmbeddingAtlasCanvas {
 
   public zoomBy(factor: number) {
     this.zoom = Math.max(0.5, Math.min(6.0, this.zoom * factor));
+    this.syncTouch();
     this.draw();
+  }
+
+  /** Zoomed in, one finger moves the map; otherwise it scrolls the page. */
+  private syncTouch() {
+    this.canvas.style.touchAction = this.zoom > 1.05 ? "none" : "pan-y";
   }
 
   public resetView() {
@@ -219,6 +248,7 @@ export class EmbeddingAtlasCanvas {
     this.panY = 0;
     this.brushStart = null;
     this.brushCurr = null;
+    this.syncTouch();
     this.draw();
   }
 
@@ -240,18 +270,19 @@ export class EmbeddingAtlasCanvas {
     };
   }
 
+  /** Theme colour of the design system; the canvas is redrawn when the theme changes. */
+  private token(name: string): string {
+    return getComputedStyle(this.canvas).getPropertyValue(name).trim();
+  }
+
   private draw() {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    // Subtle scientific paper backdrop
-    ctx.fillStyle = "#fbfbf9";
-    ctx.fillRect(0, 0, this.width, this.height);
-
     // Subtle axis crosshairs at origin
     const origin = this.worldToScreen(0, 0);
     ctx.save();
-    ctx.strokeStyle = "rgba(15, 23, 42, 0.05)";
+    ctx.strokeStyle = this.token("--labelDivider");
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, origin.y);
@@ -261,17 +292,7 @@ export class EmbeddingAtlasCanvas {
     ctx.stroke();
     ctx.restore();
 
-    if (!this.payload || !this.payload.points.length) {
-      ctx.fillStyle = "#7a818f";
-      ctx.font = "500 14px Inter, system-ui, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText(
-        "Chưa có điểm embedding nào. Hãy xử lý tài liệu hoặc lưu ký ức để dựng Embedding Atlas.",
-        this.width / 2,
-        this.height / 2
-      );
-      return;
-    }
+    if (!this.payload || !this.payload.points.length) return; // the screen shows its empty state
 
     if (this.showContours) {
       this.drawDensityContours();
@@ -290,11 +311,12 @@ export class EmbeddingAtlasCanvas {
       const bw = Math.abs(this.brushCurr.x - this.brushStart.x);
       const bh = Math.abs(this.brushCurr.y - this.brushStart.y);
       ctx.save();
-      ctx.fillStyle = "rgba(20, 108, 67, 0.10)";
-      ctx.strokeStyle = "#146c43";
+      ctx.fillStyle = ctx.strokeStyle = this.token("--keyColor");
       ctx.lineWidth = 1.5;
       ctx.setLineDash([5, 4]);
+      ctx.globalAlpha = 0.1;
       ctx.fillRect(bx, by, bw, bh);
+      ctx.globalAlpha = 1;
       ctx.strokeRect(bx, by, bw, bh);
       ctx.restore();
     }
@@ -308,11 +330,12 @@ export class EmbeddingAtlasCanvas {
     const ctx = this.ctx;
     const step = (2 * bound) / (g - 1);
     const levels = [
-      { threshold: 0.16, fill: "rgba(15, 118, 110, 0.045)", stroke: "rgba(15, 118, 110, 0.14)" },
-      { threshold: 0.34, fill: "rgba(15, 118, 110, 0.065)", stroke: "rgba(15, 118, 110, 0.20)" },
-      { threshold: 0.56, fill: "rgba(15, 118, 110, 0.085)", stroke: "rgba(15, 118, 110, 0.27)" },
-      { threshold: 0.78, fill: "rgba(15, 118, 110, 0.105)", stroke: "rgba(15, 118, 110, 0.34)" },
+      { threshold: 0.16, fill: 0.045, stroke: 0.14 },
+      { threshold: 0.34, fill: 0.065, stroke: 0.2 },
+      { threshold: 0.56, fill: 0.085, stroke: 0.27 },
+      { threshold: 0.78, fill: 0.105, stroke: 0.34 },
     ];
+    const color = this.token("--keyColor");
 
     const topLeft = this.worldToScreen(-bound, bound);
     const bottomRight = this.worldToScreen(bound, -bound);
@@ -336,7 +359,8 @@ export class EmbeddingAtlasCanvas {
         const wx = -bound + col * step;
         const wy = -bound + row * step;
         const p = this.worldToScreen(wx, wy);
-        ctx.fillStyle = fill;
+        ctx.fillStyle = color;
+        ctx.globalAlpha = fill;
         ctx.fillRect(p.x, p.y - cellH, cellW + 0.8, cellH + 0.8);
       }
     }
@@ -344,7 +368,8 @@ export class EmbeddingAtlasCanvas {
     // 2. Crisp marching-squares isoline contour strokes
     const interp = (a: number, b: number, t: number) => (Math.abs(b - a) < 1e-6 ? 0.5 : (t - a) / (b - a));
     for (const lvl of levels) {
-      ctx.strokeStyle = lvl.stroke;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = lvl.stroke;
       ctx.lineWidth = 1;
       ctx.beginPath();
       for (let row = 0; row < g - 1; row++) {
@@ -387,7 +412,8 @@ export class EmbeddingAtlasCanvas {
       const target = byId.get(nbr.id);
       if (!target) continue;
       const dest = this.worldToScreen(target.x, target.y);
-      ctx.strokeStyle = `rgba(20, 108, 67, ${0.22 + nbr.score * 0.55})`;
+      ctx.strokeStyle = this.token("--keyColor");
+      ctx.globalAlpha = Math.min(1, 0.22 + nbr.score * 0.55);
       ctx.lineWidth = 1.2 + nbr.score * 1.3;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
@@ -415,14 +441,15 @@ export class EmbeddingAtlasCanvas {
       const isSelected = pt.id === this.selectedId;
       const isHovered = pt.id === this.hoveredId;
       const isSearchHit = this.searchMatchedIds.has(pt.id);
-      const color = atlasColorForPoint(pt, this.colorBy);
+      const color = this.token(atlasColorForPoint(pt, this.colorBy));
       const radius = isSelected ? 9 : isHovered ? 8.5 : isSearchHit ? 8 : 6.2;
 
       ctx.save();
       if (isSearchHit || isSelected) {
         ctx.beginPath();
         ctx.arc(pos.x, pos.y, radius + 5.5, 0, Math.PI * 2);
-        ctx.fillStyle = isSelected ? "rgba(20, 108, 67, 0.22)" : "rgba(217, 119, 6, 0.24)";
+        ctx.fillStyle = this.token(isSelected ? "--keyColor" : "--systemOrange");
+        ctx.globalAlpha = 0.24;
         ctx.fill();
       }
 
@@ -433,7 +460,7 @@ export class EmbeddingAtlasCanvas {
       ctx.fill();
 
       ctx.lineWidth = isSelected ? 2.4 : 1.4;
-      ctx.strokeStyle = isSelected ? "#14171a" : "#ffffff";
+      ctx.strokeStyle = this.token(isSelected ? "--systemPrimary" : "--pageBG");
       ctx.stroke();
       ctx.restore();
     }
@@ -445,7 +472,7 @@ export class EmbeddingAtlasCanvas {
     this.labelBoxes = [];
 
     ctx.save();
-    ctx.font = "600 11.5px 'Plus Jakarta Sans', Inter, system-ui, sans-serif";
+    ctx.font = `600 11.5px ${getComputedStyle(this.canvas).fontFamily}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
 
@@ -470,15 +497,15 @@ export class EmbeddingAtlasCanvas {
       by = Math.max(8, Math.min(this.height - h - 8, by));
       this.labelBoxes.push({ clusterId: cluster.id, x: bx, y: by, w, h });
 
-      ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
-      ctx.strokeStyle = clusterColor(cluster.id);
+      ctx.fillStyle = this.token("--pageBG");
+      ctx.strokeStyle = this.token(clusterColor(cluster.id));
       ctx.lineWidth = 1.1;
       ctx.beginPath();
       ctx.roundRect(bx, by, w, h, 999);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = "#14171a";
+      ctx.fillStyle = this.token("--systemPrimary");
       ctx.fillText(text, bx + w / 2, by + h / 2 + 0.5);
     }
     ctx.restore();
@@ -510,28 +537,28 @@ export class EmbeddingAtlasCanvas {
 
   private updateTooltip(pt: AtlasPoint | null, sx: number, sy: number) {
     if (!pt) {
-      this.tooltipEl.style.display = "none";
+      this.tooltipEl.hidden = true;
       return;
     }
-    this.tooltipEl.style.display = "block";
+    this.tooltipEl.hidden = false;
     this.tooltipEl.replaceChildren();
     const title = document.createElement("strong");
     title.textContent = pt.title;
     const sub = document.createElement("div");
-    sub.className = "atlas-tt-meta";
     sub.textContent = `${pt.source_type} · ${pt.cluster_label} · ${pt.date}`;
     const body = document.createElement("p");
     body.textContent = pt.preview;
     this.tooltipEl.append(title, sub, body);
 
-    const left = Math.min(this.width - 280, Math.max(10, sx + 14));
-    const top = Math.min(this.height - 120, Math.max(10, sy + 14));
+    const left = Math.max(8, Math.min(this.width - this.tooltipEl.offsetWidth - 8, sx + 14));
+    const top = Math.max(8, Math.min(this.height - this.tooltipEl.offsetHeight - 8, sy + 14));
     this.tooltipEl.style.left = `${left}px`;
     this.tooltipEl.style.top = `${top}px`;
   }
 
   private bindEvents() {
-    this.canvas.addEventListener("mousedown", (ev) => {
+    this.canvas.addEventListener("pointerdown", (ev) => {
+      this.canvas.setPointerCapture(ev.pointerId);
       const rect = this.canvas.getBoundingClientRect();
       const sx = ev.clientX - rect.left;
       const sy = ev.clientY - rect.top;
@@ -563,7 +590,7 @@ export class EmbeddingAtlasCanvas {
       this.panStartY = ev.clientY - this.panY;
     });
 
-    this.canvas.addEventListener("mousemove", (ev) => {
+    this.canvas.addEventListener("pointermove", (ev) => {
       const rect = this.canvas.getBoundingClientRect();
       const sx = ev.clientX - rect.left;
       const sy = ev.clientY - rect.top;
@@ -590,7 +617,7 @@ export class EmbeddingAtlasCanvas {
       this.updateTooltip(hit, sx, sy);
     });
 
-    window.addEventListener("mouseup", () => {
+    const release = () => {
       if (this.isBrushing && this.brushStart && this.brushCurr && this.payload) {
         const minX = Math.min(this.brushStart.x, this.brushCurr.x);
         const maxX = Math.max(this.brushStart.x, this.brushCurr.x);
@@ -614,9 +641,11 @@ export class EmbeddingAtlasCanvas {
         this.draw();
       }
       this.isPanning = false;
-    });
+    };
+    this.canvas.addEventListener("pointerup", release);
+    this.canvas.addEventListener("pointercancel", release);
 
-    this.canvas.addEventListener("mouseleave", () => {
+    this.canvas.addEventListener("pointerleave", () => {
       this.hoveredId = null;
       this.updateTooltip(null, 0, 0);
       this.draw();
@@ -630,5 +659,29 @@ export class EmbeddingAtlasCanvas {
       },
       { passive: false }
     );
+
+    this.canvas.addEventListener("keydown", (ev) => this.onKey(ev));
+  }
+
+  private onKey(ev: KeyboardEvent) {
+    const pan: Record<string, [number, number]> = { ArrowLeft: [40, 0], ArrowRight: [-40, 0], ArrowUp: [0, 40], ArrowDown: [0, -40] };
+    if (pan[ev.key]) {
+      this.panX += pan[ev.key][0];
+      this.panY += pan[ev.key][1];
+      this.draw();
+    } else if (ev.key === "+" || ev.key === "=") this.zoomBy(1.2);
+    else if (ev.key === "-") this.zoomBy(0.83);
+    else if (ev.key === "0") this.resetView();
+    else if (ev.key === "Enter") this.selectNext(ev.shiftKey ? -1 : 1);
+    else return;
+    ev.preventDefault();
+  }
+
+  private selectNext(step: number) {
+    const points = this.payload?.points;
+    if (!points?.length) return;
+    const index = points.findIndex((p) => p.id === this.selectedId);
+    const next = index < 0 ? 0 : (index + step + points.length) % points.length;
+    this.selectPointById(points[next].id);
   }
 }

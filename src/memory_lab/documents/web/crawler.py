@@ -3,23 +3,69 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
-from memory_lab.core.models import PipelineConfig, utc_now_iso
+from memory_lab.core.models import Folder, PipelineConfig, utc_now_iso
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.extract import extract
 from memory_lab.documents.web.fetcher import FetchError, FetchResult, SafeFetcher
 from memory_lab.documents.web.sources import WebPage, WebSource, WebSourceStore, normalize_url, web_document_id
+from memory_lab.drive import access
+from memory_lab.storage.filesystem.folders import FolderStore, name_key
+from memory_lab.storage.filesystem.store import FileStore
 
 logger = logging.getLogger(__name__)
 GONE_AFTER = 2  # 404/410 answers in a row before the document is deleted
+WEB_FOLDER = "Trang web"  # where new pages land; a page the user moved stays where it is
 
 
 class CrawlError(RuntimeError):
     """No page of the source could be read."""
+
+
+def web_folder(records: FolderStore, bank_id: str, visibility: access.Visibility) -> Folder | None:
+    """The oldest web folder at the root of a space that ``visibility`` may write to.
+
+    Admins may write everywhere, but their pages do not belong in a folder someone else has restricted.
+    """
+    wanted = re.compile(rf"{re.escape(name_key(WEB_FOLDER))}( \(\d+\))?")
+    folders, spaces = records.folders(), records.spaces()
+    open_to_them = [
+        folder for folder in folders.values()
+        if folder.bank_id == bank_id and folder.parent_id is None and wanted.fullmatch(name_key(folder.name))
+        and visibility.folder_level(folder, folders, spaces) == "edit"
+        and (
+            not visibility.full or folder.access is None or folder.access.everyone == "edit"
+            or folder.created_by == visibility.actor
+        )
+    ]
+    return min(open_to_them, key=lambda f: (f.created_at, f.id), default=None)
+
+
+def _writable_web_folder(store: FileStore, bank_id: str, created_by: str | None) -> Folder:
+    """The web folder for new pages of a source, made when none is open to its creator."""
+    records = FolderStore(store)
+    visibility = access.current(store)
+    with records.lock(bank_id):
+        if found := web_folder(records, bank_id, visibility):
+            return found
+        visibility.require_place(bank_id, None)
+        folders, spaces = records.folders(), records.spaces()
+        # Numbered only past names the creator can see: a clash must not tell of a hidden folder.
+        taken = {
+            name_key(f.name) for f in folders.values()
+            if f.bank_id == bank_id and f.parent_id is None and visibility.folder_level(f, folders, spaces)
+        }
+        name, number = WEB_FOLDER, 1
+        while name_key(name) in taken:
+            number += 1
+            name = f"{WEB_FOLDER} ({number})"
+        return records.new(name, None, bank_id, created_by)
 
 
 class WebCrawler:
@@ -139,22 +185,26 @@ class WebCrawler:
             extracted = extract(result)
             if not extracted.content.strip():
                 raise FetchError("Page is empty")
-            doc = self.store.ingest(
-                extracted.filename,
-                extracted.content,
-                web_document_id(self.pipeline.tenant_id, source.bank_id, url),
-                bank_id=source.bank_id,
-                tags=source.tags,
-                source="web",
-                created_by=source.created_by,
-                origin={
-                    "source_uri": url,
-                    "source_id": source.id,
-                    "fetched_at": now,
-                    "etag": result.etag,
-                    "last_modified": result.last_modified,
-                },
+            identity = web_document_id(self.pipeline.tenant_id, source.bank_id, url)
+            origin = {
+                "source_uri": url,
+                "source_id": source.id,
+                "fetched_at": now,
+                "etag": result.etag,
+                "last_modified": result.last_modified,
+            }
+            store_page = partial(
+                self.store.ingest, extracted.filename, extracted.content, identity, bank_id=source.bank_id,
+                tags=source.tags, source="web", created_by=source.created_by, origin=origin,
             )
+            if self.store.versions(identity):  # it stays where it is
+                doc = store_page()
+            else:
+                # A new page goes only where the one who added the source may write.
+                role = "admin" if source.created_by_admin else "editor"
+                with access.acting(self.store, source.created_by, role):
+                    folder_id = _writable_web_folder(self.store, source.bank_id, source.created_by).id
+                    doc = store_page(folder_id=folder_id)
             if doc.status == "trashed":
                 self.pipeline.restore_document(doc.id, doc.version)
             page = WebPage(

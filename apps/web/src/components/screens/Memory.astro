@@ -1,0 +1,75 @@
+---
+import { icon } from '../../lib/ui/icons';
+---
+<section id="screen-memory" class="mem" hidden>
+  <div class="ml-content mem-content">
+    <header class="mem-head">
+      <div>
+        <h1 class="ds-text-large-title-em">Ký ức</h1>
+        <p class="ds-text-title-3 ds-fg-secondary">Ghi nhanh điều quan trọng, xem lại theo dòng thời gian.</p>
+      </div>
+      <button type="button" class="ml-pill-btn" id="mem-bank" aria-haspopup="menu">
+        <span id="mem-bank-label">Bank: default</span>
+        <Fragment set:html={icon('chevronDown', { size: 10 })} />
+      </button>
+    </header>
+
+    <form id="memory-form" class="ml-group mem-composer">
+      <label for="memory-input" class="ds-sr-only">Ghi chú mới</label>
+      <textarea id="memory-input" class="ds-textarea" rows="3" maxlength="50000" required placeholder="Ghi nhớ điều gì đó… ví dụ: đội vận hành thống nhất chuyển PostgreSQL sang cụm riêng vào tháng 12"></textarea>
+
+      <div id="memory-options-panel" class="mem-options" hidden>
+        <div class="ds-field">
+          <label class="ds-field__label" for="mem-opt-session">Phiên</label>
+          <input id="mem-opt-session" class="ds-input" value="default" placeholder="default" autocomplete="off" />
+        </div>
+        <div class="ds-field">
+          <label class="ds-field__label" for="mem-opt-tags">Nhãn (phân cách bằng dấu phẩy)</label>
+          <input id="mem-opt-tags" class="ds-input" placeholder="hạ tầng, quyết định" autocomplete="off" />
+        </div>
+        <div class="ds-field">
+          <label class="ds-field__label" for="mem-opt-role">Vai trò</label>
+          <select id="mem-opt-role" class="ds-input">
+            <option value="user" selected>Người dùng</option>
+            <option value="assistant">Trợ lý</option>
+            <option value="system">Hệ thống</option>
+          </select>
+        </div>
+        <div class="ds-field" id="mem-opt-strategy-wrap" hidden>
+          <label class="ds-field__label" for="mem-opt-strategy">Chiến lược (nhà phát triển)</label>
+          <select id="mem-opt-strategy" class="ds-input">
+            <option value="hybrid" selected>Hybrid</option>
+            <option value="vector">Vector</option>
+            <option value="graph">Graph</option>
+            <option value="zero_token">Zero-token</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="mem-actions">
+        <button type="button" class="ml-pill-btn" id="mem-session" aria-haspopup="menu">
+          <span id="mem-session-label">Phiên: default</span>
+          <Fragment set:html={icon('chevronDown', { size: 10 })} />
+        </button>
+        <button type="button" class="ml-pill-btn" id="btn-toggle-mem-opts" aria-expanded="false" aria-controls="memory-options-panel">
+          <span id="mem-tags-label">+ Nhãn</span>
+        </button>
+        <span class="ds-text-callout ds-fg-secondary mem-actions__hint">⌘↩ để lưu</span>
+        <button type="submit" class="ds-btn ds-btn--primary" id="btn-save-memory">Lưu ký ức</button>
+      </div>
+    </form>
+    <p id="mem-readonly" class="ds-alert" role="note" hidden>Bạn chỉ có quyền xem bank này.</p>
+
+    <div class="mem-filters">
+      <div class="ds-search mem-filters__search">
+        <Fragment set:html={icon('search', { size: 15, className: 'ds-search__icon' })} />
+        <label for="mem-filter-q" class="ds-sr-only">Lọc ký ức</label>
+        <input id="mem-filter-q" class="ds-input ds-search__input" type="search" placeholder="Lọc nhanh ký ức" autocomplete="off" />
+      </div>
+      <div id="mem-filter-pills" class="mem-filters__pills"></div>
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" id="btn-clear-mem-filters" hidden>Xoá bộ lọc</button>
+    </div>
+
+    <div id="memory-timeline" class="mem-timeline"></div>
+  </div>
+</section>

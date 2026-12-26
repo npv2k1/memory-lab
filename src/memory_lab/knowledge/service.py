@@ -24,6 +24,7 @@ from memory_lab.documents.enrichment.vi_tokenizer import (
     is_single_syllable_vi_noise,
 )
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.drive import access
 from memory_lab.knowledge.topics import build_topic_map
 from memory_lab.memory.service import MemoryBankNotFound, MemoryService
 from memory_lab.storage.filesystem.store import FileStore
@@ -42,19 +43,23 @@ class KnowledgeService:
 
     def _documents_map(self) -> dict[tuple[str, str], Document]:
         docs: dict[tuple[str, str], Document] = {}
+        excluded = access.current(self.store).excluded
         for raw in self.store.documents():
             doc = Document.model_validate(raw)
-            docs[(doc.id, doc.version)] = doc
+            if doc.id not in excluded:
+                docs[(doc.id, doc.version)] = doc
         return docs
 
     def _all_run_manifests(self) -> list[tuple[dict[str, Any], float]]:
-        """Every run except those of documents in the trash."""
+        """Every run except those of documents in the trash or hidden from the caller."""
         runs: list[tuple[dict[str, Any], float]] = []
         trashed = self.store.trashed()
+        hidden = access.current(self.store).hidden
         for path in sorted(self.store.root.glob("runs/*/manifest.json")):
             try:
                 manifest = self.store.get(str(path.relative_to(self.store.root)))
-                if (manifest.get("document_id"), manifest.get("version")) not in trashed:
+                key = (manifest.get("document_id"), manifest.get("version"))
+                if key not in trashed and key[0] not in hidden:
                     runs.append((manifest, path.stat().st_mtime))
             except Exception:
                 continue
@@ -82,17 +87,22 @@ class KnowledgeService:
         return [m for m, _mtime in self._all_run_manifests()]
 
     def run_manifest(self, run_id: str) -> dict[str, Any]:
-        """Not found when the document is in the trash."""
+        """Not found when the document is in the trash or hidden from the caller."""
         manifest = self.store.get(f"runs/{run_id}/manifest.json")
+        access.current(self.store).require_run(run_id)
         if (manifest.get("document_id"), manifest.get("version")) in self.store.trashed():
             raise FileNotFoundError(f"Document of this run is in the trash: {run_id}")
         return manifest
 
     def _active_run_ids(self) -> set[str]:
-        """Latest completed run ID per (document_id, version) so multi-run re-processing never duplicates stats."""
+        """Latest completed run ID per (document_id, version) so multi-run re-processing never duplicates stats.
+
+        Everything Knowledge reads comes from these runs, so documents it must not use are left out here.
+        """
         latest_completed: dict[tuple[str, str], tuple[str, float, str]] = {}
+        excluded = access.current(self.store).excluded
         for manifest, mtime in self._all_run_manifests():
-            if manifest.get("status") != "completed":
+            if manifest.get("status") != "completed" or manifest.get("document_id") in excluded:
                 continue
             doc_id = manifest.get("document_id")
             ver = manifest.get("version")
@@ -164,6 +174,8 @@ class KnowledgeService:
         """Bytes, documents and searchable chunks, in total and by bank, type and source.
 
         Trashed documents still take space, so every number of bytes and documents includes them.
+        The total bytes are those of the tenant, as the quota counts them; everything else covers
+        only documents the caller may see.
         """
         runs = self._latest_run_by_doc()
         rows = []
@@ -181,16 +193,22 @@ class KnowledgeService:
                 "chunks": sum(chunks for *_rest, chunks in selected),
             }
 
+        hidden = access.current(self.store).hidden
+        shown = [row for row in rows if row[0].id not in hidden]
+
         def by(field: str) -> list[dict[str, Any]]:
             groups: dict[str, list] = {}
-            for row in rows:
+            for row in shown:
                 groups.setdefault(getattr(row[0], field) or "unknown", []).append(row)
             return sorted(({field: name, **total(group)} for name, group in groups.items()), key=lambda g: -g["bytes"])
 
-        trash = total([row for row in rows if row[0].status == "trashed"])
+        def trashed(selected: list) -> list:
+            return [row for row in selected if row[0].status == "trashed"]
+
         return {
-            **total(rows),
-            "trash": {"bytes": trash["bytes"], "documents": trash["documents"]},
+            **total(shown),
+            "bytes": total(rows)["bytes"],
+            "trash": {"bytes": total(trashed(rows))["bytes"], "documents": total(trashed(shown))["documents"]},
             "banks": by("bank_id"),
             "types": by("mime_type"),
             "sources": by("source"),
@@ -199,11 +217,14 @@ class KnowledgeService:
     def documents_with_status(self, status: DocumentStatus = "active") -> list[dict[str, Any]]:
         """Return all stored documents enriched with their latest pipeline run status, size, and extension."""
         latest_runs = self._latest_run_by_doc()
+        hidden = access.current(self.store).hidden
         enriched: list[dict[str, Any]] = []
         for raw in self.store.documents(status):
             doc = Document.model_validate(raw)
+            if doc.id in hidden:
+                continue
             size_bytes, mtime = self.store.raw_info(doc)
-            ext = Path(doc.filename).suffix.lstrip(".").lower() or "txt"
+            ext = Path(doc.filename).suffix.lstrip(".").lower()
             run = latest_runs.get((doc.id, doc.version))
             latest_summary = None
             if run:
@@ -237,6 +258,7 @@ class KnowledgeService:
     def document_detail(self, identity: str, version: str) -> dict[str, Any]:
         """Build a clean human-readable document reading view (TOC, formatted chunks, top entities, main topics)."""
         doc = self.store.document(identity, version)
+        access.current(self.store).require_file(identity)
         if doc.status == "trashed":
             raise FileNotFoundError(f"Document is in the trash: {identity}")
         latest_runs = self._latest_run_by_doc()
@@ -345,7 +367,7 @@ class KnowledgeService:
         return {
             "document": {
                 **doc.model_dump(),
-                "extension": Path(doc.filename).suffix.lstrip(".").lower() or "txt",
+                "extension": Path(doc.filename).suffix.lstrip(".").lower(),
                 "size_bytes": self.store.raw_info(doc)[0],
                 "source_url": f"/documents/{doc.id}/versions/{doc.version}/source",
             },
@@ -719,8 +741,9 @@ class KnowledgeService:
         }
 
     def overview(self) -> dict[str, Any]:
-        docs = self.store.documents()
-        runs = self.run_manifests()
+        excluded = access.current(self.store).excluded
+        docs = [doc for doc in self.store.documents() if doc["id"] not in excluded]
+        runs = [run for run in self.run_manifests() if run.get("document_id") not in excluded]
         chunks = self._load_chunks(latest_only=True)
         records = self.memory.list_records(limit=500)
         nodes, edges = self._aggregate_graph_data(source="all", include_cooccurrence=True)

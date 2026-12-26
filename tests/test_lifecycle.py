@@ -170,13 +170,13 @@ def test_run_that_ends_during_the_trash_call_is_hidden(app, monkeypatch):
     doc = add(app, "Qdrant stores vectors.", process=False)
     config, save, threads = PipelineConfig(**CONFIG), app.pipeline.store.save_document, []
 
-    def slow_save(document):
+    def slow_save(document, **options):
         if document.status == "trashed":
             thread = threading.Thread(target=app.pipeline.process, args=(doc["id"], doc["version"], config))
             thread.start()
             threads.append(thread)
             thread.join(0.5)  # indexes its chunks, then waits for this call
-        return save(document)
+        return save(document, **options)
 
     monkeypatch.setattr(app.pipeline.store, "save_document", slow_save)
     app.delete(f"/documents/{doc['id']}")

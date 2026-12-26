@@ -28,7 +28,7 @@ docker compose -f docker-compose.prod.yml up -d --wait
 ```
 
 Mở giao diện SaaS tại **http://localhost:4321** · API docs tại `/api/docs`.
-Bạn có thể đổi **Embedding Provider** trực tiếp trong giao diện (**Tab Embedding Settings** — hỗ trợ preset 1-click cho Ollama `bge-m3` khuyên dùng cho tiếng Việt/Anh, `multilingual-e5-large`, `nomic-embed-text`, OpenAI, LM Studio hoặc custom endpoint) mà **không cần restart container**.
+Bạn có thể đổi **Embedding Provider** trực tiếp trong giao diện (trang **Cài đặt** — hỗ trợ preset 1-click cho Ollama `bge-m3` khuyên dùng cho tiếng Việt/Anh, `multilingual-e5-large`, `nomic-embed-text`, OpenAI, LM Studio hoặc custom endpoint) mà **không cần restart container**.
 
 ## Khởi chạy Local Build / Development
 
@@ -72,34 +72,37 @@ uv run --no-sync pytest
 
 ## Sử dụng
 
-1. **Tab 1 — Documents & Pipeline**:
-   - Upload PDF/DOCX/TXT/Markdown/HTML (có thể truyền `document_id` UUID để nhóm version).
-   - Chọn parser (`docling`/`text`), chunker (`fixed`/`hybrid`), `chunk_size`, `overlap`, bật/tắt `enrichment`, bấm `Process` (đồng bộ) hoặc `Process (Background)` để xem thanh tiến độ 5 bước theo thời gian thực.
-   - Xem `manifest`, `normalized`, `chunks`, `enriched`, xóa cache từng stage qua `Invalidate`, hoặc xóa tài liệu/run sạch cả Qdrant & BM25 bằng `Delete` / `Delete Run`.
-   - Tìm kiếm ở chế độ `dense`, `sparse` (BM25) hoặc `hybrid` (RRF) tự động chống trùng giữa nhiều run, lọc theo `document_id` / `pipeline_run_id`, xem `score_breakdown` và tải nguồn gốc.
-2. **Tab 2 — Knowledge Explorer**:
-   - Tìm kiếm hợp nhất (Human Search), bản đồ 2D **Embedding Atlas** (KDE contours, auto-clusters, brush & cross-filtering), **Đồ thị tri thức** tương tác và **Bảng dữ liệu**.
-3. **Tab 3 — Memory Playground**:
-   - Lưu interaction trace theo các chiến lược `hybrid`, `zero_token`, `graph`, `vector`.
-   - Tìm kiếm memory theo strategy, `session_id`, `temporal_bucket` (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`).
-   - Xem & xóa records, kiểm tra **Temporal Hierarchy** (`year → month → day → session`) và **Knowledge Graph**.
-4. **Tab 4 — Experimentation & Comparison**:
-   - Tạo benchmark dataset (tự động tính `dataset_hash` cố định).
-   - Chạy đánh giá trên `documents` (`dense`/`sparse`/`hybrid`) hoặc `memory` (`zero_token`/`graph`/`vector`/`hybrid`) để đo `Recall@K`, `MRR`, `nDCG@K` (chuẩn hóa trong `[0, 1]`) và độ trễ.
-   - So sánh nhiều báo cáo song song với delta so với baseline.
-5. **Tab 5 — Embedding Settings**:
-   - Chọn preset 1-click (Ollama `bge-m3`, `multilingual-e5-large`, `nomic-embed-text`, OpenAI `text-embedding-3-small/large`, LM Studio, Custom), kiểm tra kết nối trực tiếp (`Test Connection` đo chiều vector & độ trễ) và lưu áp dụng ngay không cần restart (`Save & Apply`).
+Luồng chính: **Tệp → Chỉ mục & metadata → Tri thức → Hỏi có trích dẫn**.
+
+- **Hỏi**: một ô tìm cho tài liệu và ký ức; lọc theo thời gian, bank, nhãn, loại tệp hoặc từng tệp; bấm kết quả để đọc đoạn trích và mở tệp nguồn.
+- **Tệp**: kho file của nhóm, nhận mọi loại tệp. Thư mục, tải lên (kéo thả được cả thư mục), phiên bản, chia sẻ; xem trước PDF, ảnh, video, âm thanh, văn bản, mã nguồn, bảng tính, tệp nén; giải nén zip; chép lời âm thanh và video.
+- **Chỉ mục & metadata**: trạng thái xử lý của từng tệp, bật/tắt nguồn theo không gian, nạp trang web. Mở một tài liệu để xem mục lục, đoạn, chủ đề, thực thể và xử lý lại.
+- **Tri thức**: bản đồ chủ đề, đồ thị quanh một thực thể, bảng thực thể kèm câu trích dẫn.
+- **Ký ức**: ghi nhanh một ký ức, xem theo dòng thời gian, lọc theo phiên, nhãn, thực thể và bank.
+- **Thùng rác**: khôi phục hoặc xoá hẳn.
+- **Cài đặt**: kết nối API, embedding (preset Ollama `bge-m3`, `multilingual-e5-large`, `nomic-embed-text`, OpenAI, LM Studio hoặc tự nhập; **Kiểm tra kết nối** rồi **Lưu và áp dụng**, không cần restart), chiến lược tìm kiếm, ký ức, xử lý tài liệu và kho tệp gốc.
+- **Chế độ nhà phát triển** (bật trong Cài đặt): Pipeline Inspector (artifact từng stage, `Invalidate`), Embedding Atlas, Thử nghiệm & Eval (`Recall@K`, `MRR`, `nDCG@K`, so sánh báo cáo), Action Log.
+
+## Tệp (Drive)
+
+Mô hình, API và cấu trúc dữ liệu đầy đủ: [docs/drive.md](docs/drive.md).
+
+- Lưu được mọi loại tệp tới `MAX_UPLOAD_BYTES` (512 MB; `apps/web/nginx.conf` đặt `client_max_body_size` theo số này, đổi thì sửa cả hai).
+- Đọc vào tìm kiếm: PDF, DOCX, Markdown, text, HTML và mã nguồn, không quá `MAX_INDEX_BYTES` (50 MB). Tệp khác là **Chỉ lưu trữ**: vẫn có phiên bản, chia sẻ, xem trước.
+- `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY`: API chép lời kiểu OpenAI (`POST /audio/transcriptions`); để trống thì tắt.
+- Quyền: tệp thừa hưởng từ thư mục rồi không gian, không nơi nào đặt thì mọi người trong tenant được sửa. Chủ sở hữu tệp và `admin` luôn sửa được, `viewer` chỉ xem. Không có quyền xem thì API trả `404` và tệp vắng khỏi tìm kiếm, đoạn trích, Tri thức và MCP; có quyền xem mà sửa thì `403`.
+- `AUTH_MODE=disabled`: mọi người đều là admin, quyền được lưu nhưng **chưa có tác dụng**.
 
 ## API chính
 
 ### Documents, Pipeline & Retrieval (Phase 1, 3, 4)
 
-- `POST /documents` multipart `file` (PDF, DOCX, MD, TXT, HTML, mã nguồn py/js/jsx/ts/tsx/go/rs/java); optional `document_id` UUID, `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên. Vượt hạn mức của tenant (`max_documents` tính theo tài liệu, không theo version; `max_storage_bytes` mặc định 10 GB) thì trả `429`; nạp trang web cũng tính vào hạn mức này.
+- `POST /documents` multipart `file` (mọi loại tệp, quá `MAX_UPLOAD_BYTES` trả `413`); optional `document_id` UUID (nhóm version), `folder_id` (không gian lấy theo thư mục), `bank_id` (hoặc header `X-Memory-Bank`, mặc định `default`), `tags=a&tags=b`. Tải lại đúng nội dung đã có thì trả về tài liệu cũ, tags giữ nguyên. Vượt hạn mức của tenant (`max_documents` tính theo tài liệu, không theo version; `max_storage_bytes` mặc định 10 GB) thì trả `429`; nạp trang web cũng tính vào hạn mức này.
 - `GET /documents` danh sách các document version; `?status=trashed` xem thùng rác.
 - `DELETE /documents/{id}?version=...` chuyển tài liệu (hoặc 1 version) vào thùng rác: ẩn khỏi tìm kiếm và danh sách, tự xoá hẳn sau `DOCUMENT_TRASH_DAYS` ngày (mặc định 30). `?purge=true` xoá hẳn ngay cùng các run, Qdrant, BM25 và file gốc. Tài liệu trong thùng rác vẫn tính vào hạn mức.
 - `POST /documents/{id}/restore?version=...` lấy lại từ thùng rác. Tải lên lại đúng file đó cũng khôi phục. Trang web bạn bỏ vào thùng rác thì nguồn web không tải lại chừng nào nó còn ở đó; muốn bỏ hẳn thì xoá nguồn.
 - `GET /storage/usage` dung lượng, số tài liệu và số đoạn của tenant, chia theo bank, loại tệp và nguồn.
-- `GET /documents/{id}/versions/{version}/source` mở file gốc: PDF và văn bản xem ngay trong trình duyệt (`#page=N` nhảy tới trang), HTML và loại khác thì tải xuống; `?download=true` luôn tải xuống; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
+- `GET /documents/{id}/versions/{version}/source` mở file gốc, hỗ trợ `Range`: PDF (`#page=N` nhảy tới trang), văn bản, ảnh bitmap, video và âm thanh xem ngay trong trình duyệt; HTML, SVG và loại khác thì tải xuống; `?download=true` luôn tải xuống; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
 - `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","size_unit":"tokens|chars","chunk_size":512,"overlap":64,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; gửi `chunk_size` hoặc `overlap` mà không có `size_unit` thì tính theo ký tự như trước; đoạn không đổi so với lần xử lý gần nhất của tài liệu thì dùng lại vector (`reused_vectors` trong manifest); hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `POST /sources/web` JSON `{"url","max_depth":0,"max_pages":20,"refresh_interval_hours":null,"bank_id","tags"}` nạp một trang web, trả `202 {source, job}`; tải trang chạy trong worker. Gửi lại cùng URL và bank thì cập nhật tuỳ chọn và tải lại.
 - `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
@@ -109,7 +112,7 @@ uv run --no-sync pytest
 
 ### Cài đặt bật/tắt chiến lược
 
-UI: **Cài đặt → Tìm kiếm, ký ức & xử lý tài liệu**. API:
+UI: **Cài đặt**, các nhóm Tìm kiếm, Ký ức và Chỉ mục & metadata. API:
 
 - `GET /settings/features` giá trị đang dùng, mặc định từ `.env`, và các mục đã ghi đè.
 - `PUT /settings/features` chỉ đổi các trường được gửi, có hiệu lực ngay, lưu ở `{DATA_DIR}/settings/features.json` theo từng tenant.
@@ -147,7 +150,7 @@ File gốc, metadata và kết quả xử lý (manifest, parsed, chunks) lưu v�
 3. Đưa tài liệu cũ trên ổ đĩa lên S3: `docker compose --env-file .env.prod -f docker-compose.prod.yml exec api memory-lab migrate-blobs`. Chạy lại nhiều lần vẫn an toàn. Thêm `--delete-local` để xoá bản trên ổ đĩa sau khi đã tải lên.
 4. Mất danh mục tài liệu trên ổ đĩa: `memory-lab reindex-catalog` dựng lại từ S3, sau đó xử lý lại tài liệu để tìm kiếm được.
 
-`BLOB_BACKEND=auto` dùng S3 khi đủ 4 biến ở bước 1; `local` hoặc `s3` để ép. Link có chữ ký dùng `S3_PUBLIC_ENDPOINT_URL` nếu trình duyệt không truy cập được endpoint nội bộ. S3 lỗi thì `/ready` báo `degraded` và upload trả `503`. Xoá tài liệu là xoá hẳn, chưa có thùng rác.
+`BLOB_BACKEND=auto` dùng S3 khi đủ 4 biến ở bước 1; `local` hoặc `s3` để ép. Link có chữ ký dùng `S3_PUBLIC_ENDPOINT_URL` nếu trình duyệt không truy cập được endpoint nội bộ. S3 lỗi thì `/ready` báo `degraded` và upload trả `503`.
 
 
 #### Nạp trang web
@@ -225,8 +228,9 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 
 | Module | Trách nhiệm |
 |---|---|
-| `apps/api` | HTTP adapter, MCP HTTP endpoint và dependency composition |
-| `apps/web` | Documents/Pipeline inspector, Memory Playground, Experimentation & Comparison UI |
+| `apps/api` | HTTP adapter, MCP HTTP endpoint và dependency composition; `drive.py`, `drive_access.py`, `drive_content.py` là các endpoint của Tệp |
+| `apps/web` | Web Astro + TypeScript: Hỏi, Tệp, Chỉ mục & metadata, Tri thức, Ký ức, Thùng rác, Cài đặt, công cụ nhà phát triển ([README](apps/web/README.md)) |
+| `drive` | Thư mục, quyền truy cập (`access.py`), phiên bản, hoạt động, xem trước, diff, giải nén zip, chép lời |
 | `core` | Models, protocols, environment settings |
 | `documents/ingestion` | Nhận bytes, kiểm tra dữ liệu đầu vào và gọi raw storage |
 | `documents/web` | Tải trang web an toàn (chặn mạng nội bộ, robots, giới hạn tốc độ), trích nội dung chính, đi theo liên kết và cập nhật |

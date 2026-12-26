@@ -1,0 +1,273 @@
+/* Styles of the drive screen only, and of the share dialog it owns. */
+
+#screen-drive { flex: 1; display: flex; flex-direction: column; }
+.ml-drive { flex: 1; display: flex; align-items: flex-start; min-width: 0; }
+.ml-drive__main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+
+/* ---------- Top bar ---------- */
+.ml-drive__bar { position: sticky; inset-block-start: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 40px; }
+.ml-drive__space { font: var(--font-body-emphasized); max-width: 260px; }
+.ml-drive__space-mark {
+  flex: none; width: 18px; height: 18px; border-radius: var(--radius-xsmall);
+  background-color: var(--systemIndigo); color: var(--systemPrimary-onDark);
+  display: grid; place-items: center; font: var(--font-caption-2-emphasized);
+}
+.ml-drive__space svg { flex: none; }
+.ml-drive__search { flex: 1 1 180px; width: auto; max-width: 420px; }
+.ml-drive__actions { margin-inline-start: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ml-drive__members .ds-avatar + .ds-avatar { margin-inline-start: -6px; }
+
+.ml-drive__crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; font: var(--font-body-medium); }
+.ml-drive__crumbs svg { flex: none; color: var(--systemTertiary); }
+.ml-drive__crumb { max-width: 200px; min-width: 0; }
+.ml-drive__titles .ml-drive__crumb[aria-current] { color: var(--systemSecondary); }
+.ml-drive__bar .ml-drive__crumb[aria-current] { font: var(--font-body-emphasized); }
+
+/* ---------- Title, filters ---------- */
+.ml-content.ml-drive__content { max-width: 1120px; gap: 22px; }
+.ml-drive__head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.ml-drive__titles { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1 1 460px; }
+.ml-drive__titles h1, .ml-drive__titles p { margin: 0; }
+.ml-drive__view { display: flex; align-items: center; gap: 8px; }
+.ml-drive__source { display: flex; align-items: center; gap: 8px; }
+/* In the title row the switch sits above the two controls, so the subtitle keeps one line. */
+#drive-head-view { display: grid; grid-template-columns: auto auto; justify-content: end; row-gap: 8px; margin-inline-start: auto; }
+#drive-head-view > #drive-view-controls { display: contents; }
+#drive-head-view .ml-drive__source { grid-column: 1 / -1; justify-self: end; }
+#drive-alert:empty { display: none; }
+#screen-drive.no-listing #drive-filters, #screen-drive.no-listing #drive-view-controls, #screen-drive.no-listing #drive-view-slot { display: none; }
+.ml-drive__toolrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.ml-drive__filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.ml-drive__state.is-on { background-color: var(--keyColor); color: var(--systemPrimary-onDark); }
+
+.ml-drive__body { display: flex; flex-direction: column; gap: 22px; }
+.ml-drive__section { display: flex; flex-direction: column; gap: 8px; }
+.ml-drive__section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.ml-drive__stack { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ml-drive__content-search { align-self: flex-start; overflow-wrap: anywhere; }
+
+/* The row and card menus show on hover and keyboard focus; touch and phones get them always (below). */
+.ml-drive__more { opacity: 0; transition: opacity 150ms ease-out; }
+.ml-drive__more:focus-visible, .ml-drive__more[aria-expanded="true"] { opacity: 1; }
+
+/* ---------- Folder cards ---------- */
+.ml-drive__folders { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.ml-drive__folder { position: relative; }
+.ml-drive__folder > a.ml-row { border: none; height: 100%; padding: 12px 38px 12px 14px; }
+.ml-drive__folder-icon { flex: none; color: var(--systemBlue); opacity: 0.85; }
+.ml-drive__folder-icon.is-off { color: var(--systemGray); }
+.ml-drive__folder .ml-drive__more { position: absolute; inset-inline-end: 6px; inset-block-start: calc(50% - 14px); }
+.ml-drive__folder:hover .ml-drive__more { opacity: 1; }
+
+/* ---------- Table ---------- */
+.ml-drive__tablewrap { container-type: inline-size; }
+.ml-drive__table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; text-align: start; font: var(--font-body); }
+.ml-drive__table th, .ml-drive__table td { padding: 10px 16px; text-align: start; font-weight: 400; vertical-align: middle; border-block-end: var(--keyline-border-style); }
+.ml-drive__table tbody tr:last-child > * { border-block-end: none; }
+.ml-drive__table thead th { background-color: var(--systemQuinary); font: var(--font-subhead-emphasized); color: var(--systemSecondary); }
+.ml-drive__table tbody tr:hover { background-color: var(--systemQuinary); }
+.ml-drive__table tbody tr.is-selected { background-color: rgba(var(--keyColor-rgb), 0.08); }
+.ml-drive__table tr:hover .ml-drive__more, .ml-drive__table tr.is-selected .ml-drive__more { opacity: 1; }
+.ml-drive__table .ml-drive__c-owner { width: 16%; }
+.ml-drive__table .ml-drive__c-date { width: 14.5%; }
+.ml-drive__table .ml-drive__c-size { width: 11%; text-align: end; font-variant-numeric: tabular-nums; }
+.ml-drive__table .ml-drive__c-state { width: 17.5%; }
+.ml-drive__table .ml-drive__c-more { width: 44px; padding: 0 8px 0 0; }
+.ml-drive__c-owner > span { display: block; }
+.ml-drive__c-state .ds-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: middle; }
+.ml-drive__sort { font: inherit; color: inherit; white-space: nowrap; }
+.ml-drive__name { display: flex; align-items: center; gap: 10px; min-width: 0; color: inherit; }
+.ml-drive__name:hover { text-decoration: none; }
+.ml-drive__name:hover .ds-text-body-em { color: var(--keyColor); }
+.ml-drive__busy { display: flex; align-items: center; gap: 6px; }
+.ml-drive__sub { display: none; }
+.ml-drive__busy .ds-spinner { flex: none; }
+
+.ml-drive__table td.ml-drive__c-date { white-space: nowrap; }
+@container (max-width: 780px) {
+  .ml-drive__table .ml-drive__c-owner { display: none; }
+  .ml-drive__table .ml-drive__c-date { width: 20%; }
+  .ml-drive__table .ml-drive__c-state { width: 23%; }
+}
+@container (max-width: 640px) {
+  .ml-drive__table .ml-drive__c-date { display: none; }
+  .ml-drive__table .ml-drive__c-size { width: 16%; }
+  .ml-drive__table .ml-drive__c-state { width: 30%; }
+}
+/* Phones: the search state moves under the name, so the name keeps the width. */
+@container (max-width: 480px) {
+  .ml-drive__table .ml-drive__c-size, .ml-drive__table .ml-drive__c-state { display: none; }
+  .ml-drive__table th, .ml-drive__table td { padding-inline: 12px; }
+  .ml-drive__sub { display: flex; margin-block-start: 3px; }
+}
+
+/* ---------- Grid and drawn thumbnails ---------- */
+#screen-drive[data-view="grid"] #drive-head,
+#screen-drive[data-view="grid"] #drive-pipeline,
+#screen-drive[data-view="grid"] #drive-members,
+#screen-drive[data-view="grid"].in-folder .ml-drive__space,
+#screen-drive[data-view="grid"]:not(.in-folder) #drive-bar-crumbs,
+#screen-drive[data-view="list"] #drive-bar-crumbs { display: none; }
+#screen-drive[data-view="grid"] .ml-drive__bar { padding-inline: 32px; }
+#screen-drive[data-view="grid"] .ml-content { max-width: none; padding: 24px 32px 40px; }
+
+.ml-drive__grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(172px, 45%), 1fr)); gap: 22px 18px; align-content: start; }
+.ml-drive__tile { position: relative; min-width: 0; }
+.ml-drive__tile > a { display: flex; flex-direction: column; gap: 8px; padding: 6px; border-radius: var(--radius-large); color: inherit; }
+.ml-drive__tile > a:hover { text-decoration: none; }
+.ml-drive__tile > a > .ds-truncate { padding-inline: 2px; }
+.ml-drive__tile > a > .ds-text-callout { margin-block-start: -4px; }
+.ml-drive__tile.is-selected > a { background-color: rgba(var(--keyColor-rgb), 0.1); box-shadow: inset 0 0 0 1.5px var(--keyColor); }
+.ml-drive__tile .ml-drive__more { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; background-color: var(--material-thick); }
+.ml-drive__tile:hover .ml-drive__more, .ml-drive__tile.is-selected .ml-drive__more { opacity: 1; }
+.ml-thumb .ml-thumb__badge { z-index: 1; }
+.ml-thumb__image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ml-thumb:has(.ml-thumb__image) .ml-thumb__badge { background-color: var(--pageBG); }
+
+.ml-art { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.ml-art-flow { gap: 10px; }
+.ml-art-flow span { width: 34px; height: 22px; border-radius: 5px; background-color: var(--systemTeal); }
+.ml-art-flow span ~ span { background-color: var(--systemIndigo); }
+.ml-art-flow i { width: 16px; height: 1.5px; background-color: var(--systemSecondary); }
+.ml-art-flow b { width: 22px; height: 22px; border-radius: var(--radius-pill); background-color: var(--systemOrange); }
+.ml-art-video { background-color: var(--systemGray); }
+.ml-art-video span { width: 40px; height: 40px; border-radius: var(--radius-pill); background-color: var(--systemGray5); color: var(--systemPrimary); display: grid; place-items: center; }
+.ml-art-audio { gap: 3px; color: var(--systemPink); }
+.ml-art-audio span { width: 3px; height: 14px; border-radius: 2px; background-color: currentColor; }
+.ml-art-audio span:nth-child(2) { height: 28px; }
+.ml-art-audio span:nth-child(3) { height: 40px; }
+.ml-art-audio span:nth-child(4) { height: 22px; }
+.ml-art-audio span:nth-child(5) { height: 34px; }
+.ml-art-audio span:nth-child(6) { height: 18px; }
+.ml-art-audio span:nth-child(7) { height: 30px; }
+.ml-art-audio span:nth-child(8) { height: 12px; }
+.ml-art-audio span:nth-child(9) { height: 24px; }
+.ml-art-zip span { width: 54px; height: 64px; border-radius: 8px; background-color: var(--systemBrown); display: flex; justify-content: center; padding-block-start: 6px; }
+.ml-art-zip i { width: 8px; height: 30px; background-image: repeating-linear-gradient(to bottom, var(--pageBG) 0 4px, transparent 4px 8px); }
+.ml-thumb__page.ml-art-code { width: 70%; gap: 4px; }
+.ml-art-code span:nth-child(1) { width: 40%; background-color: var(--systemPurple); }
+.ml-art-code span:nth-child(2) { width: 70%; margin-inline-start: 10%; }
+.ml-art-code span:nth-child(3) { width: 55%; margin-inline-start: 10%; background-color: var(--systemBlue); }
+.ml-art-code span:nth-child(4) { width: 60%; margin-inline-start: 20%; }
+.ml-art-code span:nth-child(5) { width: 35%; margin-inline-start: 10%; background-color: var(--systemGreen); }
+.ml-thumb__page.ml-art-sheet { width: 74%; padding: 8px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; align-content: start; }
+.ml-art-sheet span:nth-child(-n + 3) { height: 5px; background-color: var(--systemGreen); }
+.ml-art-sheet span:nth-child(n + 4) { margin-block-start: 12px; }
+
+/* ---------- Info panel ---------- */
+.ml-drive__panel {
+  position: sticky; inset-block-start: 0; flex: 0 0 340px; height: 100vh; height: 100dvh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 16px; padding: 20px;
+  background-color: var(--pageBG); border-inline-start: var(--keyline-border-style);
+}
+.ml-drive__panel > * { flex: none; }
+.ml-drive__panel-close { position: absolute; inset-block-start: 28px; inset-inline-end: 28px; z-index: 2; }
+.ml-drive__panel .ml-thumb { aspect-ratio: 4 / 3.2; }
+.ml-drive__panel-name { margin: 0; overflow-wrap: anywhere; }
+.ml-drive__panel-actions { display: flex; gap: 8px; }
+.ml-drive__facts { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; }
+.ml-drive__facts dd { margin: 0; overflow-wrap: anywhere; }
+.ml-drive__access { gap: 8px; }
+.ml-drive__access .ml-section-label { padding: 0; }
+.ml-drive__who { display: flex; align-items: center; gap: 8px; }
+.ml-drive__who .ds-truncate { flex: 1; min-width: 0; }
+@media (max-width: 1099.98px) {
+  .ml-drive__panel { position: fixed; inset: 0 0 0 auto; z-index: 30; width: min(340px, 100vw); box-shadow: 0 0 40px var(--shadow-dialog-color); }
+}
+
+/* ---------- Usage, empty, loading ---------- */
+.ml-drive__usage { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding-inline: 4px; }
+.ml-drive__usage .ds-progress { width: 160px; }
+.ml-drive__quota { display: flex; flex-direction: column; gap: 14px; padding: 20px; }
+.ml-drive__quota-numbers { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+.ml-drive__quota-bar .ds-progress { display: block; }
+.ml-drive__quota-bar .ds-progress__bar { background-color: var(--systemOrange); }
+.ml-drive__quota-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.ds-upload__zone.ml-drive__empty, .ds-upload__zone.ml-drive__empty:hover {
+  min-height: 300px; gap: 10px; cursor: default;
+  background-color: var(--pageBG); border-color: var(--labelDivider);
+}
+.ml-drive__empty .ds-text-callout { max-width: 380px; }
+.ml-drive__empty-title { max-width: 100%; overflow-wrap: anywhere; }
+.ml-drive__empty-icon { width: 52px; height: 52px; border-radius: var(--radius-large); background-color: rgba(var(--keyColor-rgb), 0.1); color: var(--keyColor); display: grid; place-items: center; }
+.ml-drive__empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+.ml-drive__skeleton { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 18px; }
+.ml-drive__skeleton > div { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ml-drive__skeleton .ds-skeleton--rect { aspect-ratio: 4 / 3; block-size: auto; }
+
+/* ---------- Drag and drop, upload progress ---------- */
+.ml-drive__drop { position: fixed; inset: 12px; z-index: 40; pointer-events: none; display: grid; place-items: center; border: 2px dashed var(--keyColor); border-radius: var(--radius-large); background-color: rgba(var(--keyColor-rgb), 0.08); }
+.ml-drive__drop span { max-width: 90%; overflow-wrap: anywhere; padding: 10px 18px; border-radius: var(--radius-large); background-color: var(--pageBG); box-shadow: var(--shadow-medium); }
+
+.ml-uploads {
+  position: fixed; inset-inline-end: 28px; inset-block-end: 28px; z-index: 30;
+  width: min(340px, calc(100vw - 32px)); max-height: min(440px, 70vh);
+  display: flex; flex-direction: column;
+  color: var(--systemPrimary); font: var(--font-body); box-shadow: var(--shadow-medium);
+}
+.ml-uploads__head { padding-block: 10px; border-block-end: var(--keyline-border-style); }
+.ml-uploads__head [role="status"] { flex: 1; }
+.ml-uploads__list { list-style: none; margin: 0; padding: 0; overflow-y: auto; }
+.ml-uploads__row { flex-direction: column; align-items: stretch; gap: 6px; }
+.ml-uploads__line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ml-uploads__line > .ds-truncate { min-width: 0; }
+.ml-uploads__state { flex: none; display: flex; align-items: center; gap: 6px; }
+.ml-uploads__row .ds-progress__bar { display: block; }
+/* Toasts sit in the same corner: move them up while the panel is open. */
+body:has(#drive-uploads:not([hidden])) .ds-toast-region[popover] { inset: 20px 20px auto auto; }
+
+/* ---------- Move dialog ---------- */
+.ml-drive__tree { border: none; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ml-drive__pick { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 10px; padding-inline-start: calc(10px + var(--depth, 0) * 18px); border-radius: var(--radius-small); cursor: pointer; }
+.ml-drive__pick input { flex: none; margin: 0; accent-color: var(--keyColor); }
+.ml-drive__pick svg { flex: none; color: var(--systemBlue); }
+.ml-drive__pick:hover { background-color: var(--systemQuinary); }
+.ml-drive__pick:has(input:checked) { background-color: rgba(var(--keyColor-rgb), 0.1); }
+.ml-drive__pick:has(input:disabled) { color: var(--systemTertiary); cursor: default; }
+
+/* ---------- Share dialog ---------- */
+dialog#share-dialog[open] { inline-size: min(540px, calc(100vw - 32px)); }
+#share-dialog .ds-dialog__header { border-block-end: none; padding-block-end: 0; }
+#share-dialog .ds-dialog__title { overflow-wrap: anywhere; }
+.ml-share { display: flex; flex-direction: column; gap: 16px; }
+.ml-share__invite { display: flex; gap: 8px; }
+.ml-share__invite .ds-input { flex: 1; min-width: 0; }
+.ml-share__section { display: flex; flex-direction: column; gap: 6px; }
+.ml-share__section .ml-section-label { padding: 0; }
+.ml-share__source { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.ml-share__list { list-style: none; margin: 0; padding: 0; box-shadow: none; flex: none; }
+.ml-share__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ml-share__select { flex: none; width: 150px; }
+@media (max-width: 479.98px) {
+  .ml-share__list .ml-row { flex-wrap: wrap; }
+  .ml-share__select { width: 140px; }
+}
+
+/* ---------- Small screens ---------- */
+@media (max-width: 719.98px) {
+  .ml-drive__bar, #screen-drive[data-view="grid"] .ml-drive__bar { position: static; padding: 12px var(--bodyGutter); }
+  .ml-drive__search { flex-basis: 100%; max-width: none; order: 1; }
+  .ml-drive__actions { margin-inline-start: 0; }
+  #screen-drive[data-view="grid"] .ml-content { padding: 20px var(--bodyGutter) 32px; }
+  .ml-drive__skeleton { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ml-drive__skeleton > div:nth-child(3) { display: none; }
+  .ml-uploads { inset-inline-end: 16px; inset-block-end: 16px; }
+  .ml-share__text .ds-truncate { white-space: normal; overflow-wrap: anywhere; }
+  .ml-art-flow { gap: 6px; }
+  .ml-art-flow span { width: 26px; height: 18px; }
+  .ml-art-flow i { width: 10px; }
+  .ml-art-flow b { width: 18px; height: 18px; }
+}
+
+/* ---------- Menus without hover: always there, big enough for a finger ----------
+   Last in the file: it overrides the sizes and places set above. */
+@media (hover: none), (max-width: 719.98px) {
+  .ml-drive__more { opacity: 1; }
+  .ds-btn.ml-drive__more { inline-size: 40px; block-size: 40px; }
+  .ml-drive__table .ml-drive__c-more { width: 46px; padding: 0 4px 0 0; }
+  .ml-drive__folder > a.ml-row { padding-inline-end: 50px; }
+  .ml-drive__folder .ml-drive__more { inset-inline-end: 4px; inset-block-start: calc(50% - 20px); }
+  .ml-drive__tile .ml-drive__more { inset-block-start: 8px; inset-inline-end: 8px; }
+}

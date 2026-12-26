@@ -1,0 +1,15 @@
+/* Action log: filters and a dense table that scrolls sideways on narrow screens. */
+.ml-dev__check { display: flex; align-items: center; gap: 6px; font: var(--font-callout); }
+.ml-dev__filter { inline-size: 170px; }
+.ml-dev__query { inline-size: auto; flex: 0 1 240px; min-inline-size: 160px; }
+.ml-dev__scroll { overflow-x: auto; }
+.ml-dev__table { width: 100%; min-width: 860px; border-collapse: collapse; text-align: start; }
+.ml-dev__table th, .ml-dev__table td { padding: 8px 12px; border-bottom: var(--keyline-border-style); text-align: start; vertical-align: top; }
+.ml-dev__table tbody tr:last-child > td { border-bottom: none; }
+.ml-dev__table th { font: var(--font-subhead-emphasized); color: var(--systemSecondary); text-transform: uppercase; letter-spacing: 0.04em; background-color: var(--systemQuinary); white-space: nowrap; }
+.ml-dev__table .is-num { text-align: end; font-variant-numeric: tabular-nums; }
+.ml-dev__table tr.is-error > td { background-color: color-mix(in srgb, var(--systemRed) 7%, transparent); }
+.ml-dev__table .ds-empty { border: none; }
+.ml-dev__nowrap { white-space: nowrap; }
+.ml-dev__detail { min-width: 240px; max-width: 420px; overflow-wrap: anywhere; }
+.ml-dev__detail pre { max-height: 280px; }

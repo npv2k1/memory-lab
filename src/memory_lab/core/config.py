@@ -55,7 +55,12 @@ class Settings(BaseSettings):
     decisions_min_confidence: float = 0.6
     admission_threshold: float = 0.6
     cors_origins: list[str] = ["http://localhost:4321"]
-    max_upload_bytes: int = 50 * 1024 * 1024
+    max_upload_bytes: int = 512 * 1024 * 1024  # largest file that can be stored
+    max_index_bytes: int = 50 * 1024 * 1024  # larger files are stored but never processed
+    # OpenAI-like speech to text (POST {base}/audio/transcriptions); off without a URL and a model.
+    transcribe_base_url: str = ""
+    transcribe_model: str = ""
+    transcribe_api_key: str = ""
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"

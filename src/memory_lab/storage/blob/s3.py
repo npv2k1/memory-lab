@@ -22,6 +22,7 @@ from memory_lab.observability import action_log
 ALGORITHM = "AWS4-HMAC-SHA256"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 PART_SIZE = 16 * 1024 * 1024  # files above this use multipart; R2 needs equal-sized parts
+STREAM_BYTES = 1024 * 1024
 
 
 class BlobStoreError(RuntimeError):
@@ -102,6 +103,7 @@ class S3BlobStore:
         content_type: str | None = None,
         missing_ok: bool = False,
         timeout: float | None = None,
+        stream: bool = False,
     ) -> httpx.Response:
         now = datetime.now(UTC)
         url = self._object_url(self.endpoint_url, key)
@@ -128,7 +130,10 @@ class S3BlobStore:
         with action_log.span("blob", action, bucket=self.bucket, key=key, bytes=len(data)) as span:
             try:
                 kwargs = {} if timeout is None else {"timeout": timeout}
-                response = self._client.request(method, url, content=data or None, headers=headers, **kwargs)
+                request = self._client.build_request(method, url, content=data or None, headers=headers, **kwargs)
+                response = self._client.send(request, stream=stream)
+                if stream and not response.is_success:
+                    response.read()  # the error code is in the body; reading also releases the connection
             except httpx.HTTPError as exc:
                 raise BlobStoreError(f"{action}: {type(exc).__name__}") from exc
             span["http_status"] = response.status_code
@@ -186,6 +191,17 @@ class S3BlobStore:
             raise FileNotFoundError(f"Object not found: {key}")
         return response.content
 
+    def stream(self, key: str) -> Iterator[bytes]:
+        response = self._request("GET", key, missing_ok=True, stream=True)
+        try:
+            if response.status_code == 404:
+                raise FileNotFoundError(f"Object not found: {key}")
+            yield from response.iter_bytes(STREAM_BYTES)
+        except httpx.HTTPError as exc:  # the connection dropped halfway
+            raise BlobStoreError(f"s3 GET: {type(exc).__name__}") from exc
+        finally:
+            response.close()
+
     def head(self, key: str) -> int | None:
         response = self._request("HEAD", key, missing_ok=True)
         return None if response.status_code == 404 else int(response.headers.get("content-length", 0))
@@ -210,7 +226,9 @@ class S3BlobStore:
                 return
             params["continuation-token"] = token
 
-    def presign_get(self, key: str, ttl: int, filename: str | None = None, *, inline: bool = False) -> str:
+    def presign_get(
+        self, key: str, ttl: int, filename: str | None = None, *, inline: bool = False, content_type: str = ""
+    ) -> str:
         now = datetime.now(UTC)
         url = self._object_url(self.public_endpoint_url, key)
         params = {
@@ -223,6 +241,8 @@ class S3BlobStore:
         if filename:
             kind = "inline" if inline else "attachment"
             params["response-content-disposition"] = f"{kind}; filename*=UTF-8''{quote(filename, safe='')}"
+        if content_type:  # equal files share one object, whose stored type is that of the first upload
+            params["response-content-type"] = content_type
         query = _query_string(params)
         canonical = "\n".join(
             ["GET", url.raw_path.decode(), query, f"host:{url.netloc.decode()}", "", "host", "UNSIGNED-PAYLOAD"]

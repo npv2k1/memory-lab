@@ -38,14 +38,16 @@ class QdrantIndex:
     def name(self, namespace: str) -> str:
         return f"{self.collection}_{namespace}"
 
-    def _build_filter(self, filters: dict[str, str] | None) -> models.Filter | None:
+    def _build_filter(self, filters: dict[str, str | list[str]] | None) -> models.Filter | None:
+        """A list matches any of its values; callers never pass an empty one, which would widen the filter."""
         if not filters:
             return None
         conditions: list[models.Condition] = []
         for field, value in filters.items():
             if not value:
                 continue
-            match = models.FieldCondition(key=field, match=models.MatchValue(value=value))
+            wanted = models.MatchAny(any=value) if isinstance(value, list) else models.MatchValue(value=value)
+            match = models.FieldCondition(key=field, match=wanted)
             if field == "bank_id" and value == "default":  # chunks indexed before #34 have no bank_id
                 empty = models.IsEmptyCondition(is_empty=models.PayloadField(key=field))
                 conditions.append(models.Filter(should=[match, empty]))

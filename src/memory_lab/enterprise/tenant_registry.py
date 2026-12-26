@@ -1,6 +1,6 @@
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import threading
 from typing import Any
@@ -8,6 +8,7 @@ from memory_lab.core.config import Settings
 from memory_lab.core.contracts import BlobStore
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.drive.service import DriveService
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.experiments.service import ExperimentService
@@ -41,6 +42,10 @@ class TenantServices:
     atlas: EmbeddingAtlasService
     mcp: MCPServer
     features_stamp: int = 0  # mtime of the feature settings applied; 0 = environment defaults
+    drive: DriveService = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.drive = DriveService(self.store, self.pipeline, self.knowledge, self.memory)
 
 
 class TenantContextRegistry:
@@ -59,6 +64,7 @@ class TenantContextRegistry:
         self._get_tenant = get_tenant  # row with the quotas
         default_services.store.limits = partial(get_tenant, settings.default_tenant_id)
         default_services.pipeline.trash_days = settings.document_trash_days
+        default_services.pipeline.max_index_bytes = settings.max_index_bytes
         self.max_cached_tenants = max_cached_tenants
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, TenantServices] = OrderedDict()
@@ -96,6 +102,7 @@ class TenantContextRegistry:
                 store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph
             )
             pipeline.trash_days = self.settings.document_trash_days
+            pipeline.max_index_bytes = self.settings.max_index_bytes
             memory = MemoryService(
                 store,
                 emb,

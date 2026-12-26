@@ -1,0 +1,128 @@
+---
+import { icon } from '../../lib/ui/icons';
+
+const views = [
+  { key: 'topics', label: 'Bản đồ chủ đề' },
+  { key: 'ego', label: 'Đồ thị' },
+  { key: 'table', label: 'Bảng' },
+];
+const chevron = icon('chevronDown', { size: 10 });
+const search = icon('search', { className: 'ds-search__icon' });
+---
+<section id="screen-explore" hidden>
+  <div class="ml-content ml-ex">
+    <header class="ml-ex-head">
+      <div>
+        <h1 class="ds-text-large-title-em">Tri thức</h1>
+        <p class="ds-text-title-3 ds-fg-secondary" id="explore-subtitle"></p>
+      </div>
+      <div class="ds-segmented" role="tablist" aria-label="Chế độ xem">
+        {views.map((view) => (
+          <button type="button" class="ds-segmented__item" role="tab" data-explore-view={view.key} id={`explore-tab-${view.key}`} aria-controls={`explore-view-${view.key}`} aria-selected="false" tabindex="-1">{view.label}</button>
+        ))}
+      </div>
+    </header>
+
+    <div id="explore-pipeline"></div>
+
+    <!-- Bản đồ chủ đề -->
+    <div class="ml-ex-panel" id="explore-view-topics" role="tabpanel" aria-labelledby="explore-tab-topics" hidden>
+      <div class="ml-ex-toolbar">
+        <div class="ml-ex-pills" role="group" aria-label="Nguồn của bản đồ">
+          <button type="button" class="ml-pill-btn" aria-pressed="true" data-topic-source="all">Tất cả nguồn</button>
+          <button type="button" class="ml-pill-btn" aria-pressed="false" data-topic-source="documents">Chỉ tài liệu</button>
+          <button type="button" class="ml-pill-btn" aria-pressed="false" data-topic-source="memory">Chỉ ký ức</button>
+        </div>
+        <span class="ds-text-callout ds-fg-secondary ml-ex-end" id="topic-summary-meta" role="status"></span>
+      </div>
+      <div class="ml-ex-split">
+        <div id="topic-treemap-container" class="ml-ex-main ml-ex-treemap"></div>
+        <aside id="topic-detail-panel" class="ml-group ml-ex-aside" aria-label="Chủ đề đang chọn"></aside>
+      </div>
+    </div>
+
+    <!-- Đồ thị -->
+    <div class="ml-ex-panel" id="explore-view-ego" role="tabpanel" aria-labelledby="explore-tab-ego" hidden>
+      <div class="ml-ex-toolbar">
+        <form id="ego-search-form" class="ds-search ml-ex-search" role="search">
+          <Fragment set:html={search} />
+          <label for="ego-entity-input" class="ds-sr-only">Thực thể</label>
+          <input id="ego-entity-input" class="ds-input ds-search__input" type="search" list="ego-entity-datalist" placeholder="Nhập tên thực thể" autocomplete="off" />
+          <datalist id="ego-entity-datalist"></datalist>
+          <button type="submit" class="ds-sr-only" tabindex="-1">Xem liên kết</button>
+        </form>
+        <button type="button" class="ml-pill-btn" id="ego-type-filter" aria-haspopup="menu"><span data-label>Loại: Tất cả</span><Fragment set:html={chevron} /></button>
+        <div class="ds-switch-row">
+          <button type="button" class="ds-switch ds-switch--key" id="btn-ego-depth" role="switch" aria-checked="false" aria-labelledby="ego-depth-label"><span class="ds-switch__thumb"></span></button>
+          <span class="ds-text-body" id="ego-depth-label">Mở rộng bước 2</span>
+        </div>
+        <div class="ds-switch-row">
+          <button type="button" class="ds-switch ds-switch--key" id="ego-show-cooccur" role="switch" aria-checked="true" aria-labelledby="ego-cooccur-label"><span class="ds-switch__thumb"></span></button>
+          <span class="ds-text-body" id="ego-cooccur-label">Liên kết cùng ngữ cảnh (≥ 3 lần)</span>
+        </div>
+      </div>
+      <div id="ego-suggestions" class="ml-ex-pills" hidden></div>
+
+      <div class="ml-ex-split">
+        <div class="ml-ex-main">
+          <div class="ml-group ml-ex-stage">
+            <div id="ego-stage" class="ml-ex-canvas"></div>
+            <div id="ego-tooltip" class="ml-ex-tip" hidden></div>
+            <div class="ml-ex-legend ds-text-callout ds-fg-secondary" data-ego-chrome hidden>
+              <span><i class="ml-ex-line" aria-hidden="true"></i>Quan hệ có chứng cứ</span>
+              <span><i class="ml-ex-line is-dashed" aria-hidden="true"></i>Cùng ngữ cảnh</span>
+            </div>
+            <div class="ml-ex-zoom ml-glass" data-ego-chrome hidden>
+              <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" id="btn-ego-zoom-in" aria-label="Phóng to">+</button>
+              <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" id="btn-ego-zoom-out" aria-label="Thu nhỏ">−</button>
+              <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" id="btn-ego-reset">Đặt lại</button>
+            </div>
+          </div>
+          <details class="ml-group ml-ex-alt" id="ego-alt" hidden>
+            <summary class="ds-text-body-em">Xem đồ thị dưới dạng bảng</summary>
+            <div class="ml-ex-scroll" id="ego-alt-body"></div>
+          </details>
+        </div>
+        <aside id="ego-inspector" class="ml-group ml-ex-aside" aria-label="Thực thể đang xem" aria-live="polite"></aside>
+      </div>
+    </div>
+
+    <!-- Bảng -->
+    <div class="ml-ex-panel" id="explore-view-table" role="tabpanel" aria-labelledby="explore-tab-table" hidden>
+      <div class="ml-ex-toolbar">
+        <div class="ds-search ml-ex-search">
+          <Fragment set:html={search} />
+          <label for="ent-table-q" class="ds-sr-only">Lọc thực thể</label>
+          <input id="ent-table-q" class="ds-input ds-search__input" type="search" placeholder="Lọc thực thể" />
+        </div>
+        <button type="button" class="ml-pill-btn" id="ent-table-type" aria-haspopup="menu"><span data-label>Loại: Tất cả</span><Fragment set:html={chevron} /></button>
+        <button type="button" class="ml-pill-btn" id="ent-table-sort" aria-haspopup="menu"><span data-label></span><Fragment set:html={chevron} /></button>
+        <span class="ds-text-callout ds-fg-secondary ml-ex-end" id="ent-table-count" role="status"></span>
+      </div>
+      <div class="ds-switch-row">
+        <button type="button" class="ds-switch ds-switch--key" id="ent-table-clean" role="switch" aria-checked="true" aria-labelledby="ent-table-clean-label"><span class="ds-switch__thumb"></span></button>
+        <span class="ds-text-body" id="ent-table-clean-label">Ẩn thực thể ít xuất hiện (&lt; 2 lần hoặc 1 âm tiết)</span>
+      </div>
+
+      <div class="ml-group ml-ex-scroll">
+        <table class="ml-ex-table">
+          <thead>
+            <tr>
+              <th scope="col" data-sort-col="name"><button type="button" data-sort="name">Thực thể</button></th>
+              <th scope="col">Loại</th>
+              <th scope="col" data-sort-col="mentions" class="is-num"><button type="button" data-sort="mentions">Lần nhắc</button></th>
+              <th scope="col">Câu trích và nguồn</th>
+            </tr>
+          </thead>
+          <tbody id="ent-table-body"></tbody>
+        </table>
+      </div>
+      <div id="ent-table-state"></div>
+      <nav class="ds-pagination ml-ex-pages" id="ent-table-pages" aria-label="Phân trang" hidden>
+        <button type="button" class="ds-pagination__btn" data-page="-1" aria-label="Trang trước">‹</button>
+        <span class="ds-text-callout ds-fg-secondary" id="ent-table-page"></span>
+        <button type="button" class="ds-pagination__btn" data-page="1" aria-label="Trang sau">›</button>
+      </nav>
+    </div>
+  </div>
+</section>

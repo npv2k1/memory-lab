@@ -1,0 +1,34 @@
+---
+---
+<!-- Preview of one file (#/tep/xem/{id}), full width. lib/screens/filePreview.ts fills the empty parts. -->
+<section id="screen-file-preview" class="fp" hidden>
+  <header class="fp-bar ml-glass">
+    <a class="ds-btn ds-btn--ghost ds-btn--sm fp-bar__back" id="file-preview-back" href="#/tep">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      Tệp
+    </a>
+    <span class="fp-bar__tile" id="file-preview-tile"></span>
+    <div class="fp-bar__name">
+      <h1 class="ds-text-body-em ds-truncate" id="file-preview-title"></h1>
+      <span class="ds-text-subhead ds-fg-secondary fp-bar__sub">
+        <span class="ds-truncate" id="file-preview-sub"></span>
+        <button type="button" class="fp-bar__version" id="file-preview-version" aria-haspopup="menu" hidden></button>
+      </span>
+    </div>
+    <div class="fp-bar__tools" id="file-preview-tools"></div>
+    <div class="fp-bar__actions" id="file-preview-actions">
+      <div class="fp-bar__viewer" id="file-preview-viewer-actions"></div>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="file-preview-download">Tải xuống</button>
+      <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" id="file-preview-share">Chia sẻ</button>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm" id="file-preview-more" aria-label="Thêm thao tác với tệp" aria-haspopup="menu">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"></circle><circle cx="12" cy="12" r="1.6"></circle><circle cx="19" cy="12" r="1.6"></circle></svg>
+      </button>
+    </div>
+  </header>
+  <div class="fp-banner" id="file-preview-banner" role="status" hidden></div>
+  <div class="fp-main">
+    <nav class="fp-rail" id="file-preview-rail" aria-label="Các trang" hidden></nav>
+    <div class="fp-stage" id="file-preview-body"></div>
+    <aside class="fp-aside" id="file-preview-aside" aria-label="Thông tin tệp"></aside>
+  </div>
+</section>

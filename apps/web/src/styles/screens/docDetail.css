@@ -1,0 +1,75 @@
+/* Document detail: header, the path into knowledge, side lists and chunk cards. */
+.ml-content.dd { max-width: 1100px; }
+.dd h1, .dd h3, .dd p, .dd dl, .dd dd, .dd ul { margin: 0; }
+.dd-body { display: flex; flex-direction: column; gap: 24px; }
+#dd-state:empty { display: none; }
+.dd-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.dd-crumb { max-width: min(280px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.dd-header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.dd-header .ml-filetile { width: 56px; height: 56px; border-radius: var(--radius-large); font: var(--font-callout-emphasized); }
+.dd-header__text { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.dd-header__text h1 { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.dd-header__actions, .dd-header__links { display: flex; flex-wrap: wrap; gap: 8px; }
+.dd-header__links:empty { display: none; }
+.dd-notices { display: flex; flex-direction: column; gap: 8px; }
+.dd-notices:empty { display: none; }
+
+.ml-group.dd-path { box-shadow: none; padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.dd-path > :first-child { margin-inline-end: 4px; }
+.ml-group.dd-run { box-shadow: none; margin-block-start: -16px; }
+.dd-run summary { padding: 10px 14px; cursor: pointer; color: var(--systemSecondary); }
+#dd-run-body { display: flex; flex-wrap: wrap; gap: 12px 32px; padding: 4px 14px 14px; }
+.dd-run__stages { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dd-run__stages li { display: flex; align-items: center; gap: 8px; }
+.dd-run__name { min-width: 96px; }
+.dd-run__facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 16px; flex: 1 1 260px; align-content: start; }
+.dd-run__facts dd { overflow-wrap: anywhere; }
+#dd-run-body > p { flex-basis: 100%; overflow-wrap: anywhere; }
+.ml-group.dd-dev { box-shadow: none; padding: 6px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+
+.dd-layout { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 20px; }
+.dd-aside { flex: 1 1 240px; max-width: 280px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.dd-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+#doc-detail-relations { display: flex; flex-direction: column; gap: 8px; }
+/* One unbroken word (a heading, a topic, a tag, a symbol) must not widen the page. */
+/* Not a pill: a long topic wraps over several lines, and a pill's round ends would cover the text. */
+#doc-detail-topics .ds-chip { min-width: 0; max-width: 100%; height: auto; border-radius: 14px; padding-block: 4px; white-space: normal; overflow-wrap: anywhere; }
+#doc-detail-meta .ds-badge, .dd-chunk__marks .ds-badge { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#doc-detail-meta, .dd-chunk__marks, .dd-chunk__head > span { min-width: 0; max-width: 100%; }
+.dd-muted { padding-inline: 4px; }
+.dd-row { inline-size: 100%; padding-block: 9px; border-inline: 0; border-block-start: 0; background: transparent; text-align: start; color: inherit; }
+button.dd-row { cursor: pointer; }
+.dd-row:hover { background-color: var(--systemQuinary); }
+.dd-row:focus-visible { outline-offset: -2px; }
+.dd-row__name { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+span.dd-row__name:has(strong) { display: block; }
+.dd-row[aria-current="true"], .dd-key { color: var(--keyColor); }
+
+.dd-chunks { flex: 999 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.ds-card.dd-chunk { gap: 14px; padding: 20px 24px; scroll-margin-top: 16px; overflow-wrap: anywhere; }
+.ds-card.dd-chunk.is-target { box-shadow: inset 0 0 0 1.5px rgba(var(--keyColor-rgb), 0.6); }
+.dd-chunk__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.dd-chunk__marks { display: flex; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+.dd-text { font-size: 15px; line-height: 1.65; white-space: pre-wrap; }
+.dd-pre { margin: 0; white-space: pre-wrap; }
+/* Entity names read as text; the tint says they lead to the graph. */
+.ml-hit.dd-entity { color: inherit; font-weight: inherit; }
+
+.dd-form { display: flex; flex-direction: column; gap: 14px; }
+.dd-danger { color: var(--systemRed); }
+
+/* No room for two columns beside the sidebar: the chunks follow the table of contents and topics,
+   the longer side lists come last. */
+@media (max-width: 1079.98px) {
+  .dd-layout { flex-direction: column; align-items: stretch; }
+  .dd-aside { display: contents; }
+  .dd-section:nth-child(n + 3) { order: 2; }
+  .dd-chunks { order: 1; flex: none; }
+}
+
+@media (max-width: 719.98px) {
+  .dd-header__text { flex-basis: 200px; }
+  .ds-card.dd-chunk { padding: 16px; scroll-margin-top: 72px; }
+  .dd-run__name { min-width: 88px; }
+}

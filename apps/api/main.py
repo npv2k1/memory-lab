@@ -1,7 +1,7 @@
 import asyncio
 import hmac
 import json
-import os
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from apps.api import drive, drive_access, drive_content
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
@@ -32,6 +33,7 @@ from memory_lab.core.models import (
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.sources import WebSourceCreate, WebSourceStore, WebSourceUpdate
+from memory_lab.drive import access, activity
 from memory_lab.enterprise.auth import AuthContext, AuthService, Role
 from memory_lab.enterprise.embedding_settings import (
     EmbeddingSettingsService,
@@ -56,7 +58,8 @@ from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
-from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded
+from memory_lab.storage.filesystem.mime import is_inline
+from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded, forget_usage, reuse_usage
 from memory_lab.storage.graph.store import build_graph_store
 from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
@@ -215,6 +218,8 @@ def create_app(
         request_id = request.headers.get("X-Request-ID") or uuid4().hex[:16]
         request.state.request_id = request_id
         set_context(request_id=request_id, tenant_id=None, actor=None)
+        drive_access.unbind()
+        forget_usage()
         started = time.perf_counter()
 
         rl_headers: dict[str, str] = {}
@@ -297,6 +302,9 @@ def create_app(
         set_context(tenant_id=ctx.tenant_id, actor=ctx.actor)
         services = registry.get(ctx.tenant_id)
         feature_settings.sync(services)
+        reuse_usage()  # a request that adds many files (extraction) checks the quota against one scan
+        # Drive permissions (docs/drive.md): from here on this request only reaches what the caller may see.
+        drive_access.bind(request, ctx, services, ent_store, edit=required_role != "viewer")
         return ctx, services
 
     def resolve_admin(request: Request) -> tuple[AuthContext, TenantServices]:
@@ -398,6 +406,7 @@ def create_app(
     def auth_me(request: Request):
         ctx, svc = resolve(request, "viewer")
         tenant = ent_store.get_tenant(ctx.tenant_id) or {"id": ctx.tenant_id, "name": ctx.tenant_id}
+        hidden = access.current(svc.store).hidden
         return {
             "tenant": tenant,
             "actor": ctx.actor,
@@ -405,7 +414,7 @@ def create_app(
             "auth_method": ctx.auth_method,
             "auth_mode": settings.auth_mode,
             "usage": {
-                "documents": len(svc.store.documents()),
+                "documents": sum(1 for doc in svc.store.documents() if doc["id"] not in hidden),
                 "memories": len(svc.memory.list_records(limit=1000)),
             },
         }
@@ -468,7 +477,13 @@ def create_app(
         limit: int = Query(200, ge=1, le=2000),
     ):
         ctx, _svc = resolve(request, "viewer")
-        return action_log.query(tenant_id=ctx.tenant_id, kind=kind, status=status, request_id=request_id, q=q, limit=limit)
+        # Entries name the files, searches and errors of whoever caused them: only admins see everyone's.
+        everyone = ctx.role == "admin"
+        entries = action_log.query(
+            tenant_id=ctx.tenant_id, kind=kind, status=status, request_id=request_id, q=q,
+            limit=limit if everyone else sys.maxsize,
+        )
+        return entries if everyone else [entry for entry in entries if entry.get("actor") == ctx.actor][:limit]
 
     @app.delete("/logs/actions")
     def clear_action_logs(request: Request):
@@ -570,13 +585,14 @@ def create_app(
 
     @app.get("/jobs")
     def list_jobs(request: Request, limit: int = Query(50, ge=1, le=200)):
-        ctx, _svc = resolve(request, "viewer")
-        return ent_store.list_jobs(tenant_id=ctx.tenant_id, limit=limit)
+        ctx, svc = resolve(request, "viewer")
+        return drive_access.shown_jobs(svc, ent_store.list_jobs(tenant_id=ctx.tenant_id, limit=limit))
 
     @app.get("/jobs/{job_id}")
     def get_job(request: Request, job_id: str):
-        ctx, _svc = resolve(request, "viewer")
+        ctx, svc = resolve(request, "viewer")
         job = ent_store.get_job(job_id, tenant_id=ctx.tenant_id)
+        job = job and drive_access.shown_job(svc, job)
         if not job:
             raise HTTPException(404, "Job not found")
         return job
@@ -587,6 +603,8 @@ def create_app(
     def documents(request: Request, status: DocumentStatus = "active"):
         """``status=trashed`` lists the trash; ``purge_after`` tells when each entry is deleted for good."""
         _ctx, svc = resolve(request, "viewer")
+        if status == "trashed":
+            return svc.drive.trashed_documents()
         return svc.knowledge.documents_with_status(status)
 
     @app.get("/documents/{identity}/versions/{version}/detail")
@@ -601,16 +619,15 @@ def create_app(
         document_id: UUID | None = None,
         bank_id: str | None = Query(None, pattern=BANK_ID_PATTERN),
         tags: list[str] = Query(default=[], max_length=20),
+        folder_id: str | None = Query(None),
     ):
-        """``bank_id`` falls back to the X-Memory-Bank header, then ``default``."""
+        """``bank_id`` falls back to the X-Memory-Bank header, then ``default``; a folder decides its own."""
         ctx, svc = resolve(request, "editor")
-        size = file.file.seek(0, os.SEEK_END)
-        file.file.seek(0)
-        if size > settings.max_upload_bytes:
-            raise HTTPException(413, "File exceeds MAX_UPLOAD_BYTES")
-        if not size:
-            raise HTTPException(422, "File is empty")
-        bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
+        drive.check_upload(file, settings)
+        if folder_id:
+            bank = svc.drive.folder(folder_id).bank_id
+        else:
+            bank = bank_id or request.headers.get("X-Memory-Bank") or "default"
         doc = svc.ingestion.ingest(
             file.filename or "document.txt",
             file.file,  # spooled to disk above 1 MB, so a large upload is never held in memory
@@ -618,10 +635,10 @@ def create_app(
             bank_id=validate_bank_id(bank),
             tags=tags,
             created_by=ctx.actor,
+            folder_id=folder_id or None,
         )
         if doc.status == "trashed":  # the same file again takes it out of the trash
-            svc.pipeline.restore_document(doc.id, doc.version)
-            doc = svc.store.document(doc.id, doc.version)
+            doc = svc.drive.revive(doc, folder_id)
         return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
@@ -636,27 +653,30 @@ def create_app(
     @app.get("/sources")
     def list_web_sources(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return [source.public(pages=False) for source in WebSourceStore(svc.store).list()]
+        return drive_access.shown_sources(svc, WebSourceStore(svc.store).list())
 
     @app.get("/sources/{source_id}")
     def get_web_source(request: Request, source_id: UUID):
         _ctx, svc = resolve(request, "viewer")
-        return WebSourceStore(svc.store).get(str(source_id)).public()
+        return drive_access.get_source(svc, str(source_id))
 
     @app.post("/sources/{source_id}/refresh", status_code=202)
     def refresh_web_source(request: Request, source_id: UUID):
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.refresh(svc.pipeline, str(source_id))
 
     @app.patch("/sources/{source_id}")
     def update_web_source(request: Request, source_id: UUID, payload: WebSourceUpdate):
         """Partial update: only the fields sent change, from the next crawl on."""
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.update(svc.pipeline, str(source_id), payload).public()
 
     @app.delete("/sources/{source_id}")
     def delete_web_source(request: Request, source_id: UUID, delete_documents: bool = Query(False)):
         _ctx, svc = resolve(request, "editor")
+        drive_access.require_source(svc, str(source_id))
         return web_sources.delete(svc.pipeline, str(source_id), delete_documents=delete_documents)
 
     @app.delete("/documents/{identity}")
@@ -678,7 +698,7 @@ def create_app(
     def source(
         request: Request, identity: str, version: str, presign: bool = Query(False), download: bool = Query(False)
     ):
-        """The original file, opened in the browser when it is a PDF or text and ``download`` is not set.
+        """The original file, opened in the browser unless it could run scripts or ``download`` is set.
 
         ``presign=true`` redirects to a short-lived S3 link when the file is in S3.
         """
@@ -686,16 +706,14 @@ def create_app(
         doc = svc.store.document(identity, version)
         if doc.status == "trashed":
             raise FileNotFoundError(f"Document is in the trash: {identity}")
-        # HTML would run its scripts on this origin, so it is only ever downloaded.
-        viewable = doc.mime_type == "application/pdf" or (
-            doc.mime_type.startswith("text/") and doc.mime_type != "text/html"
-        )
-        inline = viewable and not download
+        inline = is_inline(doc.mime_type) and not download
         if presign and blob_store and doc.storage_key:
-            return RedirectResponse(
-                blob_store.presign_get(doc.storage_key, settings.s3_presign_ttl_s, doc.filename, inline=inline),
-                status_code=307,
+            charset = "; charset=utf-8" if doc.mime_type.startswith("text/") else ""
+            url = blob_store.presign_get(
+                doc.storage_key, settings.s3_presign_ttl_s, doc.filename, inline=inline,
+                content_type=f"{doc.mime_type or 'application/octet-stream'}{charset}",
             )
+            return RedirectResponse(url, status_code=307)
         return FileResponse(
             svc.store.raw_path(doc),
             filename=doc.filename,
@@ -820,8 +838,8 @@ def create_app(
 
         ``versions=all`` also returns chunks of older document versions.
         """
-        _ctx, svc = resolve(request, "viewer")
-        return svc.pipeline.search(
+        ctx, svc = resolve(request, "viewer")
+        hits = svc.pipeline.search(
             q,
             limit,
             document_id=document_id,
@@ -837,6 +855,11 @@ def create_app(
             },
             versions=versions,
         )
+        cited = [
+            drive_access.cite(hit.chunk, " › ".join(hit.chunk.heading_path), hit.chunk.chunk_index) for hit in hits
+        ]
+        activity.record_citations(svc.store, ctx.actor, q, cited)
+        return hits
 
     # --- Phase 2 & 3: Agent Memory Foundation, Graph, Temporal Hierarchy & Advanced Strategies ---
 
@@ -1007,7 +1030,7 @@ def create_app(
     @app.get("/experiments/datasets")
     def list_datasets(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.list_datasets()
+        return [drive_access.shown_dataset(svc, dataset) for dataset in svc.experiments.list_datasets()]
 
     @app.post("/experiments/datasets", status_code=201)
     def create_dataset(request: Request, payload: BenchmarkDatasetCreate):
@@ -1017,7 +1040,7 @@ def create_app(
     @app.get("/experiments/datasets/{dataset_id}")
     def get_dataset(request: Request, dataset_id: str):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.get_dataset(dataset_id)
+        return drive_access.shown_dataset(svc, svc.experiments.get_dataset(dataset_id))
 
     @app.post("/experiments/run", status_code=201)
     def run_experiment(request: Request, payload: ExperimentRunRequest):
@@ -1027,18 +1050,18 @@ def create_app(
     @app.get("/experiments/reports")
     def list_reports(request: Request):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.list_reports()
+        return [drive_access.shown_report(svc, report) for report in svc.experiments.list_reports()]
 
     @app.get("/experiments/reports/{report_id}")
     def get_report(request: Request, report_id: str):
         _ctx, svc = resolve(request, "viewer")
-        return svc.experiments.get_report(report_id)
+        return drive_access.shown_report(svc, svc.experiments.get_report(report_id))
 
     @app.get("/experiments/compare")
     def compare_reports(request: Request, ids: str = Query(min_length=1)):
         _ctx, svc = resolve(request, "viewer")
         report_ids = [part.strip() for part in ids.split(",") if part.strip()]
-        return svc.experiments.compare_reports(report_ids)
+        return drive_access.shown_comparison(svc, svc.experiments.compare_reports(report_ids))
 
     # --- Unified Knowledge Visualization (Tables, Interactive Graph, Embedding Atlas & Human Search) ---
 
@@ -1135,8 +1158,8 @@ def create_app(
         language: str | None = Query(None),
         versions: VersionScope = Query("latest"),
     ):
-        _ctx, svc = resolve(request, "viewer")
-        return svc.knowledge.search(
+        ctx, svc = resolve(request, "viewer")
+        found = svc.knowledge.search(
             q,
             scope=scope,
             doc_mode=doc_mode or feature_settings.current(svc.store).search_mode,
@@ -1150,6 +1173,9 @@ def create_app(
             },
             versions=versions,
         )
+        cited = [drive_access.cite(hit["chunk"], hit["heading"], hit["chunk_index"]) for hit in found["documents"]]
+        activity.record_citations(svc.store, ctx.actor, q, cited)
+        return found
 
     @app.get("/knowledge/atlas")
     def knowledge_atlas(
@@ -1160,6 +1186,12 @@ def create_app(
     ):
         _ctx, svc = resolve(request, "viewer")
         return svc.atlas.build_atlas(source=source, n_clusters=n_clusters, limit=limit)
+
+    # --- Drive; further Drive modules (previews, sharing, activity) register here ---
+
+    drive.register(app, resolve, settings=settings, feature_settings=feature_settings)
+    drive_content.register(app, resolve, settings=settings, job_queue=job_queue)
+    drive_access.register(app, resolve, ent_store=ent_store)
 
     return app
 

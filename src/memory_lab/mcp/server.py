@@ -3,6 +3,7 @@ from collections.abc import Callable
 from typing import Any
 from memory_lab.core.models import Chunk
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.drive import access
 from memory_lab.documents.web.sources import MAX_DEPTH, MAX_PAGES, WebSourceCreate
 from memory_lab.knowledge.service import KnowledgeService
 from memory_lab.observability import action_log
@@ -376,9 +377,13 @@ class MCPServer:
         return [{**_chunk_payload(hit.chunk), "score": hit.score} for hit in hits]
 
     def _documents_in(self, bank: str | None) -> list[dict[str, Any]]:
-        """Latest upload of every document, newest first."""
+        """Latest upload of every document the caller may see and agents may use, newest first."""
         latest: dict[str, dict[str, Any]] = {}
-        versions = [d for d in self.knowledge.documents_with_status() if not bank or d["bank_id"] == bank]
+        excluded = access.current(self.documents.store).excluded
+        versions = [
+            d for d in self.knowledge.documents_with_status()
+            if d["id"] not in excluded and (not bank or d["bank_id"] == bank)
+        ]
         for doc in sorted(versions, key=lambda d: (d["fetched_at"] or d["created_at"] or "", d["updated_ts"]), reverse=True):
             latest.setdefault(doc["id"], {**doc, "version_count": 0})["version_count"] += 1
         return list(latest.values())
@@ -409,6 +414,8 @@ class MCPServer:
     def _document_get(self, args: dict[str, Any], bank: str | None) -> dict[str, Any]:
         document_id = args["document_id"]
         missing = f"Document not found: {document_id}"
+        if document_id in access.current(self.documents.store).excluded:
+            raise FileNotFoundError(missing)
         version = args.get("version") or self.documents.latest_runs().versions.get(document_id)
         if not version:  # nothing processed yet
             version = next((d["version"] for d in self._documents_in(bank) if d["id"] == document_id), None)

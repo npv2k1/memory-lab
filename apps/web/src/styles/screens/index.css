@@ -1,0 +1,68 @@
+/* "Chỉ mục & metadata" and its sheets (upload, web source). */
+.ml-content.idx { max-width: 1060px; gap: 22px; }
+.idx h1, .idx p { margin: 0; }
+.idx-header { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; }
+.idx-header__text { display: flex; flex-direction: column; gap: 4px; }
+.idx-header__text p { max-width: 620px; line-height: 1.45; }
+.idx-header__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.idx-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.idx-stat__unit { font-weight: 400; }
+.idx-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.idx-list { display: flex; flex-direction: column; gap: 22px; }
+/* The groups hold wrappers, so only the very last row of a group loses its keyline. */
+.idx-sources .ml-row:last-child { border-block-end: var(--keyline-border-style); }
+.idx-sources > .ml-row:last-child { border-block-end: none; }
+
+.idx-tile { color: var(--keyColor); }
+.ml-tone-key { color: var(--keyColor); }
+.idx-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.idx-row__link { color: inherit; }
+.idx-row__meta { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.idx-row__end { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; }
+.idx-danger { color: var(--systemRed); }
+.idx-note { margin-block-end: 8px; }
+.idx-stages { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block-start: 4px; }
+.idx-more { align-self: center; display: flex; margin: 12px auto 0; }
+
+/* The rows keep the class names of the old list (tests use them): undo its card look. */
+#docs-list .doc-row { display: flex; gap: 12px; padding: 12px 16px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+#docs-list .doc-row:not(:last-child) { border-block-end: var(--keyline-border-style); }
+#docs-list a.doc-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; color: inherit; text-decoration: none; }
+#idx-attention-rows .ds-progress { max-width: 320px; margin-block: 4px; }
+
+.idx-toolbar { display: flex; flex-direction: column; gap: 10px; }
+.idx-toolbar__row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.idx-search { flex: 1 1 240px; inline-size: auto; }
+.ds-select-wrap.idx-sort { inline-size: 190px; }
+.idx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.idx-chips--source { margin-inline-start: auto; }
+.idx-chip__count { font-weight: 400; }
+.idx-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.idx-bulk__gap { flex: 1; }
+
+#screen-docs.is-dragover .idx { outline: 2px dashed var(--keyColor); outline-offset: -8px; }
+
+/* Sheets */
+dialog.ds-modal#web-sheet[open] { inline-size: min(580px, calc(100vw - 32px)); }
+.idx-web, .idx-upload { display: flex; flex-direction: column; gap: 16px; }
+.idx-web__options { box-shadow: none; background-color: var(--systemQuinary); border-color: transparent; flex: 0 0 auto; }
+.idx-web__options label { flex: 1; min-width: 0; }
+.idx-web__options .ds-select-wrap, .idx-web__options .ds-input { flex: 0 0 auto; inline-size: min(170px, 54%); }
+.idx-web__options .ds-select-wrap .ds-input, .idx-web__options .ds-select { inline-size: 100%; }
+.idx-web__pair { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.idx-web__pair .ds-field { flex: 1 1 200px; }
+.idx-web__error { margin: 0; color: var(--systemRed); }
+.idx-upload .ds-upload__zone { display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; inline-size: 100%; }
+.idx-upload .ds-upload__zone.is-dragover { border-color: var(--keyColor); background-color: rgba(var(--keyColor-rgb), 0.08); }
+
+@media (max-width: 719.98px) {
+  #docs-list .doc-row { flex-wrap: wrap; row-gap: 8px; }
+  #docs-list a.doc-main { flex-basis: calc(100% - 44px); }
+  .idx-row__end { margin-inline-start: auto; }
+  .idx-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Only a row with two controls drops them under its text; a switch or a link stays beside it. */
+  .idx-sources .ml-row[data-source] { flex-wrap: wrap; }
+  .idx-sources .ml-row[data-source] .idx-row__text { flex-basis: calc(100% - 56px); }
+  .idx-sources .ml-row[data-source] > :last-child { margin-inline-start: auto; }
+  .idx-chips--source { margin-inline-start: 0; }
+}

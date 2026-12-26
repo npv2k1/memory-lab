@@ -9,6 +9,7 @@ from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import utc_iso, utc_now_iso
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.documents.web.crawler import web_folder
 from memory_lab.documents.web.fetcher import FetchError
 from memory_lab.documents.web.sources import (
     WebSource,
@@ -18,12 +19,31 @@ from memory_lab.documents.web.sources import (
     normalize_url,
     web_source_id,
 )
+from memory_lab.drive import access
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry
 from memory_lab.memory.service import validate_bank_id
+from memory_lab.storage.filesystem.folders import FolderStore
+from memory_lab.storage.filesystem.store import FileStore
 
 logger = logging.getLogger(__name__)
 STALE_JOB_S = 3600  # a running job updates its row after every page; older means its worker died
+
+
+def require_source_change(store: FileStore, bank_id: str, source: WebSource | None) -> None:
+    """A source adds files under the web folder of its space, and changes the files of its pages."""
+    caller = access.current(store)
+    if caller.full:
+        return
+    if web_folder(FolderStore(store), bank_id, caller) is None:
+        caller.require_place(bank_id, None)  # the crawl makes one at the root of the space
+    for page in (source.pages.values() if source else []):
+        if not store.versions(page.document_id):
+            continue
+        try:
+            caller.require_file(page.document_id, edit=True)
+        except (FileNotFoundError, access.Forbidden):
+            raise access.Forbidden("Nguồn này có tệp mà bạn không được sửa") from None
 
 
 class WebSourceService:
@@ -47,10 +67,12 @@ class WebSourceService:
         options = request.model_dump(include={"max_depth", "max_pages", "tags", "refresh_interval_hours"})
         with sources.lock(source_id):
             existing = sources.find(source_id)
+            require_source_change(pipeline.store, bank_id, existing)
             sources.save(
                 existing.model_copy(update=options)
                 if existing
-                else WebSource(id=source_id, root_url=url, bank_id=bank_id, created_by=created_by, **options)
+                else WebSource(id=source_id, root_url=url, bank_id=bank_id, created_by=created_by,
+                               created_by_admin=access.current(pipeline.store).role == "admin", **options)
             )
         return self.refresh(pipeline, source_id)
 
@@ -79,16 +101,13 @@ class WebSourceService:
         sources = WebSourceStore(pipeline.store)
         source = sources.get(source_id)
         sources.delete(source_id)
-        deleted = []
+        deleted: list[str] = []
         if delete_documents:
             shared = {p.document_id for s in sources.list() for p in s.pages.values()}
-            for document_id in {p.document_id for p in source.pages.values()} - shared:
-                try:
-                    pipeline.trash_document(document_id)
-                    deleted.append(document_id)
-                except FileNotFoundError:  # already deleted by hand
-                    continue
-        return {"deleted": True, "source_id": source_id, "deleted_documents": sorted(deleted)}
+            own = {p.document_id for p in source.pages.values()} - shared
+            deleted = sorted(i for i in own if pipeline.store.versions(i))  # some are already deleted by hand
+            pipeline.trash_files(deleted)
+        return {"deleted": True, "source_id": source_id, "deleted_documents": deleted}
 
     def enqueue_due(self, registry: TenantContextRegistry) -> int:
         """Queue a crawl for every source of every tenant whose refresh time has come."""

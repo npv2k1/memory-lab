@@ -1,0 +1,110 @@
+/** Bitmap images: fit or zoom, quarter turns, drag to pan. */
+import { formatNumber } from '../core/format';
+import { icon } from '../ui/icons';
+import { skeleton } from '../ui/states';
+import { mediaSource, noPreview } from './fallback';
+import type { Host, Viewer } from './types';
+
+const ZOOMS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8];
+
+export function imageViewer(host: Host): Viewer {
+  let dead = false;
+  let zoom: number | null = null; // null = fit
+  let turns = 0;
+  let resize: ResizeObserver | null = null;
+  const source = mediaSource(host);
+
+  host.stage.innerHTML = `<div class="fp-image">
+    <div class="fp-scroll fp-image__scroll" tabindex="0" role="region" aria-label="Ảnh, kéo để di chuyển">
+      <div class="fp-image__canvas">${skeleton(1)}</div>
+    </div>
+    <div class="ml-glass fp-zoombar" role="group" aria-label="Thu phóng">
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-step="-1" aria-label="Thu nhỏ">−</button>
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm fp-zoom" data-fit title="Vừa khung">Vừa khung</button>
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-step="1" aria-label="Phóng to">+</button>
+      <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ds-btn--sm" data-turn aria-label="Xoay 90 độ">${icon('refresh', { size: 14 })}</button>
+    </div>
+  </div>`;
+  const scroller = host.stage.querySelector<HTMLElement>('.fp-image__scroll')!;
+  const canvas = host.stage.querySelector<HTMLElement>('.fp-image__canvas')!;
+  const label = host.stage.querySelector<HTMLElement>('[data-fit]')!;
+  const image = new Image();
+  image.alt = host.file.filename;
+  image.draggable = false;
+
+  const quarter = () => turns % 2 === 1;
+  const fitScale = () => {
+    const width = quarter() ? image.naturalHeight : image.naturalWidth;
+    const height = quarter() ? image.naturalWidth : image.naturalHeight;
+    return Math.min(1, (scroller.clientWidth - 32) / width, (scroller.clientHeight - 80) / height);
+  };
+  const scale = () => zoom ?? Math.max(0.01, fitScale());
+
+  function layout() {
+    if (!image.naturalWidth) return;
+    const s = scale();
+    const width = image.naturalWidth * s;
+    const height = image.naturalHeight * s;
+    canvas.style.width = `${quarter() ? height : width}px`;
+    canvas.style.height = `${quarter() ? width : height}px`;
+    image.style.width = `${width}px`;
+    image.style.height = `${height}px`;
+    image.style.transform = `translate(-50%, -50%) rotate(${turns * 90}deg)`;
+    label.textContent = zoom === null ? 'Vừa khung' : `${formatNumber(Math.round(s * 100))}%`;
+  }
+
+  function setZoom(step: 1 | -1 | 0) {
+    if (!step) zoom = null;
+    else {
+      const now = scale();
+      zoom = (step > 0 ? ZOOMS.find((z) => z > now + 0.001) : [...ZOOMS].reverse().find((z) => z < now - 0.001)) ?? now;
+    }
+    layout();
+  }
+
+  host.stage.querySelectorAll<HTMLButtonElement>('[data-step]').forEach((button) => {
+    button.addEventListener('click', () => setZoom(Number(button.dataset.step) as 1 | -1));
+  });
+  label.addEventListener('click', () => setZoom(0));
+  host.stage.querySelector('[data-turn]')!.addEventListener('click', () => {
+    turns = (turns + 1) % 4;
+    layout();
+  });
+
+  let grab: { x: number; y: number; left: number; top: number } | null = null;
+  scroller.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || ev.pointerType === 'touch') return; // touch scrolls natively
+    grab = { x: ev.clientX, y: ev.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
+    scroller.setPointerCapture(ev.pointerId);
+  });
+  scroller.addEventListener('pointermove', (ev) => {
+    if (!grab) return;
+    scroller.scrollLeft = grab.left - (ev.clientX - grab.x);
+    scroller.scrollTop = grab.top - (ev.clientY - grab.y);
+  });
+  scroller.addEventListener('pointerup', () => (grab = null));
+  scroller.addEventListener('pointercancel', () => (grab = null));
+
+  const failed = () => {
+    if (!dead) noPreview(host, 'Không tải được ảnh: tệp bị hỏng hoặc trình duyệt không đọc được định dạng này.');
+  };
+  image.addEventListener('load', () => {
+    if (dead) return;
+    canvas.replaceChildren(image);
+    host.meta(['Ảnh', `${image.naturalWidth} × ${image.naturalHeight} px`]);
+    layout();
+    resize = new ResizeObserver(layout);
+    resize.observe(scroller);
+  });
+  image.addEventListener('error', failed);
+  source.url.then((url) => !dead && (image.src = url), failed);
+
+  return {
+    zoom: setZoom,
+    destroy() {
+      dead = true;
+      resize?.disconnect();
+      source.release();
+    },
+  };
+}

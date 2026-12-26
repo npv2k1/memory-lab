@@ -1,0 +1,78 @@
+---
+import { icon, type IconName } from '../lib/ui/icons';
+import { links } from '../lib/core/router';
+
+// data-screen is the nav key that lib/app.ts marks with aria-current. `count` is the id of its live number.
+type Item = { screen: string; label: string; href: string; icon?: IconName; count?: string };
+
+const main: Item[] = [{ screen: 'ask', label: 'Hỏi', href: links.ask(), icon: 'chat' }];
+const groups: { title: string; items: Item[] }[] = [
+  {
+    title: 'Kho tri thức',
+    items: [
+      { screen: 'drive', label: 'Tệp', href: links.drive(), icon: 'folder', count: 'nav-badge-files' },
+      { screen: 'docs', label: 'Chỉ mục & metadata', href: links.index(), icon: 'list', count: 'nav-badge-docs' },
+      { screen: 'explore', label: 'Tri thức', href: links.explore(), icon: 'graph' },
+      { screen: 'memory', label: 'Ký ức', href: links.memory(), icon: 'clock', count: 'nav-badge-memory' },
+    ],
+  },
+  {
+    title: 'Quản lý',
+    items: [
+      { screen: 'trash', label: 'Thùng rác', href: links.trash(), icon: 'trash', count: 'nav-badge-trash' },
+      { screen: 'settings', label: 'Cài đặt', href: links.settings(), icon: 'sliders' },
+    ],
+  },
+];
+const dev: Item[] = [
+  { screen: 'dev-pipeline', label: 'Pipeline Inspector', href: links.dev('pipeline') },
+  { screen: 'dev-atlas', label: 'Embedding Atlas', href: links.dev('atlas') },
+  { screen: 'dev-eval', label: 'Thử nghiệm & Eval', href: links.dev('eval') },
+  { screen: 'dev-logs', label: 'Action Log', href: links.dev('logs') },
+];
+const sections = [{ title: '', items: main }, ...groups, { title: 'Nhà phát triển', items: dev }];
+---
+<aside class="ds-sidebar ml-sidebar" id="sidebar" aria-label="Điều hướng chính">
+  <div class="ml-sidebar__head">
+    <a class="ml-brand" href={links.ask()}>
+      <span class="ml-brand__mark" aria-hidden="true">M</span>
+      <span class="ml-brand__text">
+        <span class="ds-text-title-3-em">Memory Lab</span>
+        <span class="ds-text-subhead ds-fg-secondary">Kho tri thức của nhóm</span>
+      </span>
+    </a>
+    <button type="button" class="ds-btn ds-btn--ghost ds-btn--icon ml-menu-toggle" id="btn-nav-menu" aria-label="Menu" aria-expanded="false" aria-controls="sidebar-body">
+      <Fragment set:html={icon('menu', { size: 18 })} />
+    </button>
+  </div>
+
+  <div class="ml-sidebar__body" id="sidebar-body">
+    <button type="button" class="ml-side-search" id="btn-nav-search" aria-label="Tìm kiếm, phím tắt Command K hoặc Control K">
+      <Fragment set:html={icon('search', { size: 14 })} />
+      <span>Tìm kiếm</span>
+      <span class="ds-kbd">⌘K</span>
+    </button>
+
+    {sections.map((section) => (
+      <div class="ml-nav-group" id={section.items === dev ? 'nav-dev-section' : undefined} hidden={section.items === dev}>
+        {section.title && <div class="ds-nav-section">{section.title}</div>}
+        <ul class="ds-nav-list">
+          {section.items.map((item) => (
+            <li>
+              <a class="ds-nav-item ml-nav-item" data-screen={item.screen} href={item.href}>
+                {item.icon && <Fragment set:html={icon(item.icon, { className: 'ds-nav-item__icon' })} />}
+                <span>{item.label}</span>
+                {item.count && <span class="ml-count" id={item.count}></span>}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ))}
+
+    <div class="ml-conn" id="conn-status" title="Trạng thái kết nối máy chủ">
+      <span class="ml-conn__dot" id="conn-dot" aria-hidden="true"></span>
+      <span id="conn-label" role="status">Đang kết nối…</span>
+    </div>
+  </div>
+</aside>

@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -30,9 +31,11 @@ from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.service import ParsingService
+from memory_lab.drive import access, activity
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.retrieval.sparse import BM25Index
+from memory_lab.storage.filesystem.mime import is_indexable
 from memory_lab.storage.filesystem.store import FileStore, digest
 from memory_lab.storage.graph.store import FileGraphStore
 
@@ -49,6 +52,14 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
 
 MAX_ENTITY_WORDS = 5
 RUN_ID = re.compile(r"[0-9a-f]{64}")
+BULK_BATCH = 100  # documents locked at once in a bulk change; each lock is an open file
+
+Runs = dict[str, list[tuple[str, dict]]]  # document_id -> (run id, manifest)
+
+
+def _batches(identities: list[str]) -> list[list[str]]:
+    ordered = sorted(set(identities))
+    return [ordered[start:start + BULK_BATCH] for start in range(0, len(ordered), BULK_BATCH)]
 
 
 def _expired(doc: dict) -> bool:
@@ -93,6 +104,7 @@ class DocumentPipeline:
         self.sparse_index = sparse_index or BM25Index(store)
         self.graph: DocumentGraph = graph or FileGraphStore(store)
         self.trash_days = 30
+        self.max_index_bytes = 50 * 1024 * 1024
 
     def configure_embedding(self, embedding: EmbeddingProvider, embedding_identity: str) -> None:
         """Hot-swap the active embedding provider and namespace without restarting."""
@@ -105,6 +117,7 @@ class DocumentPipeline:
         if config.overlap >= config.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
         doc = self.store.document(identity, document_version)
+        self._require_indexable(doc)
         config = resolve_auto(config, doc.filename)
         if config.chunker == "hybrid" and config.parser != "docling":
             raise ValueError("Hybrid chunking requires Docling")
@@ -121,10 +134,20 @@ class DocumentPipeline:
         return doc, config, spec, run_id
 
     def require_active(self, identity: str, version: str) -> Document:
+        """What processing needs: an indexable document outside the trash that the caller may change."""
+        access.current(self.store).require_file(identity, edit=True)
         doc = self.store.document(identity, version)
         if doc.status == "trashed":
             raise ValueError("Document is in the trash: restore it first")
+        self._require_indexable(doc)
         return doc
+
+    def _require_indexable(self, doc: Document) -> None:
+        if not is_indexable(doc, self.max_index_bytes):
+            raise ValueError(
+                f"“{doc.filename}” chỉ lưu trữ: chỉ đọc được PDF, DOCX, Markdown, text, HTML và mã nguồn "
+                f"không quá {self.max_index_bytes // (1024 * 1024)} MB (MAX_INDEX_BYTES)."
+            )
 
     def prepare_run(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
         """Validate config and write initial manifest for background processing."""
@@ -182,7 +205,7 @@ class DocumentPipeline:
             try:
                 manifest = self._process(identity, document_version, config)
             finally:
-                self._hide_if_trashed(identity, document_version)
+                self._catch_up(identity, document_version)
             span.update(pipeline_run_id=manifest.get("pipeline_run_id"), chunk_count=manifest.get("chunk_count"))
             return manifest
 
@@ -218,6 +241,8 @@ class DocumentPipeline:
             self.store.put(f"{prefix}/manifest.json", manifest)
             try:
                 chunks, enrichment_summary = self._artifacts(doc, config, prefix, run_id, manifest)
+                # Stored chunks can predate a rename or new tags.
+                chunks = self._with_metadata(self.store.document(identity, document_version), chunks, prefix)
                 self._persist_progress(prefix, manifest, stage="index", progress=88, stage_status="running")
                 latest = self.latest_runs()
                 manifest["reused_vectors"] = self.indexing.index(
@@ -436,22 +461,80 @@ class DocumentPipeline:
             raise FileNotFoundError(f"Document not found: {identity}")
         return docs
 
-    def _set_index_status(self, doc: Document, status: DocumentStatus) -> None:
-        namespaces = {self.namespace}
+    def _runs_of(self, doc: Document) -> list[tuple[str, str, str]]:
+        """(run id, index namespace, status) of every run of this version."""
+        runs = []
         for path in self.store.path("runs").glob("*/manifest.json"):
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):  # being deleted, or damaged
                 continue
             if (manifest.get("document_id"), manifest.get("version")) == (doc.id, doc.version):
-                namespaces.add((manifest.get("config") or {}).get("embedding_namespace") or self.namespace)
-        chunks = {"document_id": doc.id, "version": doc.version}
-        for namespace in namespaces:
-            self.index.set_payload({"doc_status": status}, chunks, namespace)
-            self.sparse_index.set_payload({"doc_status": status}, chunks, namespace)
+                namespace = (manifest.get("config") or {}).get("embedding_namespace") or self.namespace
+                runs.append((path.parent.name, namespace, manifest.get("status") or ""))
+        return runs
 
-    def _hide_if_trashed(self, identity: str, version: str) -> None:
-        """A run adds its chunks as active; the document may have been trashed while it worked.
+    def _set_payload(self, payload: dict, filters: dict[str, str], namespaces: set[str]) -> None:
+        for namespace in namespaces:
+            self.index.set_payload(payload, filters, namespace)
+            self.sparse_index.set_payload(payload, filters, namespace)
+
+    def _set_index_status(self, doc: Document, status: DocumentStatus) -> None:
+        namespaces = {self.namespace, *(namespace for _run, namespace, _status in self._runs_of(doc))}
+        self._set_payload({"doc_status": status}, {"document_id": doc.id, "version": doc.version}, namespaces)
+
+    def sync_metadata(self, doc: Document) -> None:
+        """Copy the name and tags of ``doc`` onto its indexed chunks and the chunks stored by its runs.
+
+        The caller holds the lock of the document.
+        """
+        runs = self._runs_of(doc)
+        namespaces = {self.namespace, *(namespace for _run, namespace, _status in runs)}
+        filters = {"document_id": doc.id, "version": doc.version}
+        # Also reaches runs whose stored chunks were invalidated but are still indexed.
+        self._set_payload({"filename": doc.filename, "tags": doc.tags}, filters, namespaces)
+        self._sync_runs(doc, runs)
+
+    def _sync_runs(self, doc: Document, runs: list[tuple[str, str, str]]) -> None:
+        for run_id, namespace, status in runs:
+            # A working run holds its lock until it ends, and then catches up by itself (_catch_up).
+            if status != "processing":
+                with self.store.lock(run_id):
+                    self._sync_run(doc, run_id, namespace)
+
+    def _sync_run(self, doc: Document, run_id: str, namespace: str) -> None:
+        key = f"runs/{run_id}/chunks.json"
+        if not self.store.path(key).exists():
+            return
+        rows = self.store.get(key)
+        changes = self._metadata_changes(doc, rows[0]) if rows else {}
+        if not changes:
+            return
+        filters = {"document_id": doc.id, "version": doc.version, "pipeline_run_id": run_id}
+        self._set_payload(changes, filters, {namespace})
+        self.store.put(key, [{**row, **changes} for row in rows])  # last: after an error this repeats
+
+    @staticmethod
+    def _metadata_changes(doc: Document, chunk: dict) -> dict:
+        changes: dict = {}
+        if chunk.get("filename") != doc.filename:
+            changes["filename"] = doc.filename
+            if chunk.get("title") == Path(chunk.get("filename") or "").stem:  # no heading: the name is the title
+                changes["title"] = Path(doc.filename).stem
+        if chunk.get("tags") != doc.tags:
+            changes["tags"] = doc.tags
+        return changes
+
+    def _with_metadata(self, doc: Document, chunks: list[Chunk], prefix: str) -> list[Chunk]:
+        changes = self._metadata_changes(doc, chunks[0].model_dump())
+        if not changes:
+            return chunks
+        chunks = [chunk.model_copy(update=changes) for chunk in chunks]
+        self.store.put(f"{prefix}/chunks.json", [chunk.model_dump() for chunk in chunks])
+        return chunks
+
+    def _catch_up(self, identity: str, version: str) -> None:
+        """A run indexes chunks as active; the document may have been trashed or renamed while it worked.
 
         Runs outside the run's own lock: deleting a document takes its lock first, then those of its runs.
         """
@@ -462,22 +545,28 @@ class DocumentPipeline:
                 return
             if doc.status == "trashed":
                 self._set_index_status(doc, "trashed")
+            self._sync_runs(doc, self._runs_of(doc))
 
     def _set_status(self, identity: str, version: str | None, status: DocumentStatus, purge_after: str | None) -> list[str]:
         """Indexes first, metadata last: after an error the same call can be repeated."""
+        trashed_at = utc_now_iso() if status == "trashed" else None
         changed = []
+        access.current(self.store).require_file(identity, edit=True)
         with self.store.lock(identity):
             for doc in self._versions(identity, version):
                 if doc.status != status:
                     self._set_index_status(doc, status)
                     try:
-                        self.store.save_document(doc.model_copy(update={"status": status, "purge_after": purge_after}))
+                        changes = {"status": status, "purge_after": purge_after, "trashed_at": trashed_at}
+                        self.store.save_document(doc.model_copy(update=changes), keep_order=True)
                     except Exception:
                         self._set_index_status(doc, doc.status)
                         raise
                     changed.append(doc.version)
                 elif status == "active":  # repairs an index that a crash left behind
                     self._set_index_status(doc, status)
+        if changed:
+            activity.record("trashed" if status == "trashed" else "restored", identity)
         return sorted(changed)
 
     def trash_document(self, identity: str, version: str | None = None) -> dict:
@@ -506,15 +595,107 @@ class DocumentPipeline:
                 logger.exception("purge_failed", extra={"document_id": doc["id"]})
         return purged
 
-    def delete_document(self, identity: str, version: str | None = None, *, only_expired: bool = False) -> dict:
+    # --- Bulk changes: one scan of the runs, one change per index ----------------------------
+
+    def _runs_by_document(self) -> Runs:
+        runs: Runs = {}
+        for path in self.store.path("runs").glob("*/manifest.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # being deleted, or damaged
+                continue
+            runs.setdefault(manifest.get("document_id"), []).append((path.parent.name, manifest))
+        return runs
+
+    def _namespaces(self, identities: list[str], runs: Runs) -> set[str]:
+        found = (
+            (manifest.get("config") or {}).get("embedding_namespace")
+            for identity in identities for _run_id, manifest in runs.get(identity, [])
+        )
+        return {self.namespace, *(namespace for namespace in found if namespace)}
+
+    def trash_files(
+        self,
+        identities: list[str],
+        also: Callable[[list[Document]], dict] | None = None,
+        *,
+        patience: float | None = None,
+        into: list[str] | None = None,
+    ) -> list[str]:
+        """Trash every version of several files; returns those that had something left to trash.
+
+        ``also`` returns other metadata of one file (from its versions) that is written together with
+        the trashed status, so a file that could not be trashed keeps what it had. The caller has
+        checked that these files may be changed. After an error the same call can be repeated; with
+        ``patience``, ``Busy`` is raised when a file stays in use that long. ``into`` collects the files
+        trashed, also those before an error.
+        """
+        runs = self._runs_by_document()
+        trashed_at = utc_now_iso()
+        purge_after = utc_iso(datetime.now(UTC) + timedelta(days=self.trash_days))
+        status = {"status": "trashed", "purge_after": purge_after, "trashed_at": trashed_at}
+        trashed: list[str] = [] if into is None else into
+        for batch in _batches(identities):
+            with self.store.lock_all(batch, patience=patience):
+                files = {identity: docs for identity in batch if (docs := self.store.versions(identity))}
+                live = [identity for identity, docs in files.items() if any(d.status != "trashed" for d in docs)]
+                if live:  # indexes first, metadata last
+                    namespaces = self._namespaces(live, runs)
+                    self._set_payload({"doc_status": "trashed"}, {"document_id": live}, namespaces)
+                try:
+                    for identity, docs in files.items():
+                        changes = also(docs) if also else {}
+                        for doc in docs:
+                            own = changes if doc.status == "trashed" else {**status, **changes}
+                            if own:
+                                self.store.save_document(doc.model_copy(update=own), keep_order=True)
+                        if identity in live:
+                            trashed.append(identity)
+                            activity.record("trashed", identity)
+                except Exception:
+                    self._index_as_stored([identity for identity in live if identity not in trashed])
+                    raise
+        return trashed
+
+    def _index_as_stored(self, identities: list[str]) -> None:
+        """Set the index status of every version back to what its metadata says."""
+        for identity in identities:
+            for doc in self.store.versions(identity):
+                self._set_index_status(doc, doc.status)
+
+    def purge_trashed(self, identities: list[str]) -> list[str]:
+        """Delete for good the trashed versions of several files; returns the files that had some.
+
+        The caller has checked that these files may be changed. After an error the same call can be repeated.
+        """
+        runs = self._runs_by_document()
+        purged: list[str] = []
+        for batch in _batches(identities):
+            with self.store.lock_all(batch):  # no restore in between
+                doomed = {}
+                for identity in batch:
+                    versions = [doc.version for doc in self.store.versions(identity) if doc.status == "trashed"]
+                    if versions:
+                        doomed[identity] = versions
+                self._erase(doomed, runs)
+                purged.extend(doomed)
+        return purged
+
+    def delete_document(
+        self, identity: str, version: str | None = None, *, only_expired: bool = False, only_trashed: bool = False
+    ) -> dict:
         """Delete a document (or specific version) for good, its runs, and all indexed Qdrant/BM25 entries.
 
-        ``only_expired`` refuses a version that is no longer in the trash or not due yet.
+        ``only_expired`` refuses a version that is no longer in the trash or not due yet, ``only_trashed``
+        one that was restored.
         """
         doc_root = self.store.path(f"documents/{identity}")
         if not doc_root.exists():
             raise FileNotFoundError(f"Document not found: {identity}")
+        access.current(self.store).require_file(identity, edit=True)
         with self.store.lock(identity):  # no upload, trash or restore in between
+            if only_trashed and any(v.status != "trashed" for v in self._versions(identity, version)):
+                raise FileNotFoundError(f"Document is not in the trash: {identity}")
             return self._delete_document(identity, version, doc_root, only_expired)
 
     def _delete_document(self, identity: str, version: str | None, doc_root: Path, only_expired: bool) -> dict:
@@ -526,61 +707,72 @@ class DocumentPipeline:
         if only_expired and not all(_expired(self.store.document(identity, v).model_dump()) for v in versions_to_delete):
             raise FileNotFoundError(f"Document is not due to be purged: {identity}")
 
-        deleted_runs: list[str] = []
-        namespaces = {self.namespace}
-        runs_root = self.store.path("runs")
-        if runs_root.exists():
-            for manifest_path in list(runs_root.glob("*/manifest.json")):
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if manifest.get("document_id") != identity:
-                    continue
-                if version and manifest.get("version") != version:
-                    continue
-                run_id = manifest.get("pipeline_run_id") or manifest_path.parent.name
-                ns = (manifest.get("config") or {}).get("embedding_namespace")
-                if ns:
-                    namespaces.add(ns)
-                try:
-                    self.delete_run(run_id)
-                    deleted_runs.append(run_id)
-                except FileNotFoundError:
-                    pass
-
-        # Ensure any orphaned index entries for this document/version are also removed
-        index_filter = {"document_id": identity}
-        if version:
-            index_filter["version"] = version
-        for ns in namespaces:
-            if hasattr(self.index, "delete_by_filter"):
-                try:
-                    self.index.delete_by_filter(index_filter, ns)
-                except Exception:
-                    logger.warning("qdrant_delete_document_failed", extra={"document_id": identity})
-            if hasattr(self.sparse_index, "delete_by_filter"):
-                try:
-                    self.sparse_index.delete_by_filter(index_filter, ns)
-                except Exception:
-                    logger.warning("bm25_delete_document_failed", extra={"document_id": identity})
-        self._delete_from_graph(**index_filter)
-
-        for ver in versions_to_delete:
-            try:
-                self.store.delete_version(self.store.document(identity, ver))
-            except FileNotFoundError:  # directory without metadata
-                shutil.rmtree(doc_root / ver, ignore_errors=True)
-        # Clean up empty parent document folder
-        if doc_root.exists() and not any(doc_root.iterdir()):
-            shutil.rmtree(doc_root, ignore_errors=True)
-
+        deleted_runs = self._erase({identity: versions_to_delete}, self._runs_by_document())
         return {
             "deleted": True,
             "document_id": identity,
             "deleted_versions": versions_to_delete,
             "deleted_runs": deleted_runs,
         }
+
+    def _erase(self, doomed: dict[str, list[str]], runs: Runs) -> list[str]:
+        """Remove these versions, their runs and index entries. The caller holds the document locks.
+
+        Metadata goes last: after an error the same versions are still there to be deleted again.
+        """
+        namespaces = self._namespaces(list(doomed), runs)
+        whole: list[str] = []
+        partial: dict[str, list[str]] = {}
+        deleted_runs: list[str] = []
+        documents: list[Document] = []
+        for identity, versions in doomed.items():
+            root = self.store.path(f"documents/{identity}")
+            everything = all(p.name in versions for p in root.iterdir() if p.is_dir())
+            if everything:
+                whole.append(identity)
+            else:
+                partial[identity] = versions
+            for version in versions:
+                try:
+                    documents.append(self.store.document(identity, version))
+                except FileNotFoundError:  # directory without metadata
+                    shutil.rmtree(root / version, ignore_errors=True)
+            for run_id, manifest in runs.get(identity, []):
+                run_dir = self.store.path(f"runs/{run_id}")
+                if not run_dir.exists() or not (everything or manifest.get("version") in versions):
+                    continue
+                self._delete_stored_run(manifest, run_id)
+                with self.store.lock(run_id):
+                    self._delete_from_graph(run_id=run_id)
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                deleted_runs.append(run_id)
+
+        # By document, so that orphaned index entries go too.
+        for namespace in namespaces:
+            if whole:
+                self._drop_from_index({"document_id": whole}, namespace)
+            for identity, versions in partial.items():
+                self._drop_from_index({"document_id": identity, "version": versions}, namespace)
+        for identity in whole:
+            self._delete_from_graph(document_id=identity)
+        for identity, versions in partial.items():
+            for version in versions:
+                self._delete_from_graph(document_id=identity, version=version)
+
+        self.store.delete_versions(documents)
+        for identity in doomed:  # empty parent folders
+            root = self.store.path(f"documents/{identity}")
+            if root.exists() and not any(root.iterdir()):
+                shutil.rmtree(root, ignore_errors=True)
+        return deleted_runs
+
+    def _drop_from_index(self, filters: dict, namespace: str) -> None:
+        for name, index in (("qdrant", self.index), ("bm25", self.sparse_index)):
+            if hasattr(index, "delete_by_filter"):
+                try:
+                    index.delete_by_filter(filters, namespace)
+                except Exception:
+                    logger.warning("%s_delete_document_failed", name, extra={"namespace": namespace})
 
     def latest_runs(self) -> LatestRuns:
         """One manifest scan of the active namespace: newest completed run per version, newest version per document.
@@ -727,25 +919,31 @@ class DocumentPipeline:
         def select(hits: list[Evidence], count: int) -> list[Evidence]:
             return self._select_hits(hits, count, dedupe=should_dedupe, latest_only=latest_only)
 
+        excluded = access.current(self.store).excluded
+
+        def sparse(count: int) -> list[Evidence]:
+            return self._without(
+                excluded, lambda n: self.sparse_index.search(query, n, self.namespace, filters=filters), count
+            )
+
+        def dense(vector: list[float], count: int) -> list[Evidence]:
+            return self._without(excluded, lambda n: self._dense_search(vector, n, filters), count)
+
         if mode == "sparse":
-            raw = self.sparse_index.search(query, fetch_limit, self.namespace, filters=filters)
-            return select(raw, limit)
+            return select(sparse(fetch_limit), limit)
 
         if mode == "dense":
-            vector = self.embedding.embed([query])[0]
-            raw = self._dense_search(vector, fetch_limit, filters)
-            return select(raw, limit)
+            return select(dense(self.embedding.embed([query])[0], fetch_limit), limit)
 
         if mode == "graph":
-            return self._graph_search(query, limit, filters, latest_only, should_dedupe)
+            return self._graph_search(query, limit, filters, latest_only, should_dedupe, excluded)
 
         if mode == "hybrid":
             candidate_limit = max(fetch_limit * 2, 20)
-            sparse_hits = self.sparse_index.search(query, candidate_limit, self.namespace, filters=filters)
+            sparse_hits = sparse(candidate_limit)
             dense_hits: list[Evidence] = []
             try:
-                vector = self.embedding.embed([query])[0]
-                dense_hits = self._dense_search(vector, candidate_limit, filters)
+                dense_hits = dense(self.embedding.embed([query])[0], candidate_limit)
             except Exception as exc:
                 logger.warning("hybrid_search_dense_unavailable_falling_back_to_sparse")
                 action_log.record("search", "documents.hybrid.dense_fallback", status="error", error=f"{type(exc).__name__}: {exc}")
@@ -759,8 +957,27 @@ class DocumentPipeline:
 
         raise ValueError(f"Unsupported search mode: {mode}")
 
+    @staticmethod
+    def _without(
+        excluded: frozenset[str], search: Callable[[int], list[Evidence]], count: int
+    ) -> list[Evidence]:
+        """``count`` hits of ``search(n)`` outside ``excluded`` documents, asking for more while some are left."""
+        asked = count
+        while True:
+            raw = search(asked)
+            kept = [hit for hit in raw if hit.chunk.document_id not in excluded]
+            if len(kept) >= count or len(raw) < asked:
+                return kept[:count]
+            asked *= 4
+
     def _graph_search(
-        self, query: str, limit: int, filters: dict[str, str] | None, latest_only: bool, dedupe: bool
+        self,
+        query: str,
+        limit: int,
+        filters: dict[str, str] | None,
+        latest_only: bool,
+        dedupe: bool,
+        excluded: frozenset[str],
     ) -> list[Evidence]:
         """Chunks that mention entities named in the query, in the newest run of each version."""
         words = normalize_name(query).split()
@@ -773,7 +990,7 @@ class DocumentPipeline:
         run_ids = [
             run_id
             for (document_id, version), run_id in latest.runs.items()
-            if not latest_only or latest.versions[document_id] == version
+            if document_id not in excluded and (not latest_only or latest.versions[document_id] == version)
         ]
         if filters and filters.get("pipeline_run_id"):
             run_ids = [r for r in (filters["pipeline_run_id"],) if RUN_ID.fullmatch(r)]  # it becomes a file path

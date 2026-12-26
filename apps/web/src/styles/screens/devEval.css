@@ -1,0 +1,13 @@
+/* Eval: two forms side by side, then the reports. */
+.ml-dev__forms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 20px; align-items: start; }
+.ml-dev__form { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.ml-dev__field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ml-dev__field textarea { inline-size: 100%; }
+.ml-dev__pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+.ml-dev__reports-head { justify-content: space-between; flex-wrap: wrap; }
+#eval-reports-list > .ds-stack { padding: 16px; }
+#eval-reports-list > .ds-empty { border: none; }
+.ml-dev__report { flex-wrap: wrap; cursor: pointer; }
+.ml-dev__report:last-child { border-bottom: none; }
+.ml-dev__report-name { flex: 1 1 220px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.ml-dev__compare { max-height: 420px; border-top: var(--keyline-border-style); }

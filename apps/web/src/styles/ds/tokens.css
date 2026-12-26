@@ -1,0 +1,206 @@
+/* Memory Lab design tokens (light + dark). Every colour in the app comes from here.
+   Loaded after bundle.css, with the same specificity, so these values win over the ones the kit repeats.
+   The theme script always sets data-theme="light" or "dark" on <html>. */
+
+/* Key colour: change the primary colour in these two blocks and nowhere else.
+   (The kit's high-contrast variants in bundle.css still use their own blue.) */
+:root,
+:root[data-theme='light'] {
+  --keyColor: #007aff;
+  --keyColor-rollover: #0045b7;
+  --keyColor-pressed: #005cd7;
+  --keyColor-disabled: rgba(0, 122, 255, 0.35);
+  --keyColor-rgb: 0, 122, 255;
+  /* The key and status colours when they are TEXT (WCAG AA on white, grey and their own tints).
+     The colours above and the --system* ones stay for fills, icons and dots. */
+  --keyColor-text: #005ebc;
+  --systemRed-text: #b80018;
+  --systemGreen-text: #116b27;
+  --systemOrange-text: #8a4b00;
+  --systemPurple-text: #7d2aab;
+  /* Fill under white text on a destructive button. */
+  --destructiveBG: #d70015;
+}
+
+:root[data-theme='dark'] {
+  --keyColor: #0a84ff;
+  --keyColor-rollover: #47c1ff;
+  --keyColor-pressed: #38b2ff;
+  --keyColor-disabled: rgba(10, 132, 255, 0.5);
+  --keyColor-rgb: 10, 132, 255;
+  --keyColor-text: #52a8ff;
+  --systemRed-text: #ff7a72;
+  --systemGreen-text: #32d74b;
+  --systemOrange-text: #ff9f0a;
+  --systemPurple-text: #d28bfa;
+  --destructiveBG: #d70015;
+}
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+  --systemPrimary: rgba(0, 0, 0, 0.88);
+  --systemPrimary-vibrant: #1d1d1f;
+  --systemPrimary-onLight: rgba(0, 0, 0, 0.88);
+  --systemPrimary-onDark: hsla(0, 0%, 100%, 0.92);
+  --systemSecondary: rgba(0, 0, 0, 0.56);
+  --systemSecondary-vibrant: rgba(0, 0, 0, 0.56);
+  --systemSecondary-onLight: rgba(0, 0, 0, 0.56);
+  --systemSecondary-onDark: hsla(0, 0%, 100%, 0.64);
+  --systemTertiary: rgba(0, 0, 0, 0.48);
+  --systemTertiary-onLight: rgba(0, 0, 0, 0.48);
+  --systemTertiary-onDark: hsla(0, 0%, 100%, 0.4);
+  --systemQuaternary: rgba(0, 0, 0, 0.1);
+  --systemQuinary: rgba(0, 0, 0, 0.05);
+  --systemRed: #ff3b30;
+  --systemOrange: #ff9500;
+  --systemYellow: #ffcc00;
+  --systemGreen: #28cd41;
+  --systemMint: #00c7be;
+  --systemTeal: #59adc4;
+  --systemCyan: #55bef0;
+  --systemBlue: #007aff;
+  --systemIndigo: #5856d6;
+  --systemPurple: #af52de;
+  --systemPink: #ff2d55;
+  --systemBrown: #a2845e;
+  --systemGray: #8e8e93;
+  --systemGray2: #aeaeb2;
+  --systemGray3: #c7c7cc;
+  --systemGray4: #d1d1d6;
+  --systemGray5: #e5e5ea;
+  --systemGray6: #f2f2f7;
+  --pageBG: #ffffff;
+  --pageBg: #f5f5f7;
+  --shelfBG: rgba(0, 0, 0, 0.05);
+  --opaqueShelfBG: #f2f2f2;
+  --footerBg: #f2f2f2;
+  --navSidebarBG: rgba(60, 60, 67, 0.03);
+  --navSidebarSelectedState: rgba(60, 60, 67, 0.1);
+  --mobileNavigationBG: #ffffff;
+  --labelDivider: rgba(0, 0, 0, 0.15);
+  --contextMenuBorderColor: rgba(0, 0, 0, 0.15);
+  --searchBarBorderColor: rgba(0, 0, 0, 0.15);
+  --cardHoverColor: hsla(240, 3%, 49%, 0.25);
+  --modalScrimColor: rgba(0, 0, 0, 0.45);
+  --lockupChinScrim: rgba(0, 0, 0, 0.2);
+  --segmentedControlBG: hsla(240, 4%, 48%, 0.12);
+  --segmentedControlSelectedBG: #ffffff;
+  --segmentedControlSelectedBorder: rgba(0, 0, 0, 0.15);
+  --modalCloseButtonBGColor: #e8e8ed;
+  --modalCloseButtonBGColor-rollover: #ececf0;
+  --modalCloseButtonBGColor-pressed: #dfdfe4;
+  --material-ultrathin: hsla(120, 0%, 96%, 0.36);
+  --material-thin: hsla(0, 0%, 96%, 0.48);
+  --material-medium: hsla(0, 0%, 96%, 0.6);
+  --material-thick: hsla(120, 0%, 96%, 0.72);
+  --material-ultrathick: hsla(0, 0%, 96%, 0.84);
+  --material-header: hsla(0, 0%, 100%, 0.8);
+  --material-fallback: hsla(0, 0%, 100%, 0.97);
+  --shadow-dialog-color: rgba(0, 0, 0, 0.25);
+  --shadow-radiosity-color: rgba(0, 0, 0, 0.1);
+  --shadow-small: 0 3px 9px rgba(0, 0, 0, 0.08);
+  --shadow-medium: 0 3px 20px rgba(0, 0, 0, 0.08);
+  --shadow-app-icon-border: 0 0 0 1px rgba(0, 0, 0, 0.1);
+  /* Paper of a previewed page stays white in both themes. */
+  --paperBG: #ffffff;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --systemPrimary: hsla(0, 0%, 100%, 0.92);
+  --systemPrimary-vibrant: #f5f5f7;
+  --systemPrimary-onLight: rgba(0, 0, 0, 0.88);
+  --systemPrimary-onDark: hsla(0, 0%, 100%, 0.92);
+  --systemSecondary: hsla(0, 0%, 100%, 0.64);
+  --systemSecondary-vibrant: #a1a1a6;
+  --systemSecondary-onLight: rgba(0, 0, 0, 0.56);
+  --systemSecondary-onDark: hsla(0, 0%, 100%, 0.64);
+  --systemTertiary: hsla(0, 0%, 100%, 0.4);
+  --systemTertiary-onLight: rgba(0, 0, 0, 0.48);
+  --systemTertiary-onDark: hsla(0, 0%, 100%, 0.4);
+  --systemQuaternary: hsla(0, 0%, 100%, 0.1);
+  --systemQuinary: hsla(0, 0%, 100%, 0.05);
+  --systemRed: #ff453a;
+  --systemOrange: #ff9f0a;
+  --systemYellow: #ffd60a;
+  --systemGreen: #32d74b;
+  --systemMint: #63e6e2;
+  --systemTeal: #6ac4dc;
+  --systemCyan: #5ac8f5;
+  --systemBlue: #0a84ff;
+  --systemIndigo: #5e5ce6;
+  --systemPurple: #bf5af2;
+  --systemPink: #ff375f;
+  --systemBrown: #ac8e68;
+  --systemGray: #98989d;
+  --systemGray2: #636366;
+  --systemGray3: #48484a;
+  --systemGray4: #3a3a3c;
+  --systemGray5: #2c2c2e;
+  --systemGray6: #1c1c1e;
+  --pageBG: #1f1f1f;
+  --pageBg: #151515;
+  --shelfBG: hsla(0, 0%, 100%, 0.05);
+  --opaqueShelfBG: #2b2b2b;
+  --footerBg: #323232;
+  --navSidebarBG: rgba(235, 235, 245, 0.03);
+  --navSidebarSelectedState: rgba(235, 235, 245, 0.1);
+  --mobileNavigationBG: #2e2e2e;
+  --labelDivider: hsla(0, 0%, 100%, 0.1);
+  --contextMenuBorderColor: hsla(0, 0%, 100%, 0.1);
+  --searchBarBorderColor: hsla(0, 0%, 100%, 0.15);
+  --cardHoverColor: hsla(240, 3%, 49%, 0.41);
+  --modalScrimColor: rgba(0, 0, 0, 0.45);
+  --lockupChinScrim: rgba(0, 0, 0, 0.2);
+  --segmentedControlBG: hsla(240, 4%, 48%, 0.24);
+  --segmentedControlSelectedBG: #636366;
+  --segmentedControlSelectedBorder: rgba(0, 0, 0, 0.15);
+  --modalCloseButtonBGColor: #333336;
+  --modalCloseButtonBGColor-rollover: #37373a;
+  --modalCloseButtonBGColor-pressed: #2f2f32;
+  --material-ultrathin: rgba(40, 40, 40, 0.4);
+  --material-thin: rgba(40, 40, 40, 0.5);
+  --material-medium: rgba(40, 40, 40, 0.6);
+  --material-thick: rgba(40, 40, 40, 0.7);
+  --material-ultrathick: rgba(40, 40, 40, 0.8);
+  --material-header: rgba(30, 30, 30, 0.8);
+  --material-fallback: rgba(31, 31, 31, 0.97);
+  --shadow-dialog-color: rgba(0, 0, 0, 0.55);
+  --shadow-radiosity-color: rgba(0, 0, 0, 0.3);
+  --shadow-small: 0 3px 9px rgba(0, 0, 0, 0.08);
+  --shadow-medium: 0 3px 20px rgba(0, 0, 0, 0.08);
+  --shadow-app-icon-border: 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+:root {
+  --sidebar-width: 260px;
+  --bodyGutter: 25px;
+  --moduleGutter: 30px;
+  --grid-row-gap-compact: 20px;
+  --grid-row-gap-default: 24px;
+  --ds-control-height-sm: 28px;
+  --ds-control-height: 34px;
+  --ds-control-height-lg: 42px;
+  --ds-control-px: 12px;
+  --ds-card-pad: 16px;
+  --ds-row-py: 10px;
+  --ds-row-px: 12px;
+  --ds-gap-xs: 6px;
+  --ds-gap-sm: 10px;
+  --ds-gap-md: 16px;
+  --ds-gap-lg: 24px;
+  --radius-xsmall: 5px;
+  --radius-small: 9px;
+  --radius-medium: 12px;
+  --radius-large: 17px;
+  --radius-xlarge: 24px;
+  --radius-app-icon: 23%;
+  --radius-pill: 9999px;
+  --z-default: 1;
+  --z-bubbles: 50;
+  --z-gpu: 1001;
+  --z-web-chrome: 9901;
+  --z-contextual-menus: 9951;
+  --z-modal: 10001;
+}

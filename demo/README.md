@@ -1,18 +1,18 @@
 # Demo: một vòng Memory Lab
 
-Luồng demo đi qua các màn chính của Memory Lab trên bộ dữ liệu mẫu tự tạo: sổ tay vận hành của một hệ thống giao hàng giả định ("Giao hàng Nhanh"). Ảnh chụp ở độ phân giải 1440×900, theo đúng thứ tự dưới đây.
+Luồng demo đi qua các màn chính của Memory Lab trên bộ dữ liệu mẫu tự tạo: sổ tay vận hành của một hệ thống giao hàng giả định ("Giao hàng Nhanh"). Ảnh chụp ở độ phân giải 1440×900.
 
 Dữ liệu mẫu nằm trong [`sample-data/`](sample-data) (4 tệp tải lên) và [`sample-site/`](sample-site) (trang web 3 trang để nạp từ URL). Tên người và hệ thống trong đó đều là bịa.
 
 ## 1. Bắt đầu: kho trống
 
-Màn Hỏi là trang chủ: một ô tìm kiếm hợp nhất cho tài liệu và ký ức.
+Màn Hỏi là trang chủ. Khi kho chưa có gì, nó gợi ý ba cách bắt đầu: tải tệp, nạp trang web, ghi ký ức.
 
 ![Trang chủ khi chưa có dữ liệu](screenshots/01-trang-chu-trong.png)
 
 ## 2. Tải tài liệu lên một bank
 
-Ở màn Tài liệu, chọn bank `giao-hang` và gắn nhãn `vận hành, nội bộ` trước khi thả tệp.
+Ở màn Chỉ mục & metadata, bấm "Tải tệp lên", chọn bank `giao-hang` và gắn nhãn `vận hành, nội bộ` trước khi thả tệp.
 
 ![Chọn bank và nhãn trước khi tải lên](screenshots/02-tai-lieu-truoc-khi-tai-len.png)
 
@@ -26,23 +26,33 @@ Mở một tài liệu để xem mục lục theo heading, chủ đề chính, t
 
 ![Chi tiết tài liệu sổ tay vận hành](screenshots/04-chi-tiet-tai-lieu.png)
 
-## 4. Nạp tài liệu từ một trang web
+## 4. Tệp: kho file của nhóm
 
-Bấm "Thêm từ URL", nhập địa chỉ, chọn độ sâu đi theo liên kết, số trang tối đa, lịch tự cập nhật, bank và nhãn.
+Màn Tệp nhận mọi loại tệp, có thư mục, phiên bản và chia sẻ. Nhãn "Tìm được" là tệp đã vào chỉ mục, "Chỉ lưu trữ" là tệp chỉ cất và xem trước.
+
+![Màn Tệp](screenshots/23-tep.png)
+
+Mở một tệp để xem trước, kèm ranh giới đoạn, thông tin, hoạt động và nút "Hỏi về tệp này".
+
+![Xem trước một tệp](screenshots/24-xem-truoc-tep.png)
+
+## 5. Nạp tài liệu từ một trang web
+
+Ở Chỉ mục & metadata, bấm "Thêm nguồn web", nhập địa chỉ, chọn độ sâu đi theo liên kết, số trang tối đa, lịch tự cập nhật, bank và nhãn.
 
 ![Form nạp trang web](screenshots/05-nap-trang-web.png)
 
-Nguồn web hiện ở mục "Nguồn web" (3 trang đã nạp). Lọc "Từ web" để chỉ xem các trang lấy về, mỗi trang là một tài liệu riêng.
+Nguồn web hiện ở mục "Nguồn đưa vào chỉ mục" (3 trang đã nạp). Lọc "Từ web" để chỉ xem các trang lấy về, mỗi trang là một tài liệu riêng.
 
 ![Nguồn web và các trang đã nạp](screenshots/06-nguon-web-va-trang-da-nap.png)
 
-## 5. Ghi ký ức
+## 6. Ghi ký ức
 
 Màn Ký ức ghi nhanh các ghi chú và xếp theo dòng thời gian. Thực thể trong mỗi ghi chú được nhận ra và hiện thành nhãn bấm được.
 
 ![Dòng thời gian ký ức](screenshots/07-ky-uc-dong-thoi-gian.png)
 
-## 6. Tìm kiếm hợp nhất, bộ lọc và trích dẫn
+## 7. Tìm kiếm hợp nhất, bộ lọc và trích dẫn
 
 Trang chủ giờ có tài liệu và ký ức gần đây.
 
@@ -60,7 +70,7 @@ Bấm một kết quả để mở ngăn đọc: đoạn trước làm ngữ c�
 
 ![Ngăn đọc với trích dẫn nguồn](screenshots/11-trich-dan-nguon.png)
 
-## 7. Khám phá kho tri thức
+## 8. Tri thức
 
 Bản đồ chủ đề gom các đoạn từ tài liệu và ký ức thành cụm, kèm thực thể chính và đoạn tiêu biểu.
 
@@ -74,7 +84,7 @@ Bảng thực thể liệt kê thực thể, loại, số lần nhắc và câu 
 
 ![Bảng thực thể](screenshots/14-kham-pha-bang-thuc-the.png)
 
-## 8. Cài đặt chiến lược và dung lượng
+## 9. Cài đặt chiến lược và dung lượng
 
 Bật tắt rerank, decision (phân loại ký ức), cách tìm tài liệu, chiến lược ký ức, MMR, trình đọc, cách chia đoạn, đơn vị và kích thước đoạn, tiêu đề ngữ cảnh và trích thực thể. Tìm kiếm đổi ngay sau khi lưu.
 
@@ -84,7 +94,7 @@ Kho tệp gốc cho biết đang lưu ở đâu (ổ đĩa hoặc S3) và dung l
 
 ![Dung lượng đã dùng](screenshots/16-cai-dat-dung-luong.png)
 
-## 9. Thùng rác và khôi phục
+## 10. Thùng rác và khôi phục
 
 Xoá một tài liệu sẽ chuyển nó vào thùng rác: ẩn khỏi tìm kiếm, tự xoá hẳn sau 30 ngày.
 
@@ -94,7 +104,7 @@ Bấm "Khôi phục" để đưa tài liệu trở lại.
 
 ![Tài liệu đã khôi phục](screenshots/18-da-khoi-phuc.png)
 
-## 10. Công cụ nhà phát triển
+## 11. Công cụ nhà phát triển
 
 Bật "Chế độ nhà phát triển" trong Cài đặt để hiện thêm bốn màn.
 

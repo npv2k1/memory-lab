@@ -1,0 +1,74 @@
+<section id="screen-docs" hidden>
+  <div id="docs-list-view" class="ml-content idx">
+    <header class="idx-header">
+      <div class="idx-header__text">
+        <h1 class="ds-text-large-title-em">Chỉ mục &amp; metadata</h1>
+        <p class="ds-text-title-3 ds-fg-secondary">Memory Lab đọc tệp trong Drive và trang web, chia đoạn, gắn metadata, trích thực thể rồi đưa vào tri thức.</p>
+      </div>
+      <div class="idx-header__actions">
+        <button type="button" class="ds-btn ds-btn--secondary" id="btn-toggle-web-form" aria-haspopup="dialog">Thêm nguồn web</button>
+        <button type="button" class="ds-btn ds-btn--primary" id="btn-pick-files" aria-haspopup="dialog">Tải tệp lên</button>
+      </div>
+    </header>
+    <input id="doc-file-input" type="file" multiple hidden accept=".pdf,.docx,.txt,.md,.html,.py,.js,.jsx,.ts,.tsx,.go,.rs,.java" />
+
+    <div id="idx-pipeline"></div>
+    <div id="idx-stats" class="idx-stats"></div>
+
+    <section class="idx-section" aria-labelledby="idx-sources-label">
+      <h2 class="ml-section-label" id="idx-sources-label">Nguồn đưa vào chỉ mục</h2>
+      <div class="ml-group idx-sources">
+        <div id="idx-spaces"></div>
+        <div id="web-sources" hidden>
+          <div id="web-sources-list"></div>
+        </div>
+        <div class="ml-row" id="idx-memory-source"></div>
+      </div>
+    </section>
+
+    <div id="idx-toolbar" class="idx-toolbar" hidden>
+      <div class="idx-toolbar__row">
+        <div class="ds-search idx-search">
+          <svg class="ds-search__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><line x1="20" y1="20" x2="16.5" y2="16.5" /></svg>
+          <input id="idx-search" type="search" class="ds-input ds-search__input" placeholder="Lọc theo tên, nhãn, địa chỉ" aria-label="Lọc tệp theo tên, nhãn, địa chỉ" autocomplete="off" />
+        </div>
+        <div class="ds-select-wrap idx-sort">
+          <select id="idx-sort" class="ds-select" aria-label="Sắp xếp">
+            <option value="updated">Mới cập nhật</option>
+            <option value="name">Tên A đến Z</option>
+            <option value="chunks">Nhiều đoạn nhất</option>
+            <option value="entities">Nhiều thực thể nhất</option>
+          </select>
+          <svg class="ds-select-wrap__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+        </div>
+        <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="idx-select" aria-pressed="false">Chọn</button>
+      </div>
+      <div class="idx-toolbar__row">
+        <div id="idx-state-filter" class="idx-chips" role="group" aria-label="Lọc theo trạng thái"></div>
+        <div id="docs-source-filter" class="idx-chips idx-chips--source" role="group" aria-label="Lọc theo nguồn" hidden>
+          <button type="button" class="ml-pill-btn" data-docs-source="" aria-pressed="true">Mọi nguồn</button>
+          <button type="button" class="ml-pill-btn" data-docs-source="upload" aria-pressed="false">Tải lên</button>
+          <button type="button" class="ml-pill-btn" data-docs-source="web" aria-pressed="false">Từ web</button>
+        </div>
+      </div>
+      <div id="idx-bulk" class="idx-bulk" hidden>
+        <span id="idx-bulk-count" class="ds-text-body-em" role="status"></span>
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" id="idx-bulk-all">Chọn tất cả</button>
+        <span class="idx-bulk__gap"></span>
+        <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" id="idx-bulk-options">Xử lý lại với tuỳ chọn…</button>
+        <button type="button" class="ds-btn ds-btn--primary ds-btn--sm" id="idx-bulk-run">Xử lý lại</button>
+      </div>
+    </div>
+
+    <div id="docs-list" class="idx-list">
+      <section class="idx-section" id="idx-attention" aria-labelledby="idx-attention-label" hidden>
+        <h2 class="ml-section-label" id="idx-attention-label">Đang xử lý và cần xem</h2>
+        <div class="ml-group" id="idx-attention-rows"></div>
+      </section>
+      <section class="idx-section" id="idx-main" aria-labelledby="idx-list-label">
+        <h2 class="ml-section-label" id="idx-list-label">Mới vào chỉ mục</h2>
+        <div id="idx-rows"></div>
+      </section>
+    </div>
+  </div>
+</section>

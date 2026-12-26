@@ -1,0 +1,110 @@
+---
+import { icon } from '../../lib/ui/icons';
+import { links } from '../../lib/core/router';
+---
+<section id="screen-ask" class="ask" hidden>
+  <div id="ask-column" class="ask-column">
+    <div id="ask-onboarding" class="ask-onboarding" hidden></div>
+
+    <div id="ask-main" class="ask-main">
+      <div class="ask-top">
+        <header class="ask-title">
+          <h1 class="ds-text-header-em">Bạn muốn tìm gì?</h1>
+          <p class="ds-text-title-3 ds-fg-secondary ask-lead">Hỏi cả kho tri thức của nhóm: tệp đã lập chỉ mục, ký ức và thực thể, kèm đoạn trích và nguồn.</p>
+        </header>
+
+        <form id="ask-form" class="ds-search ask-search" role="search">
+          <Fragment set:html={icon('search', { size: 18, className: 'ds-search__icon' })} />
+          <label for="ask-input" class="ds-sr-only">Câu hỏi hoặc từ khoá</label>
+          <input id="ask-input" class="ds-input ds-search__input" type="search" autocomplete="off" maxlength="10000" placeholder="Hỏi bất cứ điều gì, ví dụ: quy trình xử lý sự cố Dispatch Service" />
+          <span class="ask-search__tail">
+            <span class="ds-kbd" aria-hidden="true">⌘K</span>
+            <button type="submit" class="ds-btn ds-btn--primary ds-btn--sm ask-search__go">Tìm</button>
+            <button type="button" class="ds-search__clear" id="btn-clear-ask" aria-label="Xoá tìm kiếm" hidden>
+              <Fragment set:html={icon('close', { size: 12 })} />
+            </button>
+          </span>
+        </form>
+
+        <div class="ask-scopebar">
+          <div id="ask-scope"></div>
+          <span class="ask-scopebar__rule" aria-hidden="true"></span>
+          <div id="ask-pills" class="ask-pills"></div>
+        </div>
+
+        <!-- Only visible in developer mode -->
+        <div id="ask-dev-controls" class="ask-dev" hidden>
+          <strong>Chế độ nhà phát triển</strong>
+          <label>
+            Tài liệu
+            <select id="ask-dev-doc-mode" class="ds-input">
+              <option value="hybrid" selected>Hybrid (RRF)</option>
+              <option value="dense">Dense Vector</option>
+              <option value="sparse">Sparse BM25</option>
+              <option value="graph">Đồ thị thực thể</option>
+            </select>
+          </label>
+          <label>
+            Ký ức
+            <select id="ask-dev-mem-strategy" class="ds-input">
+              <option value="hybrid" selected>Hybrid</option>
+              <option value="vector">Vector</option>
+              <option value="graph">Graph</option>
+              <option value="zero_token">Zero-token</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div id="ask-idle" class="ask-idle">
+        <div class="ask-recent">
+          <section>
+            <div class="ask-recent__head">
+              <h2 class="ds-text-title-2-em">Mới vào chỉ mục</h2>
+              <a class="ds-text-body-medium" id="btn-goto-docs-from-ask" href={links.index()}>Xem tất cả</a>
+            </div>
+            <div id="ask-recent-docs" class="ml-group"></div>
+          </section>
+          <section>
+            <div class="ask-recent__head">
+              <h2 class="ds-text-title-2-em">Ký ức gần đây</h2>
+              <a class="ds-text-body-medium" id="btn-goto-mem-from-ask" href={links.memory()}>Xem tất cả</a>
+            </div>
+            <div id="ask-recent-memories" class="ml-group"></div>
+          </section>
+        </div>
+        <div id="ask-suggest" class="ask-suggest"></div>
+      </div>
+
+      <div id="ask-results-wrap" class="ask-results" hidden>
+        <h2 class="ds-sr-only">Kết quả</h2>
+        <div class="ask-meta">
+          <span class="ask-meta__status">
+            <span class="ds-spinner ds-spinner--sm" id="ask-spinner" aria-hidden="true" hidden></span>
+            <span id="ask-results-summary" class="ds-text-callout ds-fg-secondary" role="status"></span>
+          </span>
+          <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" id="btn-clear-filters" hidden>Xoá bộ lọc</button>
+        </div>
+        <div id="ask-results-list" class="ask-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="drawer-backdrop" class="ask-backdrop" hidden></div>
+  <aside id="reading-drawer" class="ask-drawer" aria-labelledby="drawer-title" hidden>
+    <div class="ask-drawer__head">
+      <div class="ask-drawer__titles">
+        <h2 class="ds-text-title-3-em ds-truncate" id="drawer-title"></h2>
+        <p class="ds-text-callout ds-fg-secondary" id="drawer-subtitle"></p>
+      </div>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm ds-btn--rounded" id="btn-copy-cite" aria-label="Chép trích dẫn" title="Chép trích dẫn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M15 5V5a1 1 0 0 0-1-1H6a2 2 0 0 0-2 2v8a1 1 0 0 0 1 1" /></svg>
+      </button>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--icon ds-btn--sm ds-btn--rounded" id="btn-close-drawer" aria-label="Đóng ngăn đọc">
+        <Fragment set:html={icon('close', { size: 12 })} />
+      </button>
+    </div>
+    <div class="ask-drawer__body" id="drawer-body" tabindex="0"></div>
+    <div class="ask-drawer__foot" id="drawer-foot"></div>
+  </aside>
+</section>

@@ -1,0 +1,30 @@
+/* Embedding Atlas: canvas, overlays and the selected point. */
+.ml-dev__select { inline-size: 180px; }
+.ml-dev__atlas { position: relative; }
+#dev-atlas-canvas { display: block; width: 100%; height: 560px; cursor: grab; touch-action: pan-y; }
+#dev-atlas-canvas:active { cursor: grabbing; }
+#dev-atlas-canvas:focus-visible { outline-offset: -3px; }
+.ml-dev__overlay { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; background-color: var(--pageBG); }
+.ml-dev__overlay > .ds-stack { padding: 24px; }
+.ml-dev__overlay > .ds-empty { border: none; }
+.ml-dev__zoom { position: absolute; right: 16px; bottom: 16px; display: flex; border-radius: var(--radius-small); border: var(--keyline-border-style); overflow: hidden; }
+.ml-dev__tip {
+  position: absolute; z-index: 2;
+  width: max-content; max-width: min(280px, calc(100% - 16px));
+  padding: 8px 10px;
+  border-radius: var(--radius-small);
+  border: var(--keyline-border-style);
+  background-color: var(--material-fallback);
+  box-shadow: var(--shadow-medium);
+  font: var(--font-callout);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.ml-dev__tip > div { color: var(--systemSecondary); }
+.ml-dev__tip > p { margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.ml-dev__selected { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.ml-dev__selected-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.ml-dev__selected p { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 719.98px) {
+  #dev-atlas-canvas { height: 420px; }
+}
