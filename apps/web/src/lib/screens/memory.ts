@@ -1,199 +1,324 @@
+/** Ký ức: write a memory, read the timeline of one bank, filter it, delete from it. */
 import { apiFetch, jsonBody } from '../core/api';
-import { $, $input, $select, esc } from '../core/dom';
+import { $, $input, $select, delegate, esc } from '../core/dom';
 import { splitTags } from '../core/format';
 import { links, navigate, type Route } from '../core/router';
-import { isDevMode, refreshSummary } from '../core/store';
+import { getSpace, isDevMode, refreshSummary } from '../core/store';
+import { confirmDialog, promptDialog } from '../ui/dialog';
+import { icon } from '../ui/icons';
+import { openMenu } from '../ui/menu';
+import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
+import { connectionKey, memoryHref, type MemoryRecord } from './askData';
+import { shorten } from './askText';
+import { canEdit, DEFAULT_BANK, loadBanks, openBankMenu, type Banks } from './memoryBanks';
+import { entityKey, markClipped, timelineHtml } from './memoryView';
 
-let memoriesCache: any[] = [];
+const LIMIT = 500; // the most /memory/records returns
 
-async function loadMemories() {
-  try {
-    memoriesCache = await apiFetch('/memory/records?limit=300');
-    populateMemoryFilterDropdowns();
-    renderMemoryTimeline();
-  } catch (err: any) {
-    $('memory-timeline').innerHTML = `<div class="card empty-state"><div class="empty-title">Không thể tải ký ức</div><p class="empty-sub">${esc(err.message)}</p></div>`;
-  }
+type FilterKey = 'session' | 'tag' | 'entity';
+type Option = { value: string; label: string };
+const FILTERS: { key: FilterKey; title: string; options: (records: MemoryRecord[]) => [string, string][] }[] = [
+  { key: 'session', title: 'Phiên', options: (rs) => rs.map((r) => [r.session_id, r.session_id]) },
+  { key: 'tag', title: 'Nhãn', options: (rs) => rs.flatMap((r) => r.tags.map((t): [string, string] => [t, t])) },
+  { key: 'entity', title: 'Thực thể', options: (rs) => rs.flatMap((r) => r.entities.map((e): [string, string] => [entityKey(e), e.name])) },
+];
+
+let seq = 0; // a newer load makes older answers stale
+let bankId = DEFAULT_BANK;
+let banks: Banks | null = null;
+let records: MemoryRecord[] = [];
+let shown = ''; // connection and bank of `records`
+let loadError = '';
+const active: Record<FilterKey, Option | null> = { session: null, tag: null, entity: null };
+const expanded = new Set<string>();
+
+// ---------- Rendering ----------
+function matches(record: MemoryRecord, needle: string): boolean {
+  if (active.session && record.session_id !== active.session.value) return false;
+  if (active.tag && !record.tags.includes(active.tag.value)) return false;
+  if (active.entity && !record.entities.some((e) => entityKey(e) === active.entity!.value)) return false;
+  if (!needle) return true;
+  const text = `${record.content} ${record.session_id} ${record.tags.join(' ')} ${record.entities.map((e) => e.name).join(' ')}`;
+  return text.toLowerCase().includes(needle);
 }
 
-function populateMemoryFilterDropdowns() {
-  const sessions = Array.from(new Set(memoriesCache.map((m) => m.session_id).filter(Boolean))).sort();
-  const tags = Array.from(new Set(memoriesCache.flatMap((m) => m.tags || []))).sort();
-  const entities = Array.from(
-    new Map<string, string>(
-      memoriesCache.flatMap((m) => m.entities || []).map((e: any) => [e.normalized_name || e.name.toLowerCase(), e.name]),
-    ).entries(),
-  ).sort((a, b) => a[1].localeCompare(b[1]));
+const hasFilter = () => Boolean($input('mem-filter-q').value.trim() || active.session || active.tag || active.entity);
 
-  const fill = (id: string, defaultLabel: string, opts: [string, string][]) => {
-    const sel = $select(id);
-    const cur = sel.value;
-    sel.innerHTML = `<option value="">${defaultLabel}</option>` + opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
-    if (cur && opts.some(([v]) => v === cur)) sel.value = cur;
-  };
-
-  fill('mem-filter-session', 'Phiên: Tất cả', sessions.map((s) => [s, s]));
-  fill('mem-filter-tag', 'Nhãn: Tất cả', tags.map((t) => [t, `#${t}`]));
-  fill('mem-filter-entity', 'Thực thể: Tất cả', entities);
-}
-
-function timelineBucketLabel(iso: string): { key: string; label: string } {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return { key: '0000', label: 'Trước đó' };
-  const now = new Date();
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const itemDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const diffDays = Math.floor((startToday - itemDay) / 86400000);
-
-  if (diffDays <= 0) return { key: '9999-today', label: 'Hôm nay' };
-  if (diffDays === 1) return { key: '9998-yesterday', label: 'Hôm qua' };
-  if (diffDays <= 7) return { key: '9997-week', label: 'Tuần này' };
-  const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  return { key: ym, label: `Tháng ${d.getMonth() + 1}/${d.getFullYear()}` };
-}
-
-function renderMemoryTimeline() {
-  const q = $input('mem-filter-q').value.trim().toLowerCase();
-  const sess = $select('mem-filter-session').value;
-  const tag = $select('mem-filter-tag').value;
-  const ent = $select('mem-filter-entity').value;
-
-  const hasFilter = Boolean(q || sess || tag || ent);
-  $('btn-clear-mem-filters').hidden = !hasFilter;
-
-  const filtered = memoriesCache.filter((m) => {
-    if (sess && m.session_id !== sess) return false;
-    if (tag && !(m.tags || []).includes(tag)) return false;
-    if (ent && !(m.entities || []).some((e: any) => (e.normalized_name || e.name.toLowerCase()) === ent)) return false;
-    if (q) {
-      const hay = `${m.content} ${m.session_id} ${(m.tags || []).join(' ')} ${(m.entities || []).map((e: any) => e.name).join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
+function renderTimeline(): void {
   const wrap = $('memory-timeline');
-  if (!filtered.length) {
-    wrap.innerHTML = `
-      <div class="card empty-state">
-        <div class="empty-title">${hasFilter ? 'Không có ký ức nào khớp bộ lọc' : 'Chưa có ký ức nào được lưu'}</div>
-        <p class="empty-sub">${hasFilter ? 'Hãy thử bỏ bớt bộ lọc để xem lại toàn bộ dòng thời gian.' : 'Hãy gõ một ghi chú vào ô phía trên để bắt đầu xây dựng bộ nhớ của bạn.'}</p>
-      </div>
-    `;
+  $('btn-clear-mem-filters').hidden = !hasFilter();
+  if (loadError) {
+    wrap.innerHTML = errorState('Không thể tải ký ức', loadError, { retry: true });
     return;
   }
-
-  // Group into visual timeline buckets
-  const groups = new Map<string, { label: string; items: any[] }>();
-  const sorted = [...filtered].sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
-  for (const rec of sorted) {
-    const b = timelineBucketLabel(rec.timestamp);
-    if (!groups.has(b.key)) groups.set(b.key, { label: b.label, items: [] });
-    groups.get(b.key)!.items.push(rec);
+  const found = records.filter((r) => matches(r, $input('mem-filter-q').value.trim().toLowerCase()));
+  if (!found.length) {
+    wrap.innerHTML = hasFilter()
+      ? emptyState({ title: 'Không có ký ức nào khớp bộ lọc', description: 'Thử bỏ bớt bộ lọc để xem lại toàn bộ dòng thời gian.', iconName: 'searchOff' })
+      : emptyState({
+          title: 'Chưa có ký ức nào được lưu',
+          description: canEdit(banks, bankId) ? 'Gõ một ghi chú vào ô phía trên để bắt đầu.' : `Bank ${bankId} chưa có ký ức.`,
+          iconName: 'clock',
+        });
+    return;
   }
+  const truncated = records.length === LIMIT ? `<p class="ds-text-callout ds-fg-secondary">Chỉ hiện ${LIMIT} ký ức mới nhất.</p>` : '';
+  wrap.innerHTML = timelineHtml(found, expanded) + truncated;
+  markClipped(wrap);
+}
 
-  wrap.innerHTML = Array.from(groups.values())
-    .map(
-      (g) => `
-      <div class="timeline-group">
-        <div class="timeline-group-header">
-          <span class="timeline-group-title">${esc(g.label)} (${g.items.length})</span>
-          <span class="timeline-group-line"></span>
-        </div>
-        <div class="timeline-items">
-          ${g.items
-            .map((rec) => {
-              const timeStr = new Date(rec.timestamp).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
-              const dateStr = String(rec.timestamp || '').slice(0, 10);
-              const tagsHtml = (rec.tags || []).map((t: string) => `<span class="tag-pill">#${esc(t)}</span>`).join('');
-              const entsHtml = (rec.entities || [])
-                .slice(0, 6)
-                .map((e: any) => `<button type="button" class="entity-chip" data-jump-entity="${esc(e.normalized_name || e.name)}">${esc(e.name)}</button>`)
-                .join('');
-              return `
-                <article class="memory-card">
-                  <div class="memory-card-top">
-                    <span>${esc(dateStr)} · ${esc(timeStr)} · Phiên <strong>${esc(rec.session_id || 'default')}</strong></span>
-                    <button type="button" class="btn btn-ghost btn-sm" style="color:var(--danger);" data-del-mem="${esc(rec.id)}">Xoá</button>
-                  </div>
-                  <p class="memory-content">${esc(rec.content)}</p>
-                  ${tagsHtml || entsHtml ? `<div class="memory-footer">${tagsHtml}${entsHtml}</div>` : ''}
-                </article>
-              `;
-            })
-            .join('')}
-        </div>
-      </div>
-    `,
-    )
-    .join('');
+function renderPills(): void {
+  const chevron = icon('chevronDown', { size: 10 });
+  $('mem-filter-pills').innerHTML = FILTERS.map(({ key, title }) => {
+    const chosen = active[key];
+    if (!chosen) {
+      return `<button type="button" class="ml-pill-btn" id="mem-filter-${key}" data-filter="${key}" aria-haspopup="menu">${title} ${chevron}</button>`;
+    }
+    const text = `${title}: ${chosen.label}`;
+    return `<button type="button" class="ml-pill-btn" id="mem-filter-${key}" data-filter="${key}" aria-pressed="true" aria-label="Bỏ lọc ${esc(text)}" title="${esc(text)}">
+      <span class="ds-truncate mem-pill__text">${esc(`${title}: ${shorten(chosen.label, 30)}`)}</span> ${icon('close', { size: 10 })}
+    </button>`;
+  }).join('');
+}
 
-  wrap.querySelectorAll<HTMLButtonElement>('[data-jump-entity]').forEach((btn) => {
-    btn.addEventListener('click', () => navigate(links.explore('do-thi', btn.dataset.jumpEntity!)));
+/** What the composer and the header say about the current bank and choices. */
+function renderChrome(): void {
+  const editable = canEdit(banks, bankId);
+  $('memory-form').hidden = banks !== null && !editable;
+  $('mem-readonly').hidden = banks === null || editable;
+  $('mem-bank-label').textContent = `Bank: ${shorten(bankId, 24)}`;
+  $('mem-bank').title = `Bank: ${bankId}`;
+  const session = $input('mem-opt-session').value.trim() || 'default';
+  $('mem-session-label').textContent = `Phiên: ${shorten(session, 24)}`;
+  const tags = splitTags($input('mem-opt-tags').value);
+  $('mem-tags-label').textContent = tags.length ? `Nhãn: ${shorten(tags.join(', '), 24)}` : '+ Nhãn';
+}
+
+// ---------- Loading ----------
+async function load(): Promise<void> {
+  const current = ++seq;
+  const target = `${connectionKey()}|${bankId}`;
+  if (target !== shown) {
+    shown = target;
+    records = [];
+    banks = null;
+    loadError = '';
+    expanded.clear();
+    $('memory-timeline').innerHTML = skeleton(3);
+    renderChrome();
+  }
+  try {
+    const loadedBanks = await loadBanks();
+    // A bank that holds no memory yet would answer 404.
+    const list = loadedBanks.memory.includes(bankId)
+      ? await apiFetch<MemoryRecord[]>(`/memory/records?limit=${LIMIT}&bank_id=${encodeURIComponent(bankId)}`)
+      : [];
+    if (current !== seq) return;
+    banks = loadedBanks;
+    records = list;
+    loadError = '';
+  } catch (err) {
+    if (current !== seq) return;
+    loadError = (err as Error).message;
+  }
+  renderChrome();
+  renderTimeline();
+}
+
+function selectBank(id: string): void {
+  for (const key of Object.keys(active) as FilterKey[]) active[key] = null;
+  $input('mem-filter-q').value = '';
+  navigate(memoryHref(id), { replace: true });
+  $('mem-bank').focus();
+}
+
+// ---------- Actions ----------
+let saving = false;
+
+async function save(): Promise<void> {
+  const input = $<HTMLTextAreaElement>('memory-input');
+  const content = input.value.trim();
+  if (!content || saving) return input.focus();
+  saving = true;
+  const button = $<HTMLButtonElement>('btn-save-memory');
+  button.disabled = true;
+  try {
+    await apiFetch(
+      '/memory/store',
+      jsonBody('POST', {
+        content,
+        bank_id: bankId,
+        session_id: $input('mem-opt-session').value.trim() || 'default',
+        role: $select('mem-opt-role').value,
+        strategy: isDevMode() ? $select('mem-opt-strategy').value : 'hybrid',
+        tags: splitTags($input('mem-opt-tags').value),
+      }),
+    );
+    input.value = '';
+    toast('Đã lưu ký ức mới', 'ok');
+    refreshSummary();
+    await load();
+  } catch (err) {
+    toast(`Không thể lưu ký ức: ${(err as Error).message}`, 'err'); // the text stays in the box
+  } finally {
+    saving = false;
+    button.disabled = false;
+  }
+}
+
+async function remove(record: MemoryRecord): Promise<void> {
+  const bank = bankId;
+  const preview = record.content.length > 120 ? `${record.content.slice(0, 118)}…` : record.content;
+  const ok = await confirmDialog({
+    title: 'Xoá ký ức này?',
+    message: `“${preview}” sẽ bị xoá khỏi bank ${bank}. Không thể hoàn tác.`,
+    confirmLabel: 'Xoá ký ức',
+    destructive: true,
   });
+  if (!ok) return;
+  try {
+    await apiFetch(`/memory/records/${encodeURIComponent(record.id)}?bank_id=${encodeURIComponent(bank)}`, { method: 'DELETE' });
+    toast('Đã xoá ký ức', 'ok');
+    refreshSummary();
+    await load();
+  } catch (err) {
+    toast(`Không thể xoá: ${(err as Error).message}`, 'err');
+  }
+}
 
-  wrap.querySelectorAll<HTMLButtonElement>('[data-del-mem]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        await apiFetch(`/memory/records/${encodeURIComponent(btn.dataset.delMem!)}`, { method: 'DELETE' });
-        toast('Đã xoá ký ức', 'ok');
-        refreshSummary();
-        await loadMemories();
-      } catch (err: any) {
-        toast(`Không thể xoá: ${err.message}`, 'err');
-      }
-    });
-  });
+async function copy(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Đã chép nội dung', 'ok');
+  } catch {
+    toast('Trình duyệt không cho chép vào bộ nhớ tạm', 'err');
+  }
+}
+
+function openRowMenu(button: HTMLElement): void {
+  const record = records.find((r) => r.id === button.closest<HTMLElement>('.memory-card')!.dataset.id);
+  if (!record) return;
+  openMenu(button, [
+    { label: 'Sao chép nội dung', onSelect: () => copy(record.content) },
+    {
+      label: 'Chỉ xem phiên này',
+      onSelect: () => setFilter('session', { value: record.session_id, label: record.session_id }),
+    },
+    ...(canEdit(banks, bankId)
+      ? ['divider' as const, { label: 'Xoá ký ức…', destructive: true, onSelect: () => remove(record) }]
+      : []),
+  ]);
+}
+
+function setFilter(key: FilterKey, option: Option | null): void {
+  active[key] = option;
+  renderPills();
+  renderTimeline();
+  $(`mem-filter-${key}`).focus();
+}
+
+function onFilterClick(button: HTMLElement): void {
+  const filter = FILTERS.find((f) => f.key === button.dataset.filter)!;
+  if (active[filter.key]) return setFilter(filter.key, null);
+  const options = Array.from(new Map(filter.options(records)), ([value, label]) => ({ value, label })).sort((a, b) =>
+    a.label.localeCompare(b.label, 'vi'),
+  );
+  openMenu(
+    button,
+    options.length
+      ? options.map((o) => ({ label: shorten(o.label), onSelect: () => setFilter(filter.key, o) }))
+      : [{ label: `Chưa có ${filter.title.toLowerCase()} nào`, disabled: true }],
+  );
+}
+
+// ---------- Composer ----------
+function setOptions(open: boolean): void {
+  $('memory-options-panel').hidden = !open;
+  $('btn-toggle-mem-opts').setAttribute('aria-expanded', String(open));
+}
+
+function setSession(value: string): void {
+  $input('mem-opt-session').value = value;
+  renderChrome();
+}
+
+function openSessionMenu(): void {
+  const sessions = Array.from(new Set(['default', ...records.map((r) => r.session_id)])).sort();
+  openMenu($('mem-session'), [
+    ...sessions.map((s) => ({ label: shorten(s), onSelect: () => setSession(s) })),
+    'divider',
+    {
+      label: 'Phiên mới…',
+      onSelect: async () => {
+        const name = await promptDialog({ title: 'Phiên mới', label: 'Tên phiên', confirmLabel: 'Dùng phiên này' });
+        if (name) setSession(name);
+      },
+    },
+  ]);
 }
 
 export function init() {
-  $('btn-toggle-mem-opts').addEventListener('click', () => {
-    const panel = $('memory-options-panel');
-    panel.hidden = !panel.hidden;
-    $('btn-toggle-mem-opts').textContent = panel.hidden ? 'Tuỳ chọn ▾' : 'Tuỳ chọn ▴';
-  });
-
-  $('memory-form').addEventListener('submit', async (ev) => {
+  $('memory-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const input = $<HTMLTextAreaElement>('memory-input');
-    const content = input.value.trim();
-    if (!content) return;
-    try {
-      await apiFetch(
-        '/memory/store',
-        jsonBody('POST', {
-          content,
-          session_id: $input('mem-opt-session').value.trim() || 'default',
-          role: $select('mem-opt-role').value,
-          strategy: isDevMode() ? $select('mem-opt-strategy').value : 'hybrid',
-          tags: splitTags($input('mem-opt-tags').value),
-        }),
-      );
-      input.value = '';
-      toast('Đã lưu ký ức mới!', 'ok');
-      refreshSummary();
-      await loadMemories();
-    } catch (err: any) {
-      toast(`Không thể lưu ký ức: ${err.message}`, 'err');
-    }
+    save();
+  });
+  $('memory-input').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' || !(ev.metaKey || ev.ctrlKey)) return;
+    ev.preventDefault();
+    save();
+  });
+  $('btn-toggle-mem-opts').addEventListener('click', () => {
+    const open = $('memory-options-panel').hidden;
+    setOptions(open);
+    if (open) $input('mem-opt-tags').focus();
+  });
+  $('mem-session').addEventListener('click', openSessionMenu);
+  for (const id of ['mem-opt-session', 'mem-opt-tags']) $(id).addEventListener('input', renderChrome);
+  $('mem-bank').addEventListener('click', () => {
+    if (banks) openBankMenu(banks, bankId, selectBank);
   });
 
-  ['mem-filter-q', 'mem-filter-session', 'mem-filter-tag', 'mem-filter-entity'].forEach((id) => {
-    $(id).addEventListener(id === 'mem-filter-q' ? 'input' : 'change', renderMemoryTimeline);
-  });
+  $('mem-filter-q').addEventListener('input', renderTimeline);
+  delegate($('mem-filter-pills'), 'click', '[data-filter]', onFilterClick);
   $('btn-clear-mem-filters').addEventListener('click', () => {
     $input('mem-filter-q').value = '';
-    $select('mem-filter-session').value = '';
-    $select('mem-filter-tag').value = '';
-    $select('mem-filter-entity').value = '';
-    renderMemoryTimeline();
+    for (const key of Object.keys(active) as FilterKey[]) active[key] = null;
+    renderPills();
+    renderTimeline();
+    $input('mem-filter-q').focus();
+  });
+
+  const timeline = $('memory-timeline');
+  delegate(timeline, 'click', '[data-retry]', () => {
+    loadError = '';
+    timeline.innerHTML = skeleton(3);
+    load();
+  });
+  delegate(timeline, 'click', '[data-jump-entity]', (button) => navigate(links.explore('do-thi', button.dataset.jumpEntity)));
+  delegate(timeline, 'click', '[data-menu]', openRowMenu);
+  delegate(timeline, 'click', '[data-more]', (button) => {
+    const row = button.closest<HTMLElement>('.memory-card')!;
+    const open = row.classList.toggle('is-expanded');
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? 'Thu gọn' : 'Xem đầy đủ';
+    if (open) expanded.add(row.dataset.id!);
+    else expanded.delete(row.dataset.id!);
   });
 }
 
-export function show(_route: Route) {
+export function show(route: Route) {
+  const next = route.query.get('bank') || getSpace() || DEFAULT_BANK;
+  if (next !== bankId) {
+    for (const key of Object.keys(active) as FilterKey[]) active[key] = null;
+    bankId = next;
+  }
   $('mem-opt-strategy-wrap').hidden = !isDevMode();
-  loadMemories();
+  renderChrome();
+  renderPills();
+  load();
 }
 
-export function hide() {}
+export function hide() {
+  seq++;
+}
