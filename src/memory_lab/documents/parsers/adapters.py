@@ -1,4 +1,4 @@
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import threading
 from typing import Any
@@ -14,7 +14,12 @@ def _get_docling_converter() -> Any:
     global _CACHED_CONVERTER
     with _CONVERTER_LOCK:
         if _CACHED_CONVERTER is None:
-            from docling.document_converter import DocumentConverter
+            try:
+                from docling.document_converter import DocumentConverter
+            except ModuleNotFoundError as exc:
+                raise RuntimeError(
+                    "Máy chủ chưa cài Docling nên không đọc được loại tệp này (uv sync --extra docling)"
+                ) from exc
             _CACHED_CONVERTER = DocumentConverter()
         return _CACHED_CONVERTER
 
@@ -81,7 +86,10 @@ class TextParser:
 class DoclingParser:
     @property
     def version(self) -> str:
-        return version("docling")
+        try:
+            return version("docling")
+        except PackageNotFoundError:
+            return "not-installed"  # parse() then fails as a run, so the document shows why
 
     def parse(self, path: Path) -> ParsedDocument:
         parsed = _get_docling_converter().convert(path).document

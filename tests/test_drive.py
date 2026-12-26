@@ -635,3 +635,17 @@ def test_web_pages_land_in_their_folder_and_stay_where_moved(app):
     moved = detail(app, file["id"])
     assert (moved["folder_id"], moved["version_count"], moved["tags"]) == (None, 2, ["đọc"])
     assert app.get("/drive/folders").json() == []  # not made again for a page that already exists
+
+
+def test_a_missing_docling_fails_the_run_with_a_reason(tmp_path, monkeypatch):
+    from memory_lab.documents.parsers import adapters
+
+    def missing(_name):
+        raise adapters.PackageNotFoundError("docling")
+
+    monkeypatch.setattr(adapters, "version", missing)
+    monkeypatch.setattr(adapters, "_CACHED_CONVERTER", None)
+    monkeypatch.setitem(__import__("sys").modules, "docling.document_converter", None)
+    assert adapters.DoclingParser().version == "not-installed"
+    with pytest.raises(RuntimeError, match="Docling"):
+        adapters.DoclingParser().parse(tmp_path / "a.pdf")
