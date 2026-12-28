@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 from apps.api.main import create_app
@@ -44,6 +45,95 @@ def test_non_generative_extractor_en_and_vi():
     assert "2026-11-25" in temporal_norms
     assert "2026-11" in temporal_norms
     assert len(keywords) > 0
+
+
+def _types(text: str) -> dict[str, str]:
+    return {e.normalized_name: e.type for e in NonGenerativeExtractor().extract_entities(text)}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Thao tác trên màn hình.",
+        "- Trưởng ca duyệt phiếu",
+        "| Khai báo danh mục | Chuyển trạng thái lệnh |",
+        "1) Khoanh vùng sản phẩm lỗi",
+        "Hao hụt cho phép: Khoảng 8 KG",
+        "Thảo luận với đội kho",
+        "Thao Tác",
+        "Click vào Tab Version",
+        "Trộn mẻ theo Mã Lệnh",
+    ],
+)
+def test_capitalized_vietnamese_phrase_heads_are_not_entities(text):
+    assert _types(text) == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("Nguyên quản lý dự án.", "nguyên"),
+        ("Nguyên thích Rust.", "nguyên"),
+        ("Thảo làm việc tại FPT.", "thảo"),
+        ("Thảo đang làm việc ở nhà máy.", "thảo"),
+        ("Alice reports to Bob.", "alice"),
+        ("Tom can fix it.", "tom"),
+        ("Gửi báo cáo cho Nguyên hôm qua.", "nguyên"),
+        ("Nam đi Hà Nội.", "nam"),
+    ],
+)
+def test_person_names_survive(text, name):
+    assert name in _types(text)
+
+
+def test_same_syllable_as_name_and_compound_head():
+    assert "nguyên" not in _types("Nguyên vật liệu được nhập kho.")
+    assert "nguyên" not in _types("Nguyên Vật Liệu")
+    both = _types("Nguyên vật liệu được nhập kho. Nguyên thích Rust.")
+    assert both["nvl"] == "material"
+    assert "nguyên" in both
+
+
+def test_manufacturing_glossary_and_unknown_acronyms():
+    types = _types("MES gửi LSX và BOM xuống Scada, HMI; NVL, BTP, TP có SL, KL, STT. Mã ABC nặng 5 KG.")
+    assert types == {
+        "mes": "system", "scada": "system", "hmi": "system", "lsx": "document", "bom": "document",
+        "nvl": "material", "btp": "material", "tp": "material", "sl": "attribute", "kl": "attribute",
+        "stt": "attribute", "abc": "concept",
+    }
+    entities = NonGenerativeExtractor().extract_entities("SCADA và Scada")
+    assert [(e.name, e.normalized_name) for e in entities] == [("SCADA", "scada")]
+    assert "tp" not in _types("Kho đặt tại TP. HCM.")
+
+
+def test_query_entities_from_lowercase_text():
+    assert set(_types("tồn kho nvl trên scada và postgres")) == {"nvl", "scada", "postgresql"}
+    assert set(_types("bán thành phẩm của lệnh sản xuất")) == {"btp", "lsx"}
+
+
+def test_co_occurrence_uses_full_names():
+    extractor = NonGenerativeExtractor()
+    text = "MES theo dõi nguyên vật liệu."
+    relations = extractor.extract_relations(text, extractor.extract_entities(text))
+    assert [(r.subject, r.predicate, r.object) for r in relations] == [("mes", "co_occurs_with", "nvl")]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("MES sends data to WMS.", [("mes", "wms")]),
+        ("WMS sends data to the MES.", [("wms", "mes")]),
+        ("MES gửi lệnh sản xuất xuống SCADA.", [("mes", "scada")]),
+        ("Scada sẽ gửi số liệu sang ERP.", [("scada", "erp")]),
+        ("Nam gửi báo cáo cho Alice.", []),
+        ("MES gửi cảnh báo cho Alice.", []),
+        ("MES không gửi dữ liệu cho WMS.", []),
+    ],
+)
+def test_sends_to_direction_and_scope(text, expected):
+    extractor = NonGenerativeExtractor()
+    relations = extractor.extract_relations(text, extractor.extract_entities(text))
+    assert [(r.subject, r.object) for r in relations if r.predicate == "sends_to"] == expected
 
 
 def test_reciprocal_rank_fusion_orders_consensus_first():
