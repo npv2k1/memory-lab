@@ -75,12 +75,21 @@ SENTENCE_START_NON_ENTITIES = frozenset({
     "hôm", "hôm nay", "hôm qua", "ngày", "ngày mai", "tuần", "tháng", "năm",
 })
 
-# UI words and units in requirement documents: never entities
-UI_AND_UNIT_WORDS = frozenset({
-    "click", "tab", "version", "ok", "button", "popup", "textbox", "combobox", "checkbox", "icon", "form",
-    "kg", "mg", "km", "cm", "mm", "ml", "kw", "kwh", "pcs",
+# Words of form specifications: not entities alone, but part of names ("Max Planck")
+FORM_FIELD_WORDS = frozenset({
+    "text", "number", "validation", "single", "date", "textarea", "alternative", "min", "max", "link",
 })
+# UI words, units, form specifications and "VD" (ví dụ) in requirement documents: never entities
+UI_AND_UNIT_WORDS = FORM_FIELD_WORDS | {
+    "click", "tab", "version", "ok", "button", "popup", "textbox", "combobox", "checkbox", "icon", "form",
+    "kg", "mg", "km", "cm", "mm", "ml", "kw", "kwh", "pcs", "vd",
+    "single select", "multi select", "date time",
+}
+# Leading words that are cut from a longer capitalized phrase
+_PHRASE_PREFIXES = SENTENCE_START_NON_ENTITIES | (UI_AND_UNIT_WORDS - FORM_FIELD_WORDS)
 SENTENCE_START_NON_ENTITIES |= UI_AND_UNIT_WORDS
+# Button labels: "Xuất Excel" is an action on Excel
+_UI_ACTION_VERBS = frozenset({"xuất", "nhập", "duyệt", "chọn", "xem", "tải", "bấm", "nhấn"})
 
 # Manufacturing (MES) acronyms: id -> (name, type, full names). Only certain expansions are listed.
 MANUFACTURING_GLOSSARY: dict[str, tuple[str, str, tuple[str, ...]]] = {
@@ -538,12 +547,24 @@ class NonGenerativeExtractor:
             while (
                 len(parts) > 1
                 and normalize_name(" ".join(parts)) not in KNOWN_TECH
-                and parts[0].lower() in SENTENCE_START_NON_ENTITIES
+                and (
+                    parts[0].lower() in _PHRASE_PREFIXES
+                    or (parts[0].lower() in _UI_ACTION_VERBS and not all(map(_is_vi_syllable, parts[1:])))
+                )
             ):
                 parts.pop(0)
+            # "Chọn Chu kỳ": the last word opens a compound, so it is not part of the phrase
+            follower = re.match(r" +(\w+)", match.string[match.end():])
+            if follower and f"{parts[-1]} {follower.group(1)}".lower() in VI_COMPOUND_WORDS and follower.group(1).islower():
+                parts.pop()
+                if len(parts) < 2:  # a lone word is judged by the next step
+                    continue
             name = " ".join(parts)
             norm = normalize_name(name)
-            if not norm or norm in found or norm in STOPWORDS or norm in SENTENCE_START_NON_ENTITIES:
+            if not norm or norm in found or norm in STOPWORDS:
+                continue
+            if norm in SENTENCE_START_NON_ENTITIES or all(p.lower() in FORM_FIELD_WORDS for p in parts):
+                text = text.replace(name, norm)  # "Single Select": nor is "Select" a name
                 continue
             # A title-cased dictionary word is not a name ("Thao Tác")
             if norm in VI_COMPOUND_WORDS and norm not in KNOWN_TECH:
@@ -632,7 +653,7 @@ class NonGenerativeExtractor:
                     len(subj_parts) > 1
                     and normalize_name(" ".join(subj_parts)) not in KNOWN_TECH
                     and normalize_name(" ".join(subj_parts)) not in entity_by_norm
-                    and subj_parts[0].lower() in SENTENCE_START_NON_ENTITIES
+                    and subj_parts[0].lower() in _PHRASE_PREFIXES
                 ):
                     subj_parts.pop(0)
                 obj_parts = raw_obj.split()
@@ -640,7 +661,7 @@ class NonGenerativeExtractor:
                     len(obj_parts) > 1
                     and normalize_name(" ".join(obj_parts)) not in KNOWN_TECH
                     and normalize_name(" ".join(obj_parts)) not in entity_by_norm
-                    and obj_parts[0].lower() in SENTENCE_START_NON_ENTITIES
+                    and obj_parts[0].lower() in _PHRASE_PREFIXES
                 ):
                     obj_parts.pop(0)
                 subj = normalize_name(" ".join(subj_parts))

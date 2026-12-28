@@ -136,6 +136,26 @@ def test_sends_to_direction_and_scope(text, expected):
     assert [(r.subject, r.object) for r in relations if r.predicate == "sends_to"] == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Text | Number | Validation | Textarea | Alternative",
+        "Single select, Multi Select, Date time, Single Select",
+        "Độ dài Min 1, Max 50. Link đến trang. VD: mã 01.",
+        "Tính theo Chu kỳ của Bao bì và Chu Kỳ tháng.",
+        "Bấm Chuyển kỳ, Chuyển giao hoặc Chuyển kho. Duyệt",
+        "Chọn Chu kỳ rồi Nhập Bao bì.",
+    ],
+)
+def test_form_words_and_mid_sentence_compounds_are_not_entities(text):
+    assert _types(text) == {}
+
+
+def test_names_containing_form_words_survive():
+    assert {"azure text analytics", "max planck"} <= set(_types("Tích hợp Azure Text Analytics theo Max Planck."))
+    assert set(_types("Bấm Xuất Excel để tải.")) == {"excel"}
+
+
 def test_reciprocal_rank_fusion_orders_consensus_first():
     fused = reciprocal_rank_fusion(
         {
