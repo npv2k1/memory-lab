@@ -27,6 +27,7 @@ from memory_lab.documents.chunkers.metadata import annotate_chunks
 from memory_lab.documents.chunkers.service import ChunkingService, resolve_auto
 from memory_lab.documents.chunkers.sizes import tokenizer_name
 from memory_lab.documents.enrichment.extractor import normalize_name
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
@@ -52,6 +53,7 @@ STAGE_ARTIFACTS: dict[PipelineStageName, list[str]] = {
 
 MAX_ENTITY_WORDS = 5
 RUN_ID = re.compile(r"[0-9a-f]{64}")
+REPARSE = "reparse.json"  # marks a run whose parse stage was invalidated
 BULK_BATCH = 100  # documents locked at once in a bulk change; each lock is an open file
 
 Runs = dict[str, list[tuple[str, dict]]]  # document_id -> (run id, manifest)
@@ -90,6 +92,7 @@ class DocumentPipeline:
         rerank: RerankPipeline | None = None,
         tenant_id: str = "default",
         graph: DocumentGraph | None = None,
+        graph_extractors: GraphExtractors | None = None,
     ):
         self.tenant_id = tenant_id
         self.store, self.embedding, self.index = store, embedding, index
@@ -100,6 +103,7 @@ class DocumentPipeline:
         self.normalization = normalization or NormalizationService(store)
         self.chunking = chunking or ChunkingService(store)
         self.enrichment = enrichment or EnrichmentService(store)
+        self.graph_extractors = graph_extractors or GraphExtractors()
         self.indexing = indexing or IndexingService(store, embedding)
         self.sparse_index = sparse_index or BM25Index(store)
         self.graph: DocumentGraph = graph or FileGraphStore(store)
@@ -130,7 +134,10 @@ class DocumentPipeline:
         }
         if config.size_unit == "tokens":
             spec["tokenizer"] = tokenizer_name()  # another tokenizer cuts elsewhere
-        run_id = digest(json.dumps([identity, doc.version, spec], sort_keys=True).encode())
+        hashed = dict(spec)
+        if not config.enrich or config.graph_extraction == "rule":
+            del hashed["graph_extraction"]  # runs made before this setting keep their id
+        run_id = digest(json.dumps([identity, doc.version, hashed], sort_keys=True).encode())
         return doc, config, spec, run_id
 
     def require_active(self, identity: str, version: str) -> Document:
@@ -338,7 +345,9 @@ class DocumentPipeline:
             self.store.blobs.delete_run(doc, run_id)
 
     def _artifacts(self, doc, config: PipelineConfig, prefix: str, run_id: str, manifest: dict | None = None):
+        self._reuse_parse(doc, config, prefix)
         parsed = self.parsing.parse(doc, config.parser, prefix)
+        self.store.path(f"{prefix}/{REPARSE}").unlink(missing_ok=True)
         if manifest is not None:
             self._persist_progress(
                 prefix, manifest, stage="parse", progress=25, stage_status="completed",
@@ -376,7 +385,10 @@ class DocumentPipeline:
             if manifest is not None:
                 self._persist_progress(prefix, manifest, stage="enrich", progress=75, stage_status="running")
             enriched = self.enrichment.enrich(
-                chunks, prefix=prefix, pipeline_run_id=run_id, document_id=doc.id, version=doc.version
+                chunks, prefix=prefix, pipeline_run_id=run_id, document_id=doc.id, version=doc.version,
+                # "rule" keeps the extractor of the enrichment service.
+                extractor=None if config.graph_extraction == "rule"
+                else self.graph_extractors.get(config.graph_extraction),
             )
             enrichment_summary = {
                 "entity_count": len(enriched.entities),
@@ -389,6 +401,27 @@ class DocumentPipeline:
                     detail=enrichment_summary,
                 )
         return chunks, enrichment_summary
+
+    def _reuse_parse(self, doc: Document, config: PipelineConfig, prefix: str) -> None:
+        """Copy the parsed blocks of another run of this file: parsing a PDF again is slow.
+
+        Only the parser and its version decide the result, e.g. ``graph_extraction`` does not.
+        """
+        if self.store.path(f"{prefix}/parsed_blocks.json").exists() or self.store.path(f"{prefix}/{REPARSE}").exists():
+            return
+        wanted = (config.parser, self.parsing.version(config.parser))
+        for run_id, _namespace, _status in self._runs_of(doc):
+            try:
+                other = self.store.get(f"runs/{run_id}/manifest.json").get("config") or {}
+                if (other.get("parser"), other.get("parser_version")) != wanted:
+                    continue
+                artifact = self.store.get(f"runs/{run_id}/parsed.json")
+                blocks = self.store.get(f"runs/{run_id}/parsed_blocks.json")
+            except (FileNotFoundError, ValueError):  # not parsed, being deleted, or damaged
+                continue
+            self.store.put(f"{prefix}/parsed.json", artifact)
+            self.store.put(f"{prefix}/parsed_blocks.json", blocks)
+            return
 
     def invalidate(self, run_id: str, stages: list[PipelineStageName]) -> dict:
         prefix = f"runs/{run_id}"
@@ -406,6 +439,8 @@ class DocumentPipeline:
                 if artifact_path.exists():
                     artifact_path.unlink()
                     removed.append(filename)
+            if "parse" in stages:  # asked to parse again: do not take another run's result
+                self.store.put(f"{prefix}/{REPARSE}", {})
             stage_status = dict(manifest.get("stages") or {})
             for stage, affected in STAGE_ARTIFACTS.items():
                 if any(f in files_to_remove for f in affected[:1]) or stage in stages:

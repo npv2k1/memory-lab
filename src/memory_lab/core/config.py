@@ -54,6 +54,14 @@ class Settings(BaseSettings):
     decisions_timeout_s: float = 5.0
     decisions_min_confidence: float = 0.6
     admission_threshold: float = 0.6
+
+    # --- Knowledge graph extraction: rule | decisions | llm ---
+    # "decisions" uses the DECISIONS_* endpoint above; both model modes send content to the provider.
+    graph_extraction: Literal["rule", "decisions", "llm"] = "rule"
+    graph_llm_base_url: str = ""  # empty = {og_base_url}/v1 (POST .../chat/completions)
+    graph_llm_model: str = ""  # required for "llm"
+    graph_llm_api_key: str = ""  # empty = OG_API_KEY
+    graph_llm_timeout_s: float = 60.0
     cors_origins: list[str] = ["http://localhost:4321"]
     max_upload_bytes: int = 512 * 1024 * 1024  # largest file that can be stored
     max_index_bytes: int = 50 * 1024 * 1024  # larger files are stored but never processed

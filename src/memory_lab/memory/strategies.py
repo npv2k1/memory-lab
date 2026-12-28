@@ -3,6 +3,8 @@ import logging
 import math
 import os
 import threading
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -12,6 +14,7 @@ from memory_lab.core.models import (
     MemoryRecord,
     MemorySearchHit,
     MemoryStrategyName,
+    Relation,
 )
 from memory_lab.documents.enrichment.extractor import NonGenerativeExtractor, normalize_name, tokenize
 from memory_lab.memory.temporal import TemporalHierarchy, record_matches_bucket
@@ -44,6 +47,55 @@ def memory_namespace(embedding_identity: str, bank_id: str = "default") -> str:
     """Vector namespace for a bank; the default bank keeps the pre-bank namespace."""
     base = f"mem_{digest(embedding_identity.encode())[:16]}"
     return base if bank_id == "default" else f"{base}_b_{bank_id}"
+
+
+# A subject has one object at a time for these; any other predicate can hold many.
+SINGLE_VALUED_PREDICATES = frozenset({"works_at", "reports_to", "deployed_on"})
+
+FactKey = tuple[str, str]  # (subject, predicate)
+
+
+def _fact_keys(relations: list[Relation]) -> set[FactKey]:
+    return {(normalize_name(r.subject), r.predicate) for r in relations if r.predicate in SINGLE_VALUED_PREDICATES}
+
+
+def _moment(timestamp: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _with_validity(records: Iterable[MemoryRecord], keys: set[FactKey]) -> list[MemoryRecord]:
+    """The records whose ``valid_at``/``invalid_at`` change for the facts ``keys``.
+
+    A fact holds until the earliest later memory that names another object for it. Everything is
+    derived from the memories given, so it does not matter in which order they were stored, and
+    removing one gives back what it had replaced. A memory without a readable time is left alone.
+    """
+    dated = [(record, moment) for record in records if (moment := _moment(record.timestamp))]
+    stated: dict[FactKey, list[tuple[datetime, str, str]]] = {}  # key -> (when, object, timestamp)
+    for record, moment in dated:
+        for r in record.relations:
+            key = (normalize_name(r.subject), r.predicate)
+            if key in keys:
+                stated.setdefault(key, []).append((moment, normalize_name(r.object), record.timestamp))
+
+    changed: list[MemoryRecord] = []
+    for record, moment in dated:
+        relations: list[Relation] = []
+        for r in record.relations:
+            key = (normalize_name(r.subject), r.predicate)
+            if key in keys:
+                obj = normalize_name(r.object)
+                later = [(when, ts) for when, other, ts in stated[key] if when > moment and other != obj]
+                r = r.model_copy(update={"valid_at": r.valid_at or record.timestamp,
+                                         "invalid_at": min(later)[1] if later else None})
+            relations.append(r)
+        if relations != record.relations:
+            changed.append(record.model_copy(update={"relations": relations}))
+    return changed
 
 
 class MemoryRecordStore:
@@ -180,9 +232,26 @@ class MemoryRecordStore:
             records.append(record)
         return records
 
+    def write_lock(self):
+        """Held while stored records are rewritten, also against other processes. Not reentrant."""
+        return self.store.lock(f"{self.prefix.replace('/', '_')}_records")
+
+    def load(self, memory_id: str) -> MemoryRecord | None:
+        """The record as it is on disk now, to rewrite it; None when it is gone."""
+        try:
+            return MemoryRecord.model_validate(self.store.get(self._key(memory_id)))
+        except FileNotFoundError:
+            return None
+
+    def update(self, memory_id: str, changes: dict[str, Any]) -> MemoryRecord:
+        """Change some fields of a record, keeping what others wrote to the rest meanwhile."""
+        with self.write_lock():
+            record = MemoryRecord.model_validate(self.store.get(self._key(memory_id)))
+            return self.save(record.model_copy(update=changes))
+
     def mark_deleted(self, memory_id: str) -> bool:
         key = self._key(memory_id)
-        with self._lock:
+        with self.write_lock(), self._lock:
             if not self.store.path(key).exists():
                 return False
             record = MemoryRecord.model_validate(self.store.get(key))
@@ -223,6 +292,8 @@ class _BaseMemoryStrategy:
         entities, relations, temporal, keywords = self.extractor.extract_text(
             trace.content, evidence_id=record_id, reference_timestamp=trace.timestamp
         )
+        if _moment(trace.timestamp):
+            relations = [r.model_copy(update={"valid_at": r.valid_at or trace.timestamp}) for r in relations]
         record = MemoryRecord(
             id=record_id,
             strategy=self.name,
@@ -244,9 +315,33 @@ class _BaseMemoryStrategy:
             metadata={**trace.metadata, **dict(metadata or {})},
         )
         self.records.save(record)
-        self.graph.upsert_record(record)
+        if keys := _fact_keys(record.relations):
+            record = self._revalidate(keys, new=record)
+        else:
+            self.graph.upsert_record(record)
         self.temporal.refresh(self.records)
         return record
+
+    def _revalidate(self, keys: set[FactKey], *, new: MemoryRecord | None = None) -> MemoryRecord | None:
+        """Recompute which of the bank's memories still hold the facts ``keys``; write records and graph.
+
+        ``new`` is a record just saved, put in the graph even if unchanged; returns its stored form.
+        The graph is written under the lock too, so a slower store cannot put back what a later one ended.
+        """
+        with self.records.write_lock():
+            # The cache finds the records that matter; only those are read again from disk.
+            related = {r.id for r in self.records.list() if keys & _fact_keys(r.relations)}
+            if new is not None:
+                related.add(new.id)
+            current = {i: record for i in related if (record := self.records.load(i)) and not record.deleted}
+            write = {record.id: record for record in _with_validity(current.values(), keys)}
+            for record in write.values():
+                self.records.save(record)
+            if new is not None and new.id in current:
+                new = write.setdefault(new.id, current[new.id])
+            for record in write.values():
+                self.graph.upsert_record(record)
+        return new
 
     def get(self, memory_id: str) -> MemoryRecord:
         return self.records.get(memory_id)
@@ -255,6 +350,9 @@ class _BaseMemoryStrategy:
         deleted = self.records.mark_deleted(memory_id)
         if deleted:
             self.graph.delete_record(memory_id)
+            removed = self.records.load(memory_id)
+            if removed and (keys := _fact_keys(removed.relations)):
+                self._revalidate(keys)  # what it had replaced holds again
             self.temporal.refresh(self.records)
         return deleted
 
@@ -407,6 +505,7 @@ _PREDICATE_HINTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("use", "uses", "using", "tool", "stack", "sử dụng", "su dung", "dùng", "dung"), ("uses", "depends_on")),
     (("connect", "integrate", "kết nối", "ket noi"), ("integrates_with",)),
     (("store", "stores", "save", "lưu", "luu"), ("stores",)),
+    (("send", "sends", "gửi", "gui"), ("sends_to",)),
     (("create", "created", "build", "built", "author", "tạo", "xây dựng"), ("created",)),
 ]
 

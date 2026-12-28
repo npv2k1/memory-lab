@@ -94,6 +94,14 @@ function updateFeatureKeyWarning() {
   ].filter(Boolean);
   $('feat-key-warning').hidden = !missing.length;
   $('feat-key-warning').textContent = missing.length ? `⚠ Máy chủ chưa có OG_API_KEY: ${missing.join('; ')}.` : '';
+
+  const graph = $select('feat-graph').value;
+  const needs =
+    graph === 'decisions' && !featureKeys.decisions ? 'OG_API_KEY'
+    : graph === 'llm' && !featureKeys.graph_llm ? 'GRAPH_LLM_MODEL và OG_API_KEY (hoặc GRAPH_LLM_API_KEY)'
+    : '';
+  $('feat-graph-warning').hidden = !needs;
+  $('feat-graph-warning').textContent = needs ? `⚠ Máy chủ chưa có ${needs}: đồ thị sẽ chỉ được trích bằng luật.` : '';
 }
 
 function showFeatureSettings(data: any) {

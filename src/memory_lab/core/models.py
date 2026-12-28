@@ -175,6 +175,7 @@ class PipelineConfig(BaseModel):
     overlap: int = Field(default=64, ge=0)
     enrich: bool = True
     contextual_header: bool = False
+    graph_extraction: "GraphExtraction" = "rule"
 
     @model_validator(mode="after")
     def _fill_sizes(self) -> "PipelineConfig":

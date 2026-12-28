@@ -16,6 +16,7 @@ from memory_lab.core.config import Settings
 from memory_lab.core.models import (
     SIZE_FIELDS,
     ChunkerName,
+    GraphExtraction,
     MemoryStrategyName,
     ParserName,
     PipelineConfig,
@@ -56,6 +57,8 @@ class FeatureSettings(BaseModel):
     overlap: int = Field(default=64, ge=0)
     contextual_header: bool = True
     enrich: bool = True
+    # Knowledge graph: applies to new memories at once, to documents at their next processing
+    graph_extraction: GraphExtraction = "rule"
 
     @model_validator(mode="after")
     def _consistent(self) -> FeatureSettings:
@@ -80,6 +83,7 @@ class FeatureSettings(BaseModel):
             chunker=settings.default_chunker,
             contextual_header=settings.contextual_header,
             enrich=settings.enrich_documents,
+            graph_extraction=settings.graph_extraction,
         )
 
     def pipeline_config(self, request: PipelineConfig | None = None) -> PipelineConfig:
@@ -129,6 +133,7 @@ class FeatureSettingsService:
             "provider_keys": {
                 "cross_encoder": bool(self.settings.reranker_api_key or og_key),
                 "decisions": bool(self.settings.decisions_api_key or og_key),
+                "graph_llm": bool((self.settings.graph_llm_api_key or og_key) and self.settings.graph_llm_model),
             },
         }
 
@@ -176,3 +181,5 @@ class FeatureSettingsService:
                 self.settings.model_copy(update={"memory_classifier": features.memory_classifier})
             )
         memory.configure_features(features.memory_strategy, classifier, features.memory_classifier)
+        if pipeline:  # one extractor per mode, so fallback counters survive a change of other settings
+            memory.configure_graph_extraction(pipeline.graph_extractors.get(features.graph_extraction))
