@@ -199,10 +199,18 @@ class Evidence(BaseModel):
 
 # --- Phase 3: Non-generative Enrichment & Temporal Models ---
 
+EntityType = Literal[
+    "person", "organization", "technology", "location", "date", "concept", "other",
+    "system", "document", "material", "attribute",
+]
+GraphExtraction = Literal["rule", "decisions", "llm"]
+
+
 class Entity(BaseModel):
     name: str
     normalized_name: str
-    type: Literal["person", "organization", "technology", "location", "date", "concept", "other"] = "concept"
+    type: EntityType = "concept"
+    aliases: list[str] = Field(default_factory=list)  # other spellings seen in the text ("Postgres")
 
 
 class Relation(BaseModel):
@@ -211,6 +219,10 @@ class Relation(BaseModel):
     object: str
     evidence_id: str = ""
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    evidence: str = ""  # the sentence that states the relation
+    source: GraphExtraction = "rule"
+    valid_at: str | None = None  # ISO 8601; None = unknown
+    invalid_at: str | None = None  # set when a newer fact replaces this one; None = still holds
 
 
 class TemporalAnchor(BaseModel):
