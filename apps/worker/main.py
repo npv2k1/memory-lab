@@ -6,6 +6,7 @@ import signal
 import socket
 import threading
 from memory_lab.core.config import Settings, resolve_embedding_api_key
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise import maintenance
@@ -43,10 +44,15 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     emb_id = f"{settings.embedding_base_url}:{settings.embedding_model}"
     rerank = build_rerank_pipeline(settings)
     graph = build_graph_store(settings, store, settings.default_tenant_id)
-    pipeline = DocumentPipeline(store, embedding, index, emb_id, rerank=rerank, tenant_id=settings.default_tenant_id, graph=graph)
+    extractors = GraphExtractors(settings)
+    pipeline = DocumentPipeline(
+        store, embedding, index, emb_id, rerank=rerank, tenant_id=settings.default_tenant_id, graph=graph,
+        graph_extractors=extractors,
+    )
     memory = MemoryService(
         store, embedding, index, emb_id, graph=graph, default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         rerank=rerank,
+        extractor=extractors.get(settings.graph_extraction),
         classifier=build_memory_classifier(settings),
         classifier_mode=settings.memory_classifier,
     )

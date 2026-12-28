@@ -16,6 +16,7 @@ from memory_lab.core.models import (
     RerankMode,
 )
 from memory_lab.documents.enrichment.extractor import NonGenerativeExtractor
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractor
 from memory_lab.memory.classifier import MemoryClassifier
 from memory_lab.memory.strategies import (
     GraphMemory,
@@ -86,7 +87,7 @@ class MemoryService:
         self.embedding_identity = embedding_identity
         self.traces = TraceStore(store, prefix=self.prefix)
         self.records = MemoryRecordStore(store, prefix=self.prefix, bank_id=self.bank_id)
-        self.extractor = extractor or NonGenerativeExtractor()
+        self.extractor = extractor or GraphExtractor()
         self.graph: GraphStore = graph or FileGraphStore(store, prefix=self.prefix)
         self.temporal = TemporalHierarchy(store, prefix=self.prefix)
         self.default_strategy: MemoryStrategyName = default_strategy
@@ -144,6 +145,15 @@ class MemoryService:
             for bank_id, child in self._banks.items():
                 own = self.get_bank(bank_id).default_strategy if self.bank_exists(bank_id) else None
                 child.configure_features(own or default_strategy, classifier, classifier_mode)
+
+    def configure_graph_extraction(self, extractor: NonGenerativeExtractor) -> None:
+        """Switch how later memories are turned into graph facts; queries stay rule-based."""
+        self.extractor = extractor
+        for strategy in self.strategies.values():
+            strategy.extractor = extractor  # type: ignore[attr-defined]
+        with self._banks_lock:
+            for child in self._banks.values():
+                child.configure_graph_extraction(extractor)
 
     # --- Banks -------------------------------------------------------------------------
 
@@ -315,10 +325,10 @@ class MemoryService:
             record = self._resolve_strategy(strategy).store(trace, tags=tags, metadata=metadata)
             if decision is not None:
                 status = "manual" if decision.backend == "manual" else ("fallback" if decision.fallback_reason else "done")
-                record = record.model_copy(
-                    update={"memory_type": decision.memory_type, "decision": decision, "classification_status": status}
+                record = self.records.update(
+                    record.id,
+                    {"memory_type": decision.memory_type, "decision": decision, "classification_status": status},
                 )
-                self.records.save(record)
                 span["memory_type"] = decision.memory_type
                 span["classifier"] = decision.backend
                 if decision.fallback_reason:

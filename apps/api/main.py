@@ -31,6 +31,7 @@ from memory_lab.core.models import (
     VersionScope,
 )
 from memory_lab.documents.ingestion.service import IngestionService
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.sources import WebSourceCreate, WebSourceStore, WebSourceUpdate
 from memory_lab.drive import access, activity
@@ -69,7 +70,9 @@ def provider_status(services) -> dict:
     """Backend in use and fallback stats per provider-backed component; None when not built."""
     classifier = getattr(services.memory, "classifier", None)
     rerank = getattr(services.pipeline, "rerank", None)
+    extractor = getattr(services.memory, "extractor", None)
     return {
+        "graph_extraction": extractor.status() if hasattr(extractor, "status") else None,
         "classifier": classifier.status() if hasattr(classifier, "status") else None,
         "reranker": rerank.status() if hasattr(rerank, "status") else None,
     }
@@ -138,6 +141,7 @@ def create_app(
 
     graph = build_graph_store(settings, store, settings.default_tenant_id)
     pipeline.graph = graph
+    pipeline.graph_extractors = GraphExtractors(settings)
     if memory is None:
         memory = MemoryService(
             store,
@@ -145,6 +149,7 @@ def create_app(
             pipeline.index,
             pipeline.embedding_identity,
             graph=graph,
+            extractor=pipeline.graph_extractors.get(settings.graph_extraction),
             default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
             rerank=getattr(pipeline, "rerank", None),
             classifier=build_memory_classifier(settings),

@@ -21,6 +21,10 @@ const selects: Record<string, { id: string; label: string; feature: string; choi
     id: 'feat-memory-strategy', label: 'Chiến lược ký ức', feature: 'memory_strategy',
     choices: [['hybrid', 'Hybrid'], ['vector', 'Vector'], ['graph', 'Graph'], ['zero_token', 'Zero-token']],
   },
+  graph: {
+    id: 'feat-graph', label: 'Trích đồ thị tri thức', feature: 'graph_extraction',
+    choices: [['rule', 'Luật (chạy nội bộ)'], ['decisions', 'Luật + Decisions API (gọi provider)'], ['llm', 'Luật + model ngôn ngữ (gọi provider)']],
+  },
   parser: {
     id: 'feat-parser', label: 'Trình đọc tài liệu', feature: 'parser',
     choices: [['auto', 'Tự chọn theo loại tệp'], ['docling', 'Docling'], ['text', 'Văn bản thuần']],
@@ -105,6 +109,21 @@ const switches = [
             ))}
           </div>
           <p id="feat-key-warning" class="ds-text-callout ds-fg-orange ml-set__note" role="status" hidden></p>
+        </section>
+
+        <section class="ml-set__section" aria-labelledby="set-graph">
+          <h2 class="ml-section-label" id="set-graph">Đồ thị tri thức</h2>
+          <div class="ml-group">
+            <div class="ml-row">
+              <label for={selects.graph.id} class="ds-text-body ml-set__label">{selects.graph.label}</label>
+              <div class="ds-select-wrap ml-set__control">
+                <select id={selects.graph.id} class="ds-select" data-feature={selects.graph.feature} aria-describedby="feat-graph-note">{selects.graph.choices.map(([value, label]) => <option value={value}>{label}</option>)}</select>
+                <Fragment set:html={chevron} />
+              </div>
+            </div>
+          </div>
+          <p id="feat-graph-note" class="ds-text-callout ds-fg-secondary ml-set__note">Hai chế độ gọi provider gửi nội dung ký ức và tài liệu tới nhà cung cấp. Ký ức lưu từ lúc này dùng ngay chế độ mới; tài liệu đã xử lý phải được xử lý lại thì đồ thị mới đổi.</p>
+          <p id="feat-graph-warning" class="ds-text-callout ds-fg-orange ml-set__note" role="status" hidden></p>
         </section>
 
         <section class="ml-set__section" aria-labelledby="set-index">

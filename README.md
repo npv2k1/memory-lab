@@ -123,17 +123,28 @@ UI: **Cài đặt**, các nhóm Tìm kiếm, Ký ức và Chỉ mục & metadata
 | `reranker` | `none` (tắt), `feature`, `cross_encoder` | `DEFAULT_RERANKER` |
 | `memory_classifier` | `off` (tắt), `rule`, `decisions` | `MEMORY_CLASSIFIER` |
 | `search_mode` | `hybrid`, `dense`, `sparse`, `graph` | `DEFAULT_SEARCH_MODE` |
+| `graph_extraction` | `rule`, `decisions`, `llm` (hai chế độ sau gửi nội dung tới nhà cung cấp); tài liệu phải xử lý lại mới đổi | `GRAPH_EXTRACTION` |
 | `memory_strategy` | `hybrid`, `zero_token`, `graph`, `vector` | `DEFAULT_MEMORY_STRATEGY` |
 | `rerank_top_n`, `mmr_lambda` | số; `mmr_lambda=null` là tắt | `RERANK_TOP_N`, `MMR_LAMBDA` |
 | `parser`, `chunker` | dùng cho lần xử lý tài liệu tiếp theo | `DEFAULT_PARSER`, `DEFAULT_CHUNKER` |
 | `size_unit`, `chunk_size`, `overlap` | `tokens` (512/64) hoặc `chars` (1200/150); đếm token bằng tiktoken nếu cài `memory-lab[tokens]`, không thì 4 ký tự là 1 token | `DEFAULT_SIZE_UNIT`, `DEFAULT_CHUNK_SIZE`, `DEFAULT_CHUNK_OVERLAP` |
 | `contextual_header`, `enrich` | `true`, `false` | `CONTEXTUAL_HEADER`, `ENRICH_DOCUMENTS` |
 
+`graph_extraction` chạy luật trước; `decisions` để Decisions API (`DECISIONS_*`) lọc nhiễu và gán quan hệ, `llm` bổ sung bằng `POST {GRAPH_LLM_BASE_URL}/chat/completions` (cần `GRAPH_LLM_MODEL`; URL trống là `{OG_BASE_URL}/v1`, key trống là `OG_API_KEY`). Model lỗi thì giữ kết quả của luật, đếm ở `GET /settings/providers`; xử lý lại tài liệu sẽ gọi model lại. Câu tìm kiếm chỉ dùng luật. Trong ký ức, `works_at`, `reports_to` và `deployed_on` chỉ có một giá trị tại một thời điểm: ký ức mới hơn đặt `invalid_at` cho quan hệ cũ, xoá ký ức mới thì quan hệ cũ có hiệu lực lại.
+
 Tham số gửi thẳng trong một request luôn thắng cài đặt đã lưu. MCP server chạy qua stdio chỉ đọc cài đặt đã lưu lúc khởi động.
 
 ### Bảo trì hằng ngày
 
 Worker (hoặc API khi không có worker) mỗi ngày một lần cho từng tenant: xoá hẳn tài liệu hết hạn trong thùng rác, xoá file gốc mồ côi quá 24 giờ, và tìm tài liệu mất file gốc. Kết quả ở `{DATA_DIR}/maintenance/report.json`; `GET /ready` trả `missing_originals` và `degraded` khi có tài liệu mất file.
+
+### Dựng lại đồ thị
+
+`memory-lab rebuild-graph [--dry-run] [--reextract]` ghi lại Neo4j (cần `NEO4J_URL`) từ ký ức của mọi bank và lần chạy mới nhất của mỗi tài liệu trong `DATA_DIR`, rồi xoá node cũ thiếu `tenant_id`. Chạy lại nhiều lần vẫn an toàn; `--dry-run` chỉ đếm, không ghi. Khi có lỗi hoặc không tìm thấy dữ liệu thì không xoá gì trong Neo4j.
+
+`--reextract` trước đó chạy lại luật hiện hành (không bao giờ gọi model) để bỏ thực thể nhiễu và loại sai do luật cũ: ghi lại thực thể, quan hệ và thời gian hiệu lực của ký ức, `enriched.json` của các lần chạy ở chế độ `rule`, `graph.json` và phân cấp thời gian của từng bank, rồi xoá thực thể không còn được nhắc tới. Ký ức và lần chạy có kết quả từ `decisions` hoặc `llm` được giữ nguyên (riêng thời gian hiệu lực của ký ức vẫn được tính lại trong cả bank). Chỉ mục vector và BM25 không lấy gì từ `enriched.json` nên không phải dựng lại.
+
+Không cần dừng hay khởi động lại API: API tự đọc lại file ký ức đã đổi. API phải đang chạy cùng phiên bản mã (nếu không, ký ức mới vẫn theo luật cũ); việc lưu ký ức vào một bank phải chờ trong lúc bank đó đang được ghi lại. Với Docker: `docker compose --env-file .env.prod -f docker-compose.prod.yml exec api memory-lab rebuild-graph --reextract --dry-run`, xem số đếm rồi chạy lại không có `--dry-run`.
 
 ### Kho S3 cho file gốc
 

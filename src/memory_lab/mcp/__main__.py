@@ -2,6 +2,7 @@ from functools import partial
 import json
 import sys
 from memory_lab.core.config import Settings, resolve_embedding_api_key
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
@@ -29,13 +30,18 @@ def build_default_mcp_server(settings: Settings | None = None) -> MCPServer:
     embedding_identity = f"{settings.embedding_base_url}:{settings.embedding_model}"
     rerank = build_rerank_pipeline(settings)
     graph = build_graph_store(settings, store, tenant)
-    pipeline = DocumentPipeline(store, embedding, index, embedding_identity, rerank=rerank, tenant_id=tenant, graph=graph)
+    extractors = GraphExtractors(settings)
+    pipeline = DocumentPipeline(
+        store, embedding, index, embedding_identity, rerank=rerank, tenant_id=tenant, graph=graph,
+        graph_extractors=extractors,
+    )
     memory = MemoryService(
         store,
         embedding,
         index,
         embedding_identity,
         graph=graph,
+        extractor=extractors.get(settings.graph_extraction),
         default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]
         rerank=rerank,
         classifier=build_memory_classifier(settings),
