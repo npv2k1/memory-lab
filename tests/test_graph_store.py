@@ -1,4 +1,5 @@
-"""Memory graph: both stores rank alike, and ``rebuild-graph`` writes Neo4j again from the files.
+"""Memory graph: both stores rank alike, and ``rebuild-graph`` writes Neo4j again from the files,
+optionally after extracting them again (``--reextract``).
 
 The Neo4j cases run when NEO4J_TEST_URL is set. They remove the data of the tenants "graph-test" and
 "graph-test-2", and the rebuild removes every node without tenant_id: use a disposable server.
@@ -13,8 +14,9 @@ from qdrant_client import QdrantClient
 
 from memory_lab import cli
 from memory_lab.core.config import Settings
-from memory_lab.core.models import Entity, MemoryRecord, PipelineConfig, Relation
+from memory_lab.core.models import Entity, MemoryRecord, PipelineConfig, Relation, TemporalAnchor
 from memory_lab.documents.pipeline.service import DocumentPipeline
+from memory_lab.memory.strategies import MemoryRecordStore
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.rebuild import rebuild_graph
 from memory_lab.storage.graph.store import FileGraphStore, Neo4jGraphStore
@@ -229,10 +231,143 @@ def test_rebuild_keeps_legacy_nodes_when_the_data_dir_is_empty(tmp_path):
     wipe()
 
 
+NOISE = {"name": "Thao", "normalized_name": "thao", "type": "organization"}
+
+
+def old_memory(record_id, content, month, relations=(), **fields):
+    """A memory as the old rules left it: a noise entity, and whatever facts they read."""
+    return MemoryRecord(
+        id=record_id, strategy="hybrid", content=content, timestamp=f"2026-{month}-01T00:00:00Z",
+        entities=[Entity(**NOISE)], relations=[Relation(**relation) for relation in relations],
+        keywords=["kept"], tags=["kept"], metadata={"memory_type": "fact"},
+        temporal=[TemporalAnchor(raw="today", normalized="2020-01-01", granularity="relative")], **fields,
+    )
+
+
+def build_old_data(tmp_path):
+    """Memories and two processed documents (one by rules, one by a model), written by older rules."""
+    store = FileStore(tmp_path)
+    records = [
+        old_memory("a1", "Alice works at Google. Thao tác nạp liệu đã xong.", "01",
+                   [rel("alice", "works_at", "google. thao")]),
+        old_memory("a2", "Alice works at Microsoft.", "02", [rel("alice", "works_at", "microsoft")]),
+        old_memory("p1", "Shop is deployed on Postgres.", "01"),
+        old_memory("p2", "Shop is deployed on PostgreSQL.", "02"),
+        old_memory("model", "Carol works at Acme.", "01", [rel("carol", "works_at", "acme", source="llm")]),
+        old_memory("gone", "Alice works at Acme.", "03", deleted=True),
+    ]
+    for item in records:
+        store.put(f"memory/records/{item.id}.json", item.model_dump())
+    FileGraphStore(store).upsert_record(records[0])  # a mirror holding the noise
+
+    pipeline = DocumentPipeline(store, Embeddings(), QdrantIndex(QdrantClient(":memory:"), "d"), "fake", tenant_id=TENANT)
+    runs = []
+    for name, mode in [("rule.txt", "rule"), ("model.txt", "llm")]:
+        doc = store.ingest(name, f"Thao tác nạp liệu đã xong. Qdrant stores vectors. Today is {name}.".encode())
+        run_id = pipeline.process(doc.id, doc.version, CONFIG)["pipeline_run_id"]
+        enriched = store.get(f"runs/{run_id}/enriched.json")
+        enriched["entities"].append(NOISE)
+        enriched["chunks"][0]["entities"].append(NOISE)
+        enriched["temporal"] = enriched["chunks"][0]["temporal"] = [
+            {"raw": "Today", "normalized": "2020-01-01", "granularity": "relative"}
+        ]
+        store.put(f"runs/{run_id}/enriched.json", enriched)
+        manifest = store.get(f"runs/{run_id}/manifest.json")
+        if mode == "rule":
+            del manifest["config"]["graph_extraction"]  # written before the setting existed
+        else:
+            manifest["config"]["graph_extraction"] = mode
+        store.put(f"runs/{run_id}/manifest.json", manifest)
+        runs.append(run_id)
+    return runs
+
+
+def files(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def graph_state():
+    return (
+        sorted(cypher("MATCH (n) WHERE n.tenant_id = $t RETURN labels(n)[0], n.bank_id, n.id, n.type, n.name", t=TENANT),
+               key=json.dumps),
+        sorted(cypher("MATCH (a)-[r]->(b) WHERE a.tenant_id = $t RETURN a.id, type(r), properties(r), b.id", t=TENANT),
+               key=json.dumps),
+    )
+
+
+@needs_neo4j
+def test_rebuild_reextracts_with_the_current_rules(tmp_path):
+    wipe()
+    rule_run, model_run = build_old_data(tmp_path)
+    reader = MemoryRecordStore(FileStore(tmp_path))  # a running API that has the records cached
+    before_records = {record.id: record for record in reader.list(include_deleted=True)}
+    rebuild_graph(settings(tmp_path))  # the noise is in Neo4j
+    assert cypher("MATCH (e:Entity {id: 'thao', tenant_id: $t}) RETURN count(e)", t=TENANT) == [[1]]
+
+    expected = {"records": 5, "runs": 2, "legacy_nodes": 0, "failed": 0, "reextracted_records": 4, "reextracted_runs": 1}
+    untouched, untouched_graph = files(tmp_path), graph_state()
+    assert rebuild_graph(settings(tmp_path), dry_run=True, reextract=True) == expected
+    assert files(tmp_path) == untouched and graph_state() == untouched_graph
+
+    assert rebuild_graph(settings(tmp_path), reextract=True) == expected
+
+    after = {record.id: record for record in reader.list(include_deleted=True)}
+    assert after["gone"] == before_records["gone"]
+    assert after["model"].entities == before_records["model"].entities
+    assert after["model"].relations[0].source == "llm"
+    for record_id, record in after.items():
+        unchanged = record.model_dump(exclude={"entities", "relations"})
+        assert unchanged == before_records[record_id].model_dump(exclude={"entities", "relations"}), record_id
+        assert record_id in ("gone", "model") or "thao" not in {e.normalized_name for e in record.entities}
+    (old,), (new,) = after["a1"].relations, after["a2"].relations
+    assert (old.object, old.valid_at, old.invalid_at) == ("google", after["a1"].timestamp, after["a2"].timestamp)
+    assert (new.object, new.invalid_at) == ("microsoft", None)
+    assert [r.invalid_at for i in ("p1", "p2") for r in after[i].relations] == [None, None]  # one database
+
+    store = FileStore(tmp_path)
+    enriched = store.get(f"runs/{rule_run}/enriched.json")
+    assert "thao" not in {e["normalized_name"] for e in [*enriched["entities"], *enriched["chunks"][0]["entities"]]}
+    assert enriched["temporal"][0]["normalized"] == "2020-01-01"  # "today" is not moved to now
+    assert store.get(f"runs/{rule_run}/manifest.json")["enrichment_summary"]["entity_count"] == len(enriched["entities"])
+    assert store.get(f"runs/{model_run}/enriched.json") == json.loads(untouched[f"runs/{model_run}/enriched.json"])
+
+    mirror = FileGraphStore(store).snapshot()
+    in_neo4j = cypher("MATCH (:MemoryRecord {tenant_id: $t})-[:MENTIONS]->(e) RETURN DISTINCT e.id, e.name, e.type",
+                      t=TENANT)
+    assert sorted([n["id"], n["name"], n["type"]] for n in mirror["nodes"]) == sorted(in_neo4j)
+    edges = cypher("MATCH (a)-[r:RELATED {tenant_id: $t}]->(b) WHERE r.record_id IS NOT NULL "
+                   "RETURN a.id, r.predicate, b.id, r.record_id, r.invalid_at", t=TENANT)
+    fields = ("subject", "predicate", "object", "record_id", "invalid_at")
+    assert sorted(([e[f] for f in fields] for e in mirror["edges"]), key=json.dumps) == sorted(edges, key=json.dumps)
+    assert cypher("MATCH (n:Entity {tenant_id: $t}) WHERE NOT (n)--() RETURN count(n)", t=TENANT) == [[0]]
+    # "thao" stays only where a model's results are kept
+    model_chunks = [chunk["id"] for chunk in store.get(f"runs/{model_run}/chunks.json")]
+    mentioning = cypher("MATCH (x)-[:MENTIONS]->(:Entity {id: 'thao', tenant_id: $t}) RETURN x.id", t=TENANT)
+    assert sorted(x for x, in mentioning) == sorted(["model", *model_chunks])
+    assert "Alice" in store.get("memory/temporal/hierarchy.json")["year"][0]["entities"]
+
+    first_files, first_graph = files(tmp_path), graph_state()
+    assert rebuild_graph(settings(tmp_path), reextract=True) == expected
+    assert files(tmp_path) == first_files and graph_state() == first_graph
+    wipe()
+
+
+@needs_neo4j
+def test_reextract_deletes_nothing_from_neo4j_after_a_failure(tmp_path):
+    wipe()
+    FileStore(tmp_path).write("memory/records/broken.json", b"{")
+    cypher("CREATE (:Entity {id: 'orphan', tenant_id: $t, bank_id: 'default'})", t=TENANT)
+
+    assert rebuild_graph(settings(tmp_path), reextract=True)["failed"] == 1
+    assert cypher("MATCH (n:Entity {tenant_id: $t}) RETURN n.id", t=TENANT) == [["orphan"]]
+    assert not (tmp_path / "memory/graph").exists()
+    wipe()
+
+
 def test_rebuild_command_needs_neo4j_but_not_s3(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["memory-lab", "rebuild-graph", "--dry-run"])
     monkeypatch.setattr(cli, "Settings", lambda: Settings(_env_file=None, neo4j_url="http://neo4j:7474"))
-    monkeypatch.setattr(cli, "rebuild_graph", lambda _settings, dry_run: {"records": 0, "dry_run": int(dry_run)})
+    monkeypatch.setattr(cli, "rebuild_graph", lambda _settings, dry_run, reextract: {"records": 0, "dry_run": int(dry_run)})
     monkeypatch.setattr(cli, "build_blob_store", lambda _settings: pytest.fail("S3 is not needed"))
     with pytest.raises(SystemExit) as done:
         cli.main()

@@ -109,13 +109,20 @@ def main() -> None:
     commands.add_parser("reindex-catalog", help="rebuild local metadata and runs from S3")
     rebuild = commands.add_parser("rebuild-graph", help="write the Neo4j graph again from DATA_DIR")
     rebuild.add_argument("--dry-run", action="store_true", help="only count what would be written and removed")
+    rebuild.add_argument(
+        "--reextract",
+        action="store_true",
+        help="first apply the current extraction rules to stored memories and rule-mode documents (no model calls); "
+        "results of a model are kept. The API needs no stop or restart, it re-reads changed files, but it must "
+        "already run this version; storing memories waits while a bank is rewritten",
+    )
     args = parser.parse_args()
 
     settings = Settings()
     if args.command == "rebuild-graph":
         if not settings.neo4j_url:
             parser.error("Neo4j is not configured: set NEO4J_URL")
-        counts = rebuild_graph(settings, dry_run=args.dry_run)
+        counts = rebuild_graph(settings, dry_run=args.dry_run, reextract=args.reextract)
     else:
         blob_store = build_blob_store(settings)
         if blob_store is None:
