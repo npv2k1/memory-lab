@@ -26,7 +26,7 @@ def test_defaults_come_from_the_environment(tmp_path, qdrant):
     api = make_api(tmp_path, qdrant, default_reranker="none", default_chunk_size=800)
     data = api.get("/settings/features").json()
     assert data["settings"]["reranker"] == "none" and data["settings"]["chunk_size"] == 800
-    assert data["overridden"] == [] and data["provider_keys"] == {"cross_encoder": False, "decisions": False}
+    assert data["overridden"] == [] and data["provider_keys"] == {"cross_encoder": False, "decisions": False, "graph_llm": False}
 
 
 def test_switches_apply_at_once_persist_and_reset(tmp_path, qdrant):

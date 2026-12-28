@@ -6,6 +6,7 @@ import threading
 from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.contracts import BlobStore
+from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.drive.service import DriveService
@@ -98,8 +99,10 @@ class TenantContextRegistry:
             emb_id = f"{safe_id}:{self.default_services.pipeline.embedding_identity}"
             rerank = build_rerank_pipeline(self.settings)
             graph = build_graph_store(self.settings, store, safe_id)
+            extractors = GraphExtractors(self.settings)
             pipeline = DocumentPipeline(
-                store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph
+                store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph,
+                graph_extractors=extractors,
             )
             pipeline.trash_days = self.settings.document_trash_days
             pipeline.max_index_bytes = self.settings.max_index_bytes
@@ -109,6 +112,7 @@ class TenantContextRegistry:
                 tenant_index,
                 emb_id,
                 graph=graph,
+                extractor=extractors.get(self.settings.graph_extraction),
                 default_strategy=self.settings.default_memory_strategy,  # type: ignore[arg-type]
                 rerank=rerank,
                 classifier=build_memory_classifier(self.settings),
