@@ -1,8 +1,9 @@
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
 from typing import Any
 import httpx
 from memory_lab.core.config import Settings
-from memory_lab.core.models import Chunk, Document, EnrichmentArtifact, MemoryRecord, Relation
+from memory_lab.core.models import Chunk, Document, Entity, EnrichmentArtifact, MemoryRecord, Relation
 from memory_lab.documents.enrichment.extractor import fold_ascii, normalize_name
 from memory_lab.storage.filesystem.store import FileStore
 
@@ -170,44 +171,60 @@ class FileGraphStore:
         with self.store.lock(self._lock_name):
             data = self._load()
             self._remove_record_unlocked(data, record.id)
-            nodes: dict[str, dict[str, Any]] = data["nodes"]
-            edges: list[dict[str, Any]] = data["edges"]
+            self._add_record_unlocked(data, record)
+            self._save(data)
 
-            for entity in record.entities:
-                key = entity.normalized_name
+    def replace_records(self, records: Callable[[], Iterable[MemoryRecord]]) -> None:
+        """Write graph.json anew from ``records()``, named and typed as Neo4j holds them after ``rebuild-graph``.
+
+        ``records`` is called under the graph lock, so a memory stored meanwhile is not lost.
+        """
+        with self.store.lock(self._lock_name):
+            data: dict[str, Any] = {"nodes": {}, "edges": []}
+            for record in sorted(records(), key=lambda item: (item.timestamp, item.id)):
+                self._add_record_unlocked(data, record)
+                for entity in record.entities:  # the newest record names an entity
+                    data["nodes"][entity.normalized_name].update(name=entity.name, type=entity.type)
+            self._save(data)
+
+    def _add_record_unlocked(self, data: dict[str, Any], record: MemoryRecord) -> None:
+        nodes: dict[str, dict[str, Any]] = data["nodes"]
+        edges: list[dict[str, Any]] = data["edges"]
+
+        for entity in record.entities:
+            key = entity.normalized_name
+            node = nodes.setdefault(
+                key,
+                {"id": key, "name": entity.name, "type": entity.type, "record_ids": []},
+            )
+            if entity.type != "concept" and node.get("type") == "concept":
+                node["type"] = entity.type
+            if record.id not in node["record_ids"]:
+                node["record_ids"].append(record.id)
+
+        for relation in record.relations:
+            for endpoint in (relation.subject, relation.object):
+                key = normalize_name(endpoint)
                 node = nodes.setdefault(
                     key,
-                    {"id": key, "name": entity.name, "type": entity.type, "record_ids": []},
+                    {"id": key, "name": endpoint, "type": "concept", "record_ids": []},
                 )
-                if entity.type != "concept" and node.get("type") == "concept":
-                    node["type"] = entity.type
                 if record.id not in node["record_ids"]:
                     node["record_ids"].append(record.id)
-
-            for relation in record.relations:
-                for endpoint in (relation.subject, relation.object):
-                    key = normalize_name(endpoint)
-                    node = nodes.setdefault(
-                        key,
-                        {"id": key, "name": endpoint, "type": "concept", "record_ids": []},
-                    )
-                    if record.id not in node["record_ids"]:
-                        node["record_ids"].append(record.id)
-                edges.append(
-                    {
-                        "subject": normalize_name(relation.subject),
-                        "predicate": relation.predicate,
-                        "object": normalize_name(relation.object),
-                        "record_id": record.id,
-                        "evidence_id": relation.evidence_id or record.id,
-                        "confidence": relation.confidence,
-                        "evidence": relation.evidence,
-                        "source": relation.source,
-                        "valid_at": relation.valid_at,
-                        "invalid_at": relation.invalid_at,
-                    }
-                )
-            self._save(data)
+            edges.append(
+                {
+                    "subject": normalize_name(relation.subject),
+                    "predicate": relation.predicate,
+                    "object": normalize_name(relation.object),
+                    "record_id": record.id,
+                    "evidence_id": relation.evidence_id or record.id,
+                    "confidence": relation.confidence,
+                    "evidence": relation.evidence,
+                    "source": relation.source,
+                    "valid_at": relation.valid_at,
+                    "invalid_at": relation.invalid_at,
+                }
+            )
 
     def _remove_record_unlocked(self, data: dict[str, Any], record_id: str) -> None:
         data["edges"] = [edge for edge in data["edges"] if edge.get("record_id") != record_id]
@@ -442,6 +459,25 @@ class Neo4jGraphStore:
                     ),
                     "parameters": {**scope, "version": doc.version, "relations": relations},
                 },
+            ]
+        )
+
+    def retype_entities(self, bank_id: str, entities: list[Entity]) -> None:
+        """Rename and retype entities only documents mention; ``upsert_document`` leaves an existing node as it is."""
+        self._cypher(
+            [
+                {
+                    "statement": (
+                        "UNWIND $rows AS row "
+                        "MATCH (e:Entity {id: row.id, tenant_id: $tenant_id, bank_id: $bank_id}) "
+                        "WHERE NOT (e)<-[:MENTIONS]-(:MemoryRecord) SET e.name = row.name, e.type = row.type"
+                    ),
+                    "parameters": {
+                        "tenant_id": self.tenant_id,
+                        "bank_id": bank_id,
+                        "rows": [{"id": e.normalized_name, "name": e.name, "type": e.type} for e in entities],
+                    },
+                }
             ]
         )
 

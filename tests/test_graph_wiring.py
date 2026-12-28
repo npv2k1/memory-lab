@@ -4,6 +4,8 @@
 """
 
 import json
+import subprocess
+import sys
 import threading
 import time
 
@@ -13,13 +15,14 @@ from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
 from memory_lab.core.config import Settings
-from memory_lab.core.models import Chunk, Entity, PipelineConfig, Relation
+from memory_lab.core.models import Chunk, Entity, MemoryRecord, PipelineConfig, Relation
 from memory_lab.documents.enrichment import graph_extractor, llm, refiner
 from memory_lab.documents.enrichment.graph_extractor import GraphExtractor, GraphExtractors
 from memory_lab.documents.parsers.adapters import TextParser
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.memory.service import MemoryService
+from memory_lab.memory.strategies import _fact_keys, _with_validity
 from memory_lab.storage.filesystem.store import FileStore, digest
 from memory_lab.storage.graph.store import FileGraphStore
 from memory_lab.storage.qdrant.index import QdrantIndex
@@ -416,3 +419,55 @@ def test_classification_keeps_the_validity(tmp_path):
     old = remember(memory, "Alice works at Google.", "01")
     assert old.classification_status == "done"
     assert fact(memory, old).invalid_at == old.relations[0].invalid_at == "2026-01-05T00:00:00Z"
+
+
+def stored_fact(memory, subject, predicate, obj, timestamp):
+    """A memory holding one fact spelled as given, as data written before names were resolved."""
+    record = MemoryRecord(
+        id=f"{obj}-{timestamp}", strategy="graph", content=obj, timestamp=timestamp,
+        relations=[Relation(subject=subject, predicate=predicate, object=obj)],
+    )
+    memory.records.save(record)
+    return record
+
+
+def test_two_spellings_of_one_object_end_nothing(tmp_path):
+    memory = make_memory(tmp_path)
+    old = stored_fact(memory, "api", "deployed_on", "postgres", "2025-01-01T00:00:00Z")
+    new = stored_fact(memory, "api", "deployed_on", "PostgreSQL", "2026-01-01T00:00:00Z")
+    records = [memory.records.get(old.id), memory.records.get(new.id)]
+    assert _fact_keys(records[0].relations) == _fact_keys(records[1].relations)
+    changed = _with_validity(records, _fact_keys(records[0].relations))
+    assert [r.invalid_at for record in changed for r in record.relations] == [None, None]
+
+
+def test_two_spellings_of_one_subject_are_one_fact(tmp_path):
+    memory = make_memory(tmp_path)
+    old = stored_fact(memory, "k8s", "deployed_on", "ubuntu", "2025-01-01T00:00:00Z")
+    new = stored_fact(memory, "kubernetes", "deployed_on", "linux", "2026-01-01T00:00:00Z")
+    changed = _with_validity([old, new], _fact_keys(new.relations))
+    assert {record.id: record.relations[0].invalid_at for record in changed} == {
+        old.id: new.timestamp, new.id: None,
+    }
+
+
+def test_queries_also_look_up_canonical_ids(tmp_path):
+    memory = make_memory(tmp_path)
+    memory.records.save(MemoryRecord(id="k", strategy="graph", content="cluster notes"))
+    asked: list[list[str]] = []
+    memory.graph.query_by_entities = lambda names, **_: asked.append(names) or [("k", 1.0)]
+    memory.graph_strategy.search_scored("where does k8s run")
+    assert {"k8s", "kubernetes"} <= set(asked[0])
+
+    pipeline = DocumentPipeline(
+        FileStore(tmp_path / "docs"), Embeddings(), QdrantIndex(QdrantClient(":memory:"), "d"), "fake",
+    )
+    doc = pipeline.store.ingest("a.txt", b"Kubernetes runs the workers.")
+    pipeline.process(doc.id, doc.version, PipelineConfig(parser="text", chunker="fixed"))
+    assert [hit.chunk.document_id for hit in pipeline.search("k8s", 5, mode="graph")] == [doc.id]
+
+
+@pytest.mark.parametrize("first", ["memory_lab.documents.enrichment.resolution", "memory_lab.memory"])
+def test_enrichment_and_memory_import_in_either_order(first):
+    second = "memory_lab.memory" if "enrichment" in first else "memory_lab.documents.enrichment.graph_extractor"
+    subprocess.run([sys.executable, "-c", f"import {first}; import {second}"], check=True)

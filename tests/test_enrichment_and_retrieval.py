@@ -241,3 +241,42 @@ def test_enrichment_filters_hybrid_search_and_stage_invalidation(tmp_path):
         assert reprocessed["status"] == "completed"
         assert parser.calls == 3
     client.close()
+
+
+def _stated_relations(text):
+    _, relations, _, _ = NonGenerativeExtractor().extract_text(text)
+    return {(r.subject, r.predicate, r.object) for r in relations if r.predicate != "co_occurs_with"}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Alice works at Google. Today she left.", ("alice", "works_at", "google")),
+        ("Alice works at Google\nToday she left.", ("alice", "works_at", "google")),
+        ("Alice works at Google\tHanoi", ("alice", "works_at", "google")),
+        ("| Alice works at Google | Bob |", ("alice", "works_at", "google")),
+        ("Alice works at Team B. Today she left.", ("alice", "works_at", "team b")),
+        ("Alice làm việc tại Google. Hôm nay cô ấy nghỉ.", ("alice", "works_at", "google")),
+        ("Alice làm việc tại Google\nHôm nay cô ấy nghỉ.", ("alice", "works_at", "google")),
+        ("Alice uses Node.js. Bob left.", ("alice", "uses", "node.js")),
+        ("Alice uses Python V2.1. Bob left.", ("alice", "uses", "python v2.1")),
+        ("Alice uses Og.vdaily.app. Bob left.", ("alice", "uses", "og.vdaily.app")),
+        ("Alice làm việc tại TP. HCM. Hôm nay nghỉ.", ("alice", "works_at", "tp. hcm")),
+        ("Alice reports to John F. Kennedy. Bob left.", ("alice", "reports_to", "john f. kennedy")),
+    ],
+)
+def test_relations_end_with_the_sentence_line_or_cell(text, expected):
+    assert _stated_relations(text) == {expected}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hôm qua gặp Alice\nlàm việc tại Google",
+        "We met Alice. Works at Google is what the badge said.",
+        "Alice\nworks at Google",
+        "Alice works at\nGoogle",
+    ],
+)
+def test_no_relation_across_a_line_or_sentence(text):
+    assert _stated_relations(text) == set()

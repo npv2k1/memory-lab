@@ -138,6 +138,11 @@ _PERSON_CUES = _STRONG_PERSON_CUES + (
 _ADVERBS = frozenset({"đang", "đã", "sẽ", "vẫn", "cũng", "rất"})
 # Sentences, table cells and list items
 _SEGMENT_RE = re.compile(r"[.!?\n\t|;:•]+")
+# Line and cell breaks, and a dot before a space. Other marks ("?", "|") cannot be inside a relation end.
+_LINE_BREAK_RE = re.compile(r"[\t\n\v\f\r\x85\u2028\u2029]+")
+_DOT_SPACE_RE = re.compile(r"\.\s+")
+# Their dot does not end a sentence: "TP. HCM", "TS. Nam", "Dr. Smith"
+_ABBREVIATIONS = frozenset({"TP", "Tp", "TX", "TT", "TS", "ThS", "PGS", "GS", "KS", "St", "Mt", "Dr", "Mr", "Mrs", "Ms"})
 
 
 KNOWN_TECH: dict[str, tuple[str, str]] = {
@@ -415,6 +420,27 @@ def _is_system(entity: Entity | None) -> bool:
     )
 
 
+def _relation_segments(text: str) -> list[str]:
+    """Sentences, lines and table cells: a relation never reaches from one into another.
+
+    Dots inside names ("Node.js", "v2.1") stay, as does the dot of an abbreviation or an initial
+    ("John F. Kennedy"), unless a usual sentence starter follows the initial ("plan B. Today").
+    """
+    segments: list[str] = []
+    for line in _LINE_BREAK_RE.split(text):
+        start = 0
+        for dot in _DOT_SPACE_RE.finditer(line):
+            word = re.search(r"\w*$", line[max(0, dot.start() - 8):dot.start()]).group(0)  # type: ignore[union-attr]
+            following = re.match(r"\w*", line[dot.end():]).group(0).lower()  # type: ignore[union-attr]
+            initial = len(word) == 1 and word.isupper() and following not in SENTENCE_START_NON_ENTITIES
+            if initial or word in _ABBREVIATIONS:
+                continue
+            segments.append(line[start:dot.start()])
+            start = dot.end()
+        segments.append(line[start:])
+    return segments
+
+
 class NonGenerativeExtractor:
     """Deterministic, zero-LLM extractor for entities, relations, temporal anchors, and keywords."""
 
@@ -643,8 +669,9 @@ class NonGenerativeExtractor:
         entity_by_norm = {e.normalized_name: e for e in entities}
 
         # Explicit pattern-based relations
+        segments = _relation_segments(text)
         for pattern, predicate in RELATION_PATTERNS:
-            for match in pattern.finditer(text):
+            for match in (found for segment in segments for found in pattern.finditer(segment)):
                 raw_subj = match.group(1).strip()
                 raw_obj = match.group(2).strip()
                 # Strip leading non-entity determiners from captured spans unless full span is a known entity
