@@ -71,6 +71,10 @@ VI_COMPOUND_WORDS: frozenset[str] = frozenset({
     "liên kết", "liên quan", "tương tác", "tương thích", "phụ thuộc", "độc lập", "phân tán",
     "tập trung", "tự động", "thủ công", "trực tiếp", "gián tiếp", "cục bộ", "toàn cục",
     "đa ngôn", "song ngữ", "tiếng việt", "tiếng anh",
+    # heads often capitalized in requirement documents
+    "thao tác", "khai báo", "khoanh vùng", "hao hụt", "trưởng ca", "trưởng phòng", "trưởng bộ phận",
+    "nguyên vật liệu", "nguyên nhân", "nguyên tắc", "chuyển trạng thái", "thảo luận", "lệnh sản xuất",
+    "bán thành phẩm", "thành phẩm", "chu kỳ", "bao bì", "chuyển kỳ", "chuyển giao", "chuyển kho",
 })
 
 # Common Vietnamese stopwords (single syllables & function compounds)
@@ -151,6 +155,7 @@ VI_COMMON_SINGLE_SYLLABLES: frozenset[str] = frozenset({
     "tất", "cả", "các", "những", "này", "đó", "kia", "đây", "ấy", "nào", "gì", "ai", "đâu",
     "sao", "nếu", "thì", "vì", "bởi", "do", "nhưng", "tuy", "mặc", "dù", "hoặc", "hay", "và",
     "cùng", "với", "của", "cho", "bằng", "theo", "như", "để", "mà", "rằng", "là", "được",
+    "trưởng", "lệnh", "khoảng", "phận", "chuyển", "duyệt",
 })
 
 
