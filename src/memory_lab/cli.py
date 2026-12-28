@@ -1,4 +1,4 @@
-"""Maintenance commands for S3-backed documents: ``memory-lab migrate-blobs`` and ``reindex-catalog``."""
+"""Maintenance commands: ``memory-lab migrate-blobs`` and ``reindex-catalog`` (S3), and ``rebuild-graph`` (Neo4j)."""
 
 import argparse
 import gzip
@@ -15,6 +15,7 @@ from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.mime import sniff_mime
 from memory_lab.storage.filesystem.folders import FolderStore
 from memory_lab.storage.filesystem.store import FileStore
+from memory_lab.storage.graph.rebuild import rebuild_graph
 
 
 def _open_store(settings: Settings, blob_store: BlobStore, tenant_id: str) -> FileStore:
@@ -106,16 +107,23 @@ def main() -> None:
     migrate = commands.add_parser("migrate-blobs", help="upload local originals to S3")
     migrate.add_argument("--delete-local", action="store_true", help="remove each local original once it is in S3")
     commands.add_parser("reindex-catalog", help="rebuild local metadata and runs from S3")
+    rebuild = commands.add_parser("rebuild-graph", help="write the Neo4j graph again from DATA_DIR")
+    rebuild.add_argument("--dry-run", action="store_true", help="only count what would be written and removed")
     args = parser.parse_args()
 
     settings = Settings()
-    blob_store = build_blob_store(settings)
-    if blob_store is None:
-        parser.error("S3 is not configured: set S3_ENDPOINT_URL, S3_BUCKET, S3_ACCESS_KEY and S3_SECRET_KEY")
-    if args.command == "migrate-blobs":
-        counts = migrate_blobs(settings, blob_store, delete_local=args.delete_local)
+    if args.command == "rebuild-graph":
+        if not settings.neo4j_url:
+            parser.error("Neo4j is not configured: set NEO4J_URL")
+        counts = rebuild_graph(settings, dry_run=args.dry_run)
     else:
-        counts = reindex_catalog(settings, blob_store)
+        blob_store = build_blob_store(settings)
+        if blob_store is None:
+            parser.error("S3 is not configured: set S3_ENDPOINT_URL, S3_BUCKET, S3_ACCESS_KEY and S3_SECRET_KEY")
+        if args.command == "migrate-blobs":
+            counts = migrate_blobs(settings, blob_store, delete_local=args.delete_local)
+        else:
+            counts = reindex_catalog(settings, blob_store)
     print(json.dumps(counts))
     sys.exit(1 if counts.get("failed") else 0)
 
