@@ -101,6 +101,37 @@ def test_deleting_a_run_or_document_removes_its_chunks(pipeline):
 
 @pytest.mark.skipif(not URL, reason="NEO4J_TEST_URL")
 @pytest.mark.parametrize("pipeline", ["neo4j"], indirect=True)
+def test_neo4j_document_relations(pipeline):
+    def relations(key="chunk_id"):
+        rows = pipeline.graph._cypher(
+            [{
+                "statement": f"MATCH ()-[r:RELATED {{tenant_id: $t}}]->() RETURN r.{key}",
+                "parameters": {"t": TENANT},
+            }]
+        )
+        return [row["row"][0] for row in rows["results"][0]["data"]]
+
+    record = MemoryRecord(
+        id="r1", strategy="graph", content="Qdrant", entities=[Entity(name="Qdrant", normalized_name="qdrant")]
+    )
+    pipeline.graph.upsert_record(record)
+    before = pipeline.graph.query_by_entities(["qdrant"])
+    doc = add(pipeline, "a.txt", "Alice uses Qdrant. Qdrant stores vectors.")
+    written = relations()
+    assert written and all(written)
+    assert set(relations("document_id")) == {doc.id} and all(relations("run_id"))
+    pipeline.process(doc.id, doc.version, CONFIG)  # the same run again must not duplicate relations
+    assert sorted(relations()) == sorted(written)
+
+    assert pipeline.graph.query_by_entities(["qdrant"]) == before
+    pipeline.graph.delete_record("r1")
+    assert len(relations()) == len(written)
+    pipeline.delete_run(pipeline.latest_runs().runs[(doc.id, doc.version)])
+    assert relations() == []
+
+
+@pytest.mark.skipif(not URL, reason="NEO4J_TEST_URL")
+@pytest.mark.parametrize("pipeline", ["neo4j"], indirect=True)
 def test_neo4j_nodes_after_deletes(pipeline):
     def count(label):
         rows = pipeline.graph._cypher(
@@ -142,6 +173,7 @@ def test_neo4j_statements_are_scoped(tmp_path):
     pipeline.delete_document(doc.id)
     data = [s for s in graph.sent if not s["statement"].startswith("CREATE INDEX")]
     assert len(graph.sent) - len(data) == 4  # once, not per document
+    assert any("$relations" in s["statement"] for s in data)
     for statement in data:
         assert "tenant_id: $tenant_id" in statement["statement"] and statement["parameters"]["tenant_id"] == "alpha"
     assert data[1]["parameters"]["bank_id"] == "work"
