@@ -27,6 +27,7 @@ from memory_lab.documents.chunkers.metadata import annotate_chunks
 from memory_lab.documents.chunkers.service import ChunkingService, resolve_auto
 from memory_lab.documents.chunkers.sizes import tokenizer_name
 from memory_lab.documents.enrichment.extractor import normalize_name
+from memory_lab.documents.enrichment.resolution import canonical_name
 from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
@@ -1021,6 +1022,7 @@ class DocumentPipeline:
             for start in range(len(words))
             for end in range(start + 1, min(start + MAX_ENTITY_WORDS, len(words)) + 1)
         } | {entity.normalized_name for entity in self.enrichment.extractor.extract_entities(query)}
+        names |= {canonical_name(name) for name in names}
         latest = self.latest_runs()
         run_ids = [
             run_id

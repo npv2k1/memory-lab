@@ -17,6 +17,7 @@ from memory_lab.core.models import (
     Relation,
 )
 from memory_lab.documents.enrichment.extractor import NonGenerativeExtractor, normalize_name, tokenize
+from memory_lab.documents.enrichment.resolution import canonical_name
 from memory_lab.memory.temporal import TemporalHierarchy, record_matches_bucket
 from memory_lab.retrieval.fusion import reciprocal_rank_fusion
 from memory_lab.retrieval.sparse import BM25Scorer
@@ -56,7 +57,7 @@ FactKey = tuple[str, str]  # (subject, predicate)
 
 
 def _fact_keys(relations: list[Relation]) -> set[FactKey]:
-    return {(normalize_name(r.subject), r.predicate) for r in relations if r.predicate in SINGLE_VALUED_PREDICATES}
+    return {(canonical_name(r.subject), r.predicate) for r in relations if r.predicate in SINGLE_VALUED_PREDICATES}
 
 
 def _moment(timestamp: str) -> datetime | None:
@@ -78,17 +79,17 @@ def _with_validity(records: Iterable[MemoryRecord], keys: set[FactKey]) -> list[
     stated: dict[FactKey, list[tuple[datetime, str, str]]] = {}  # key -> (when, object, timestamp)
     for record, moment in dated:
         for r in record.relations:
-            key = (normalize_name(r.subject), r.predicate)
+            key = (canonical_name(r.subject), r.predicate)
             if key in keys:
-                stated.setdefault(key, []).append((moment, normalize_name(r.object), record.timestamp))
+                stated.setdefault(key, []).append((moment, canonical_name(r.object), record.timestamp))
 
     changed: list[MemoryRecord] = []
     for record, moment in dated:
         relations: list[Relation] = []
         for r in record.relations:
-            key = (normalize_name(r.subject), r.predicate)
+            key = (canonical_name(r.subject), r.predicate)
             if key in keys:
-                obj = normalize_name(r.object)
+                obj = canonical_name(r.object)
                 later = [(when, ts) for when, other, ts in stated[key] if when > moment and other != obj]
                 r = r.model_copy(update={"valid_at": r.valid_at or record.timestamp,
                                          "invalid_at": min(later)[1] if later else None})
@@ -547,6 +548,8 @@ class GraphMemory(_BaseMemoryStrategy):
         keywords = self.extractor.extract_keywords(query, limit=10)
         tokens = [tok for tok in tokenize(query, include_folded=True) if len(tok) >= 3]
         query_terms = list(dict.fromkeys([*entities, *keywords, *tokens]))
+        # The graph holds canonical ids ("k8s" is stored as "kubernetes"); older data may not.
+        query_terms = list(dict.fromkeys([*query_terms, *map(canonical_name, query_terms)]))
         predicates = _infer_predicate_hints(query)
 
         try:
