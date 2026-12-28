@@ -219,6 +219,16 @@ def test_rebuild_keeps_legacy_nodes_after_a_failure(tmp_path):
     wipe()
 
 
+@needs_neo4j
+def test_rebuild_keeps_legacy_nodes_when_the_data_dir_is_empty(tmp_path):
+    wipe()
+    cypher("CREATE (:Entity {id: 'bob'})")
+
+    assert rebuild_graph(settings(tmp_path)) == {"records": 0, "runs": 0, "legacy_nodes": 1, "failed": 1}
+    assert cypher("MATCH (n) WHERE n.tenant_id IS NULL RETURN count(n)") == [[1]]
+    wipe()
+
+
 def test_rebuild_command_needs_neo4j_but_not_s3(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["memory-lab", "rebuild-graph", "--dry-run"])
     monkeypatch.setattr(cli, "Settings", lambda: Settings(_env_file=None, neo4j_url="http://neo4j:7474"))

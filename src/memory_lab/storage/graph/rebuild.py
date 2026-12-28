@@ -17,7 +17,7 @@ UNSCOPED = "MATCH (n:MemoryRecord|Entity|Document|Chunk) WHERE n.tenant_id IS NU
 def rebuild_graph(settings: Settings, *, dry_run: bool = False) -> dict[str, int]:
     """Upsert every live memory record and the latest runs of every document, then drop unscoped nodes.
 
-    Safe to run again. The unscoped nodes stay when anything could not be written. ``dry_run`` only counts.
+    Safe to run again. The unscoped nodes stay when anything could not be written or nothing was found. ``dry_run`` only counts.
     """
     if not settings.neo4j_url:
         raise ValueError("NEO4J_URL is not set")
@@ -84,6 +84,10 @@ def rebuild_graph(settings: Settings, *, dry_run: bool = False) -> dict[str, int
                 print(f"{tenant_id}: run {run_id}: {exc}", file=sys.stderr)
                 counts["failed"] += 1
 
+    if counts["legacy_nodes"] and not (counts["records"] or counts["runs"] or counts["failed"]):
+        # Most likely the wrong DATA_DIR: removing the old nodes would leave an empty graph.
+        print(f"nothing to write in {settings.data_dir}: the old nodes are kept", file=sys.stderr)
+        counts["failed"] += 1
     if not dry_run and not counts["failed"]:
         admin._cypher([{"statement": UNSCOPED + "DETACH DELETE n", "parameters": {}}])
     return counts
