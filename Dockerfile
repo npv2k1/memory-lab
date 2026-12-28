@@ -1,6 +1,8 @@
 FROM python:3.12-slim AS base
 WORKDIR /app
+# Without UV_NO_CACHE every package stays in the image twice: in the venv and in /root/.cache/uv.
 ENV UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
     UV_COMPILE_BYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
