@@ -197,7 +197,7 @@ def test_llm_extracts_and_validates_each_item():
             relation(confidence=0.8),
             relation("MES", "WMS", "uses", "MES gửi dữ liệu cho WMS."),  # whitespace differs
             relation(obj="Bob"),
-            relation(predicate="sends_to"),
+            relation(predicate="telephones"),  # not a known predicate
             relation(predicate=["uses"]),
             relation(obj="WMS", evidence="Alice quản lý WMS."),
             relation(obj="WMS", confidence=1.5),
