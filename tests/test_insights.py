@@ -1,6 +1,7 @@
 """Insight jobs: record, LLM fields and summary, access, trash and listing filters (UC6, UC7, UC9)."""
 
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -11,8 +12,10 @@ from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
 from memory_lab.core.config import Settings
+from memory_lab.core.models import PipelineConfig
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.drive import insights
+from memory_lab.drive.transcribe import save_transcript
 from memory_lab.observability import action_log
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.qdrant.index import QdrantIndex
@@ -183,7 +186,10 @@ def test_an_indexed_invoice_is_analysed_without_being_asked(tmp_path):
     assert record["analyzed_at"] and record["summary"] == "Tóm tắt ngắn." and not record["summary_partial"]
     assert record["suggested_tags"] == ["nhà"]
     assert [d["value"] for d in record["quick"]["dates"]] == ["2026-03-15"]
-    assert [m["value"] for m in record["quick"]["money"]] == [125000]
+    # The table cells are read from the OCR text, the total by both; each value once per page.
+    assert [m["value"] for m in record["quick"]["money"]] == [50000, 75000, 125000]
+    assert record["currency"] == "VND" and not record["summary_unverified"] and record["run_id"]
+    assert all(item["amount"]["verified"] and item["quantity"]["verified"] for item in record["items"])
     assert record["fields"]["total"] == {"value": 125000, "in_source": True, "page": 1}
     assert record["fields"]["date"] == {"value": "2026-03-15", "in_source": True, "page": 1}
     assert [item["amount"]["value"] for item in record["items"]] == [50000, 75000]
@@ -217,7 +223,8 @@ def test_a_value_the_source_does_not_hold_is_flagged(tmp_path):
     record = invoice_app(tmp_path, fields=fields).record
     assert record["needs_review"] == ["value_not_in_source"]
     assert record["fields"]["seller"] == {"value": "Công ty Khác", "in_source": False, "page": None}
-    assert record["fields"]["date"]["in_source"] is False
+    # A date the source does not hold is not shown at all.
+    assert record["fields"]["date"] == {"value": None, "raw": None, "in_source": False, "page": None}
     assert record["fields"]["total"]["in_source"] is True
 
 
@@ -319,9 +326,9 @@ def test_a_part_over_the_token_budget_is_halved(tmp_path):
 def test_fields_of_several_parts_are_merged(tmp_path):
     def answer(body):
         if "Trang đầu" in body["prompt"]:
-            return {"seller": "Sao Mai", "items": [{"name": "Bút", "amount": 1000}], "total": 1000}
+            return {"seller": "Sao Mai", "items": [{"name": "Bút", "quantity": 0, "amount": 1000}], "total": 1000}
         if "Vở 2.000" in body["prompt"]:
-            return {"items": [{"name": "Vở", "amount": 2000}], "total": 3000}
+            return {"items": [{"name": "Vở", "quantity": 0, "amount": 2000}], "total": 3000}
         return {}
 
     fake = FakeLLM(doc_type="hoa_don", fields=answer)
@@ -356,12 +363,11 @@ def test_a_failed_llm_keeps_the_quick_data_and_a_retry_completes(tmp_path):
 
 
 def test_processing_again_does_not_repeat_a_finished_analysis_but_asking_does(tmp_path):
-    fake = FakeLLM()
-    app = build(tmp_path, fake)
+    app = build(tmp_path, FakeLLM())
     doc = add(app, "a.md", CONTRACT)
     work(app)
-    reprocess(app, doc, chunk_size=600)
-    assert work(app) == []
+    reprocess(app, doc)  # the same run id
+    assert work(app) == [] and not read(app, doc)["outdated"]
     ok(analyze(app, doc), 202)
     assert [j["status"] for j in work(app)] == ["completed"]
 
@@ -377,7 +383,7 @@ def test_the_switch_stops_only_the_automatic_analysis(tmp_path):
     app = build(tmp_path, FakeLLM(), swift_ml_insights=False)
     doc = add(app, "a.md", CONTRACT)
     assert work(app) == []
-    assert read(app, doc) == {"available": True, "insights": None, "job": None}
+    assert read(app, doc) == {"available": True, "insights": None, "job": None, "outdated": False}
     ok(analyze(app, doc), 202)
     assert [j["status"] for j in work(app)] == ["completed"]
 
@@ -386,7 +392,7 @@ def test_with_the_feature_off_nothing_is_queued_or_analysed(tmp_path):
     app = build(tmp_path)
     doc = add(app, "a.md", CONTRACT)
     assert work(app) == []
-    assert read(app, doc) == {"available": False, "insights": None, "job": None}
+    assert read(app, doc) == {"available": False, "insights": None, "job": None, "outdated": False}
     refused = analyze(app, doc)
     assert refused.status_code == 409 and "SWIFT_ML_BASE_URL" in refused.json()["detail"]
     assert listed(app, date_from="2026-01-01") == [] and listed(app) == ["a.md"]
@@ -476,3 +482,220 @@ def test_a_job_outliving_its_file_writes_nothing(tmp_path):
     [job] = work(app)
     assert job["status"] == "failed"
     assert not app.pipeline.store.path(insights.record_key(doc["id"], doc["version"])).exists()
+
+
+def test_another_run_makes_the_analysis_stale_and_repeats_it(tmp_path):
+    app = build(tmp_path, FakeLLM())
+    doc = add(app, "a.md", CONTRACT)
+    work(app)
+    first = read(app, doc)["insights"]["run_id"]
+    reprocess(app, doc, chunk_size=600)
+    assert read(app, doc)["outdated"]
+    assert [j["status"] for j in work(app)] == ["completed"]
+    shown = read(app, doc)
+    assert not shown["outdated"] and shown["insights"]["run_id"] != first
+
+
+def test_a_stale_analysis_is_only_shown_as_outdated_where_nothing_runs_by_itself(tmp_path):
+    app = build(tmp_path, FakeLLM(), swift_ml_insights=False)
+    doc = add(app, "a.md", CONTRACT)
+    ok(analyze(app, doc), 202)
+    work(app)
+    reprocess(app, doc, chunk_size=600)
+    assert work(app) == [] and read(app, doc)["outdated"]
+
+
+def test_a_stale_analysis_keeps_no_fields_of_the_old_run_when_the_model_fails(tmp_path):
+    fake = FakeLLM(doc_type="hop_dong", fields={"party_a": "Công ty Sao Mai"})
+    app = build(tmp_path, fake)
+    doc = add(app, "hd.md", CONTRACT)
+    work(app)
+    fake.down = True
+    reprocess(app, doc, chunk_size=600)
+    assert [j["status"] for j in work(app)] == ["failed"]
+    record = read(app, doc)["insights"]
+    assert (record["fields"], record["summary"], record["analyzed_at"]) == ({}, None, None) and record["quick"]
+
+
+def test_processing_during_an_analysis_is_analysed_afterwards(tmp_path):
+    state = {}
+
+    class Reprocessing(FakeLLM):
+        def __call__(self, request):
+            if request.url.path.endswith("/generate") and not state.get("done"):
+                state["done"] = True
+                reprocess(state["app"], state["doc"], chunk_size=600)
+            return super().__call__(request)
+
+    state["app"] = app = build(tmp_path, Reprocessing())
+    state["doc"] = add(app, "a.md", CONTRACT)
+    assert [j["job_type"] for j in work(app)] == ["analyze", "analyze"]
+    assert not read(app, state["doc"])["outdated"]
+
+
+@pytest.mark.parametrize(("name", "content", "automatic"), [
+    ("a.md", CONTRACT, True), ("a.csv", b"ten,gia\nbut,1000\nvo,2000\nmuc in va giay,300000\n", True),
+    ("a.png", png(), True), ("a.py", b"print('mot doan ma nguon du dai de doc duoc')\n", False),
+])
+def test_only_documents_sheets_and_images_are_analysed_by_themselves(tmp_path, name, content, automatic):
+    app = build(tmp_path, FakeLLM([note("p", "paragraph", "Biên nhận tiền điện", at=(0.1, 0.1, 0.5, 0.1))]))
+    doc = add(app, name, content, process=False)
+    if name != "a.csv":  # the pipeline does not read CSV yet; the rule covers it
+        reprocess(app, doc)
+        assert [j["job_type"] for j in work(app)] == (["analyze"] if automatic else [])
+        ok(analyze(app, doc), 202)
+        assert [j["status"] for j in work(app)] == ["completed"]
+    stored = app.pipeline.store.document(doc["id"], doc["version"])
+    assert insights.automatic(stored) is automatic
+
+
+@pytest.mark.parametrize("made", [
+    {"source": "web"}, {"tags": ["chép lời"]},
+])
+def test_web_pages_and_generated_files_are_not_analysed_by_themselves(tmp_path, made):
+    app = build(tmp_path, FakeLLM())
+    doc = app.pipeline.store.ingest("a.md", CONTRACT, **made)
+    app.pipeline.process(doc.id, doc.version, PipelineConfig(**CONFIG))
+    assert work(app) == []
+
+
+def test_a_transcript_is_not_analysed_by_itself(tmp_path):
+    app = build(tmp_path, FakeLLM())
+    recording = add(app, "a.wav", b"RIFF\x00\x00\x00\x00WAVE", process=False)
+    client = SimpleNamespace(transcribe=lambda *_args, **_kwargs: "Lời nói đủ dài để làm một bản chép lời.")
+    services = app.app.state.registry.default_services
+    assert not insights.automatic(save_transcript(services, client, recording["id"], recording["version"]))
+
+
+def test_a_job_whose_worker_died_is_shown_as_failed_and_can_be_retried(tmp_path, monkeypatch):
+    app = build(tmp_path, FakeLLM())
+    doc = add(app, "a.md", CONTRACT)
+    queue = app.app.state.job_queue
+    [queued] = queue.store.list_jobs()
+    queue.store.update_job(queued["id"], status="running", progress=25)
+    assert read(app, doc)["job"]["status"] == "running"
+    assert ok(analyze(app, doc), 202)["id"] == queued["id"]
+    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(seconds=-1))
+    job = read(app, doc)["job"]
+    assert job["status"] == "failed" and "dừng" in job["error"]
+    assert ok(analyze(app, doc), 202)["id"] != queued["id"]
+
+
+LINES = INVOICE_FIELDS["items"]
+
+
+@pytest.mark.parametrize(("extra", "fields", "review"), [
+    # The total leaves the tax out.
+    ("Thuế 12.500 đ. Tổng cộng 125.000 đ", {"total": 125000, "tax": 12500}, ["total_mismatch"]),
+    ("Giảm 12.500 đ. Tổng cộng 125.000 đ", {"total": 125000, "discount": 12500}, ["total_mismatch"]),
+    ("Thuế 12.500 đ, chưa bao gồm VAT. Tổng 125.000 đ", {"total": 125000, "tax": 12500}, ["total_mismatch"]),
+    ("Giá đã bao gồm thuế VAT 12.500 đ. Tổng 125.000 đ", {"total": 125000, "tax": 12500}, []),
+    ("Thuế 12.500 đ. Phải trả 137.500 đ", {"total": 137500, "tax": 12500}, []),
+])
+def test_tax_left_out_of_the_total_is_flagged(tmp_path, extra, fields, review):
+    record = invoice_app(tmp_path, invoice(extra=extra), {**INVOICE_FIELDS, **fields}).record
+    assert record["needs_review"] == review
+
+
+def test_total_rows_are_not_lines(tmp_path):
+    rows = [{"name": name, "quantity": 0, "amount": 125000} for name in ("TỔNG CỘNG", "Cong tien hang", "Thành tiền")]
+    record = invoice_app(tmp_path, fields={**INVOICE_FIELDS, "items": [*LINES, *rows]}).record
+    assert [item["name"]["value"] for item in record["items"]] == ["Bút", "Vở"] and record["needs_review"] == []
+
+
+def test_an_invoice_with_only_total_rows_misses_its_lines(tmp_path):
+    fields = {**INVOICE_FIELDS, "items": [{"name": "Tổng cộng", "quantity": 0, "amount": 125000}]}
+    record = invoice_app(tmp_path, fields=fields).record
+    assert record["items"] == [] and record["needs_review"] == ["missing_lines"]
+
+
+def test_amounts_in_another_currency_have_no_dong_value(tmp_path):
+    fake = FakeLLM(doc_type="hoa_don", fields={"total": 120, "items": [{"name": "Hosting", "quantity": 1, "amount": 120}]})
+    app = build(tmp_path, fake)
+    doc = add(app, "usd.md", b"INVOICE 7\n\nHosting 1 x $120\n\nTotal due: $120. Thank you for your business.")
+    work(app)
+    record = read(app, doc)["insights"]
+    total = {"value": None, "raw": "120", "currency": "USD", "in_source": True, "page": None}
+    assert record["currency"] == "USD" and record["fields"]["total"] == total
+    assert record["items"][0]["amount"]["value"] is None and record["items"][0]["amount"]["currency"] == "USD"
+    assert record["needs_review"] == ["foreign_currency"]
+
+
+def test_a_dong_amount_beside_its_dollar_value_stays_dong(tmp_path):
+    app = build(tmp_path, FakeLLM(doc_type="hop_dong", fields={"total": 12000000}))
+    doc = add(app, "hd.md", "Giá trị hợp đồng: 12.000.000 đ (tương đương USD 470), thanh toán một lần.".encode())
+    work(app)
+    record = read(app, doc)["insights"]
+    assert record["fields"]["total"]["value"] == 12000000 and record["needs_review"] == []
+
+
+@pytest.mark.parametrize(("source", "answer", "value", "raw", "review"), [
+    ("Ký ngày 15/03/2026", "15/03/2026", "2026-03-15", None, []),
+    ("Ký ngày 31/02/2026", "31/02/2026", None, "31/02/2026", ["unclear_date"]),
+    ("Ký ngày 15/03/26", "15/03/26", None, "15/03/26", ["unclear_date"]),
+    ("Ký ngày 15/03/26", "2026-03-15", None, "15/03/26", ["unclear_date"]),
+    ("Ký ngày 31/02/2026", "2026-02-28", None, "31/02/2026", ["unclear_date"]),
+    ("Ký ngày 15/03/2026", "2026-03-16", None, None, ["value_not_in_source"]),
+])
+def test_dates_are_iso_or_empty(tmp_path, source, answer, value, raw, review):
+    app = build(tmp_path, FakeLLM(doc_type="hop_dong", fields={"signed_date": answer}))
+    doc = add(app, "hd.md", f"Hợp đồng dịch vụ giữa hai bên. {source} tại Hà Nội.".encode())
+    work(app)
+    record = read(app, doc)["insights"]
+    field = record["fields"]["signed_date"]
+    assert (field["value"], field.get("raw"), field["in_source"]) == (value, raw, value is not None)
+    assert record["needs_review"] == review
+
+
+def test_a_line_number_counts_only_in_its_own_row(tmp_path):
+    lines = [{**LINES[0], "quantity": 75000}, {**LINES[1], "quantity": 10}, {"name": "Mực", "amount": 50000, "quantity": 7}]
+    record = invoice_app(tmp_path, fields={**INVOICE_FIELDS, "total": 175000, "items": lines}).record
+    checked = [(item["quantity"]["verified"], item["quantity"]["in_source"]) for item in record["items"]]
+    # Elsewhere in the source: not verified, but not missing. 7 is nowhere.
+    assert checked == [(False, True), (False, True), (False, False)]
+    assert not record["items"][2]["amount"]["verified"]  # its row cannot be found
+    assert record["needs_review"] == ["value_not_in_source"]
+
+
+def test_a_free_line_keeps_its_zero(tmp_path):
+    rows = (("Bút", "10", "125.000 đ"), ("Túi tặng", "1", "0 đ"))
+    fields = {**INVOICE_FIELDS, "items": [
+        {"name": "Bút", "quantity": 10, "amount": 125000}, {"name": "Túi tặng", "quantity": 1, "amount": 0},
+    ]}
+    record = invoice_app(tmp_path, invoice(rows, "Tổng cộng 125.000 đ"), fields).record
+    assert record["items"][1]["amount"]["value"] == 0 and record["needs_review"] == []
+
+
+@pytest.mark.parametrize("rows", [[LINES[0], {"name": "Vở"}], [LINES[0], "Vở"]])
+def test_a_row_without_its_keys_is_marked_partial(tmp_path, rows):
+    record = invoice_app(tmp_path, fields={**INVOICE_FIELDS, "items": rows}).record
+    assert "partial" in record["needs_review"]
+
+
+def test_an_answer_near_the_token_limit_is_marked_partial(tmp_path, monkeypatch):
+    monkeypatch.setattr(insights, "FIELD_TOKENS", 20)
+    assert "partial" in invoice_app(tmp_path).record["needs_review"]
+
+
+@pytest.mark.parametrize("tags", ["hóa đơn", [{"tag": "a"}], None])
+def test_tags_of_the_wrong_shape_fail_the_job(tmp_path, tags):
+    fake = FakeLLM()
+    fake.tags = tags
+    app = build(tmp_path, fake)
+    doc = add(app, "a.md", CONTRACT)
+    [job] = work(app)
+    assert job["status"] == "failed" and job["error"].startswith("SwiftMLError")
+    assert read(app, doc)["insights"]["suggested_tags"] == []
+
+
+@pytest.mark.parametrize(("summary", "unverified"), [
+    ("Hợp đồng HĐ-07/2026 ký ngày 15/03/2026, giá trị 12 triệu đồng.", False),
+    ("Hợp đồng giá trị 12.000.000 đồng, ký ngày 15/03.", False),
+    ("Hợp đồng giá trị 21.000.000 đồng.", True),
+    ("Hợp đồng ký ngày 16/03/2026.", True),
+])
+def test_numbers_of_the_summary_are_checked_against_the_source(tmp_path, summary, unverified):
+    app = build(tmp_path, FakeLLM(summary=summary))
+    doc = add(app, "a.md", CONTRACT)
+    work(app)
+    assert read(app, doc)["insights"]["summary_unverified"] is unverified

@@ -1,7 +1,7 @@
 """Insights of a file version: quick data, type and fields, summary and suggested tags (UC6, UC7, UC9).
 
 One record per version at ``drive/insights/{id}-{version}.json``, written by the ``analyze`` job from the
-newest completed run. The document text reaches the model only as delimited data, and what the model
+newest completed run, which it names in ``run_id``. The document text reaches the model only as delimited data, and what the model
 answers only ever fills the record: nothing here acts on it.
 """
 
@@ -17,9 +17,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document, utc_now_iso
+from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.drive.models import Conflict
-from memory_lab.drive.quick import dates_in, nfc, numbers, parse_date, quick_data
+from memory_lab.drive.quick import claimed_numbers, dates_in, find_quick, money_in, nfc, numbers, parse_date, quick_data
+from memory_lab.drive.transcribe import TRANSCRIPT_TAG
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
+from memory_lab.storage.filesystem.mime import file_kind
 from memory_lab.storage.filesystem.store import FileStore
 
 if TYPE_CHECKING:
@@ -29,6 +32,8 @@ if TYPE_CHECKING:
 JOB_TYPE = "analyze"
 SCHEMA = 1  # of the record
 STALE_AFTER = timedelta(hours=1)  # far above what the capped calls can take: the worker has died
+STALE_ERROR = "Tiến trình phân tích đã dừng giữa chừng: hãy thử lại"
+AUTOMATIC_KINDS = ("document", "sheet", "image")  # not code, recordings or archives
 
 # The model has 8192 tokens for input and output together.
 MAX_INPUT_TOKENS = 5000  # prompt and instructions; the rest is for the schema and the answer
@@ -43,6 +48,7 @@ TYPE_TOKENS = 100
 FIELD_TOKENS = 2500
 SUMMARY_TOKENS = 500
 TAG_TOKENS = 200
+NEARLY_FULL = 0.9  # of FIELD_TOKENS: an answer this long was probably cut off
 MAX_TAGS = 5
 MAX_TAG_CHARS = 30
 
@@ -57,14 +63,14 @@ CLASSIFY = (
 )
 EXTRACT = (
     " Trích các trường của tài liệu. Chép đúng giá trị có trong văn bản, không suy đoán và không tự tính; "
-    "trường không có trong văn bản thì để chuỗi rỗng, số thì để 0. Số tiền là số nguyên đồng. items là từng "
-    "dòng hàng hóa, không gồm dòng tổng cộng, thuế hay giảm giá."
+    "trường không có trong văn bản thì để chuỗi rỗng, số thì để 0. Số tiền chép đúng số trong văn bản, không "
+    "quy đổi ngoại tệ. items là từng dòng hàng hóa, không gồm dòng tổng cộng, thuế hay giảm giá."
 )
 SUMMARIZE = " Tóm tắt bằng tiếng Việt, tối đa 5 câu, chỉ nêu điều có trong văn bản."
 COMBINE = " Đây là tóm tắt các phần liên tiếp của một tài liệu: gộp thành một tóm tắt tiếng Việt, tối đa 8 câu."
 TAGS = " Gợi ý tối đa 5 thẻ ngắn bằng tiếng Việt, mỗi thẻ 1 đến 3 từ, mô tả chủ đề của tài liệu."
 
-# name -> (kind, description). "id" is a text that must hold a digit, "date" a day, "money" whole đồng.
+# name -> (kind, description). "id" is a text that must hold a digit, "date" a day, "money" an amount.
 FIELDS: dict[str, dict[str, tuple[str, str]]] = {
     "hoa_don": {
         "invoice_number": ("id", "Số hóa đơn"), "date": ("date", "Ngày lập"),
@@ -90,7 +96,13 @@ ITEM_FIELDS = {
 ITEM_TYPES = ("hoa_don",)  # types with lines
 TOTALLED = ("hoa_don", "bien_lai")  # types that must state a total
 LAST_WINS = {"total", "tax", "discount"}  # stated at the end of a long document
-_JSON_TYPES = {"money": "integer", "number": "number"}
+_JSON_TYPES = {"money": "number", "number": "number"}  # other currencies have decimals
+_TOTAL_ROW = re.compile(r"(?:tong|cong|thanh tien)\b")  # folded: a row that sums up, not a line
+_TAX_INCLUDED = re.compile(
+    r"\bda (?:bao )?gom (?:ca )?(?:thue|vat)\b|(?<!chua )(?<!khong )\bbao gom (?:ca )?(?:thue|vat)\b"
+    r"|\b(?:vat|tax) inclu(?:ded|sive)\b|(?<!not )\binclud(?:es|ing) (?:vat|tax)\b"
+)
+_LIST_NUMBER = re.compile(r"(?m)^\s*\d{1,2}[.)]\s")
 _TABLE_RULE = re.compile(r"\|(?:\s*:?-+:?\s*\|)+")
 
 
@@ -102,7 +114,8 @@ def _new_record(identity: str, version: str) -> dict[str, Any]:
     return {
         "schema": SCHEMA, "document_id": identity, "version": version, "job_id": None, "quick": None,
         "doc_type": None, "fields": {}, "items": [], "needs_review": [], "summary": None,
-        "summary_partial": False, "suggested_tags": [], "analyzed_at": None,
+        "summary_partial": False, "summary_unverified": False, "suggested_tags": [], "analyzed_at": None,
+        "run_id": None, "currency": None,
     }
 
 
@@ -130,6 +143,30 @@ def _under_way(job: dict[str, Any]) -> bool:
     return job["status"] == "queued"
 
 
+def shown_state(job: dict[str, Any]) -> dict[str, Any]:
+    """A job whose worker died says "running" for ever; show it as failed, so that it can be retried."""
+    if job["status"] == "running" and not _under_way(job):
+        return {**job, "status": "failed", "error": STALE_ERROR}
+    return job
+
+
+def automatic(doc: Document) -> bool:
+    """Whether a file is analysed by itself: uploaded documents, sheets and images, not web pages, code
+    or transcripts. Asking for it works on every indexed file."""
+    generated = doc.source == "web" or TRANSCRIPT_TAG in doc.tags
+    return not generated and file_kind(doc.filename, doc.mime_type) in AUTOMATIC_KINDS
+
+
+def outdated(services: TenantServices, doc: Document, record: dict[str, Any] | None) -> bool:
+    """Whether the file has been processed again, another way, since it was analysed."""
+    if not record or not record["analyzed_at"]:
+        return False
+    try:
+        return record.get("run_id") != completed_run(services, doc)
+    except Conflict:
+        return False
+
+
 def last_job(services: TenantServices, queue: JobQueue, record: dict[str, Any] | None) -> dict[str, Any] | None:
     if not record or not record["job_id"]:
         return None
@@ -139,15 +176,15 @@ def last_job(services: TenantServices, queue: JobQueue, record: dict[str, Any] |
 def insight_job(
     services: TenantServices, queue: JobQueue, doc: Document, *, again: bool
 ) -> dict[str, Any] | None:
-    """The job under way for this version, else a new one. Without ``again`` a finished analysis
-    is left alone and None is returned."""
+    """The job under way for this version, else a new one. Without ``again`` a finished analysis of the
+    current run is left alone and None is returned."""
     store = services.store
     with store.lock(doc.id):
         store.document(doc.id, doc.version)
         record = read_record(store, doc.id, doc.version) or _new_record(doc.id, doc.version)
         if (job := last_job(services, queue, record)) and _under_way(job):
             return job
-        if record["analyzed_at"] and not again:
+        if record["analyzed_at"] and not again and not outdated(services, doc, record):
             return None
         job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
         store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})
@@ -173,7 +210,11 @@ def analyze(services: TenantServices, identity: str, version: str) -> None:
         artifact = services.store.get(f"runs/{run_id}/parsed.json")
     except FileNotFoundError:
         artifact = {}
-    _save(services.store, identity, version, {"quick": quick_data(blocks, artifact)})
+    changes = {"quick": quick_data(blocks, artifact), "run_id": run_id}
+    previous = read_record(services.store, identity, version)
+    if previous and previous.get("run_id") != run_id:  # nothing of an older reading stays
+        changes = {**_new_record(identity, version), "job_id": previous["job_id"], **changes}
+    _save(services.store, identity, version, changes)
     result = read_document(client, blocks)
     _save(services.store, identity, version, {**result, "analyzed_at": utc_now_iso()})
 
@@ -248,12 +289,14 @@ def _classify(client: SwiftMLClient, part: str) -> str:
     return found if found in types else "khac"
 
 
-def _value(kind: str, value: Any) -> Any:
+def _value(kind: str, value: Any, *, keep_zero: bool = False) -> Any:
     """The model's value in its kind, or None when it is not usable or stands for "not there"."""
     if kind in ("money", "number"):
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or not value:
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
             return None
-        return int(value) if float(value).is_integer() else (None if kind == "money" else value)
+        if not value and not keep_zero:
+            return None
+        return int(value) if float(value).is_integer() else value
     if not isinstance(value, str) or not (text := value.strip()):
         return None
     return None if kind == "id" and not any(char.isdigit() for char in text) else text
@@ -267,36 +310,103 @@ class _Source:
         self._parts = [(None, *self._read(self.text))] + [
             (block.get("page"), *self._read(block["text"])) for block in blocks
         ]
+        self.lines = [_fold(line) for block in blocks for line in block["text"].splitlines()]
+        self.tax_included = bool(_TAX_INCLUDED.search(fold_ascii(_fold(self.text))))
+        self.dates = dates_in(self.text)
+        written = find_quick(self.text)["dates"]
+        self._unclear_dates = [entry["text"] for entry in written if not entry["value"]]
+        money = money_in(self.text)
+        self._dong = {abs(number) for number, currency in money if currency == "VND" and number is not None}
+        self._foreign = {abs(number): currency for number, currency in money if currency != "VND" and number is not None}
+        found = {currency for _number, currency in money}
+        self._only = next(iter(found - {"VND"}), None) if "VND" not in found else None
 
     @staticmethod
     def _read(text: str) -> tuple[str, set[float], set[str]]:
         return _fold(text), numbers(text), dates_in(text)
 
-    def field(self, kind: str, value: Any) -> dict[str, Any]:
-        day = parse_date(value) if kind == "date" else None
-
-        def holds(text: str, found: set[float], days: set[str]) -> bool:
-            if kind in ("money", "number"):
-                return abs(value) in found
-            return day in days if day else _fold(value) in text
-
+    def _pages(self, holds) -> tuple[bool, int | None]:
         pages = [page for page, *read in self._parts[1:] if holds(*read)]
-        in_source = bool(pages) or holds(*self._parts[0][1:])
-        return {"value": value, "in_source": in_source, "page": pages[0] if pages else None}
+        return bool(pages) or holds(*self._parts[0][1:]), pages[0] if pages else None
+
+    def field(self, kind: str, value: Any) -> dict[str, Any]:
+        if kind == "date":
+            return self._date(value)
+        if kind in ("money", "number"):
+            in_source, page = self._pages(lambda _text, found, _days: abs(value) in found)
+            if kind == "money":
+                return self._money(value, in_source, page)
+        else:
+            in_source, page = self._pages(lambda text, _found, _days: _fold(value) in text)
+        return {"value": value, "in_source": in_source, "page": page}
+
+    def _date(self, answer: str) -> dict[str, Any]:
+        """ISO, or empty: with ``raw`` when the source writes a date that is impossible or ambiguous."""
+        day = parse_date(answer)
+        if day and day in self.dates:
+            _found, page = self._pages(lambda _text, _numbers, days: day in days)
+            return {"value": day, "in_source": True, "page": page}
+        raw = next((text for text in self._unclear_dates if _fold(text) in _fold(answer)), None)
+        if not raw and day:  # the model completed or "corrected" a date: same month and year
+            year, month = day[2:4], int(day[5:7])
+            for text in self._unclear_dates:
+                pieces = re.findall(r"\d+", text)
+                if len(pieces) == 3 and pieces[2][-2:] == year and int(pieces[1]) == month:
+                    raw = text
+                    break
+        return {"value": None, "raw": raw, "in_source": False, "page": None}
+
+    def _money(self, value: float, in_source: bool, page: int | None) -> dict[str, Any]:
+        """A whole number of đồng; an amount of another currency keeps its text and has no value."""
+        number = abs(value)
+        currency = self._only
+        if number in self._foreign and number not in self._dong:
+            currency = self._foreign[number]
+        elif number in self._dong:
+            currency = None
+        if currency:
+            empty = {"value": None, "raw": str(value), "currency": currency}
+            return {**empty, "in_source": in_source, "page": page}
+        if not isinstance(value, int):  # "12.5" đồng is a misread number
+            return {"value": None, "raw": str(value), "in_source": in_source, "page": page}
+        return {"value": value, "in_source": in_source, "page": page}
+
+    def in_row(self, name: str, value: float) -> bool:
+        """Whether a line or table row that holds ``name`` holds the number too."""
+        pattern = re.compile(rf"(?<!\w){re.escape(_fold(name))}(?!\w)")
+        return any(abs(value) in numbers(line) for line in self.lines if pattern.search(line))
 
 
 def _fold(text: str) -> str:
     return " ".join(nfc(text).casefold().split())
 
 
-def _checked(source: _Source, properties: dict[str, tuple[str, str]], answer: dict) -> dict[str, dict]:
+def _checked(
+    source: _Source, properties: dict[str, tuple[str, str]], answer: dict, *, line: bool = False
+) -> dict[str, dict]:
     found = {}
     for name, (kind, _description) in properties.items():
-        value = _value(kind, answer.get(name))
+        value = _value(kind, answer.get(name), keep_zero=line and kind == "money")
         if value is None:
             continue
         found[name] = source.field(kind, value)
     return found
+
+
+def _line(source: _Source, row: dict) -> dict[str, dict]:
+    """A line of an invoice. Short numbers occur all over a document, so they are checked in their row."""
+    item = _checked(source, ITEM_FIELDS, row, line=True)
+    name = _value("text", row.get("name"))
+    for key in ("quantity", "amount"):
+        if key in item:
+            number = row[key]
+            item[key]["verified"] = bool(name) and source.in_row(name, number)
+    return item
+
+
+def _nearly_full(client: SwiftMLClient, answer: dict) -> bool:
+    count = client.token_count(json.dumps(answer, ensure_ascii=False)).get("totalTokens")
+    return isinstance(count, int) and count >= FIELD_TOKENS * NEARLY_FULL
 
 
 def _extract(
@@ -316,20 +426,34 @@ def _extract(
         for name, field in _checked(source, FIELDS[doc_type], answer).items():
             if name not in fields or name in LAST_WINS:
                 fields[name] = field
-        rows = answer.get("items") if doc_type in ITEM_TYPES else None
+        if doc_type not in ITEM_TYPES:
+            continue
+        rows = answer.get("items")
+        # A list cut off inside still parses: rows lose keys, or the answer reaches its limit.
+        cut_off = cut_off or not isinstance(rows, list) or (bool(rows) and _nearly_full(client, answer))
         for row in rows if isinstance(rows, list) else []:
-            if isinstance(row, dict) and (item := _checked(source, ITEM_FIELDS, row)):
+            if not isinstance(row, dict) or not row.keys() >= set(ITEM_FIELDS):
+                cut_off = True
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            if isinstance(name, str) and _TOTAL_ROW.match(fold_ascii(_fold(name))):
+                continue
+            if item := _line(source, row):
                 items.append(item)
     return fields, items, cut_off
 
 
-def _sum_matches(fields: dict, items: list[dict]) -> bool:
-    """The lines add up to the total, as written or once tax is added and the discount taken off."""
-    if not items or not all("amount" in item for item in items):
+def _sum_matches(fields: dict, items: list[dict], tax_included: bool) -> bool:
+    """The lines add up to the total once tax is added and the discount taken off, or without the tax
+    when the text says that the prices include it."""
+    amounts = [item.get("amount", {}).get("value") for item in items]
+    total = fields["total"]["value"]
+    if total is None or not amounts or None in amounts:
         return False
-    lines = sum(item["amount"]["value"] for item in items)
-    tax, discount = (fields.get(name, {}).get("value", 0) for name in ("tax", "discount"))
-    return fields["total"]["value"] in (lines, lines + abs(tax) - abs(discount))
+    lines = sum(amounts)
+    tax, discount = (abs(fields.get(name, {}).get("value") or 0) for name in ("tax", "discount"))
+    return total == lines + tax - discount or (tax_included and total == lines - discount)
 
 
 def _has_empty_cell(blocks: list[dict]) -> bool:
@@ -347,22 +471,48 @@ def _has_empty_cell(blocks: list[dict]) -> bool:
     return False
 
 
-def _review(doc_type: str, fields: dict, items: list[dict], blocks: list[dict], partial: bool) -> list[str]:
+def _review(
+    doc_type: str, fields: dict, items: list[dict], source: _Source, blocks: list[dict], partial: bool
+) -> list[str]:
     if doc_type not in FIELDS:
         return []
     values = [*fields.values(), *(field for item in items for field in item.values())]
+    foreign = any("currency" in field for field in values)
     reasons = []
     if doc_type in TOTALLED and "total" not in fields:
         reasons.append("missing_total")
-    elif doc_type in ITEM_TYPES and not _sum_matches(fields, items):
-        reasons.append("total_mismatch")
+    if doc_type in ITEM_TYPES and not items:
+        reasons.append("missing_lines")
+    elif doc_type in ITEM_TYPES and "total" in fields and not foreign:
+        if not _sum_matches(fields, items, source.tax_included):
+            reasons.append("total_mismatch")
+    if foreign:
+        reasons.append("foreign_currency")
     if _has_empty_cell(blocks):
         reasons.append("empty_cell")
-    if not all(field["in_source"] for field in values):
+    unusable = [(name, field) for name, field in fields.items() if field.get("raw") and "currency" not in field]
+    if any(name.endswith("date") for name, _field in unusable):
+        reasons.append("unclear_date")
+    if any(field.get("raw") and "currency" not in field and not name.endswith("date")
+           for part in (fields, *items) for name, field in part.items()):
+        reasons.append("unclear_amount")
+    if any(not field["in_source"] and not field.get("raw") for field in values):
         reasons.append("value_not_in_source")
     if partial:
         reasons.append("partial")
     return reasons
+
+
+def _unverified(summary: str, source: _Source) -> bool:
+    """Whether the summary states a number, date or phone number that the text does not."""
+    summary = _LIST_NUMBER.sub("", summary)
+    known = numbers(source.text) | {int(piece) for day in source.dates for piece in day.split("-")}
+    phones = {entry["value"] for entry in find_quick(source.text)["phones"]}
+    return (
+        not dates_in(summary) <= source.dates
+        or any(entry["value"] not in phones for entry in find_quick(summary)["phones"])
+        or any(number is None or number not in known for number in claimed_numbers(summary))
+    )
 
 
 def _summarize(client: SwiftMLClient, parts: list[str]) -> str:
@@ -384,7 +534,9 @@ def _suggest_tags(client: SwiftMLClient, summary: str) -> list[str]:
     answer = client.structured(
         _wrap(summary), schema, instructions=DATA_ONLY + TAGS, max_tokens=TAG_TOKENS
     ).get("tags")
-    tags = (" ".join(tag.split()).strip(" #.,") for tag in answer or [] if isinstance(tag, str))
+    if not isinstance(answer, list) or not all(isinstance(tag, str) for tag in answer):
+        raise SwiftMLError("swift-ml trả về danh sách thẻ không đúng định dạng")
+    tags = (" ".join(tag.split()).strip(" #.,") for tag in answer)
     return list(dict.fromkeys(tag for tag in tags if tag and len(tag) <= MAX_TAG_CHARS))[:MAX_TAGS]
 
 
@@ -393,7 +545,7 @@ def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
     source = _Source(blocks)
     result: dict[str, Any] = {
         "doc_type": "khac", "fields": {}, "items": [], "needs_review": [], "summary": None,
-        "summary_partial": False, "suggested_tags": [],
+        "summary_partial": False, "summary_unverified": False, "suggested_tags": [], "currency": None,
     }
     if len(source.text.strip()) < MIN_TEXT_CHARS:
         return result
@@ -402,10 +554,14 @@ def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
     if doc_type in FIELDS:
         fields, items, cut_off = _extract(client, source, doc_type, parts)
         partial = cut_off or left_over or len(parts) > FIELD_PARTS
-        result.update(fields=fields, items=items, needs_review=_review(doc_type, fields, items, blocks, partial))
+        values = [*fields.values(), *(field for item in items for field in item.values())]
+        foreign = next((field["currency"] for field in values if "currency" in field), None)
+        review = _review(doc_type, fields, items, source, blocks, partial)
+        result.update(fields=fields, items=items, needs_review=review, currency=foreign or "VND")
     summary = _summarize(client, parts)
     result.update(
         doc_type=doc_type, summary=summary or None, summary_partial=left_over,
+        summary_unverified=bool(summary) and _unverified(summary, source),
         suggested_tags=_suggest_tags(client, summary) if summary else [],
     )
     return result

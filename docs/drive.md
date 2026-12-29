@@ -182,7 +182,8 @@ Mỗi phiên bản tệp đã xử lý có thể được phân tích một lầ
 
 ### Khi nào chạy
 
-- Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt. Xử lý lại cùng phiên bản không chạy lại phân tích đã xong; phân tích thất bại thì được xếp lại.
+- Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt, và chỉ cho tài liệu, bảng tính, ảnh do người dùng tải lên. Trang web, mã nguồn và tệp do hệ thống tạo (bản chép lời, nhận theo nhãn “chép lời”) không tự chạy; vẫn phân tích tay được mọi tệp đã lập chỉ mục. Phân tích thất bại thì lần xử lý sau xếp lại.
+- Xử lý lại ra cùng run id thì không chạy lại. Ra run id khác (đổi trình đọc hay tham số) thì bản phân tích thành cũ: tệp được tự phân tích sẽ chạy lại (kể cả khi lần xử lý đó xảy ra trong lúc đang phân tích), tệp khác hiện “Kết quả cũ” (`outdated: true`).
 - `POST /drive/files/{id}/insights` (nút “Phân tích”, “Thử lại”, “Phân tích lại”) luôn chạy lại, trừ khi đang có job cho phiên bản đó. Tệp chưa từng xử lý: 409.
 - Tệp cũ không tự được phân tích.
 
@@ -190,13 +191,13 @@ Mỗi phiên bản tệp đã xử lý có thể được phân tích một lầ
 
 | Lời gọi | Vai trò | Kết quả |
 |---|---|---|
-| `GET /drive/files/{id}/insights?version=` | viewer | `{available: bool, insights: Insights \| null, job: Job \| null}` |
+| `GET /drive/files/{id}/insights?version=` | viewer | `{available: bool, insights: Insights \| null, job: Job \| null, outdated: bool}`. Job `running` quá 1 giờ (worker đã chết) được trả về là `failed` kèm lý do, để thử lại |
 | `POST /drive/files/{id}/insights` | editor | 202 job; phải sửa được tệp. Chưa cấu hình hoặc tệp chưa xử lý: 409 |
 | `GET /drive?...&date_from=&date_to=&amount_min=&amount_max=` | viewer | `Listing` chỉ còn các tệp có ngày trong khoảng và có số tiền (đồng) trong khoảng. Ngày dạng `YYYY-MM-DD` |
 
 Quyền, thùng rác và tenant theo tệp. Xoá hẳn một phiên bản thì xoá bản ghi của nó.
 
-Bộ lọc chỉ xét dữ liệu nhanh của phiên bản hiện tại; tệp chưa phân tích bị loại khỏi kết quả. Mỗi request lọc tốn một `stat` cho mỗi tệp còn lại sau các bộ lọc khác; mỗi bản ghi chỉ được đọc lại khi nó thay đổi (bộ nhớ đệm trong tiến trình, tối đa 20.000 bản ghi).
+Khi đang lọc theo ngày hoặc số tiền, web tìm cả trong thư mục con và ẩn thư mục, như khi tìm theo tên. Bộ lọc chỉ xét dữ liệu nhanh của phiên bản hiện tại; tệp chưa phân tích bị loại khỏi kết quả. Mỗi request lọc tốn một `stat` cho mỗi tệp còn lại sau các bộ lọc khác; mỗi bản ghi chỉ được đọc lại khi nó thay đổi (bộ nhớ đệm trong tiến trình, tối đa 20.000 bản ghi).
 
 ### Bản ghi
 
@@ -205,21 +206,31 @@ Bộ lọc chỉ xét dữ liệu nhanh của phiên bản hiện tại; tệp c
 ```ts
 type Insights = {
   schema: 1; document_id: string; version: string; job_id: string | null;
+  run_id: string | null;  // lần xử lý mà bản ghi được đọc từ đó
   quick: null | {
-    dates: Entry<string>[]; money: (Entry<number> & { currency: 'VND' | 'USD' | null })[];
+    dates: Entry<string>[]; money: (Entry<number> & { currency: string | null })[];
     phones: Entry<string>[]; emails: Entry<string>[]; addresses: Entry<string>[];
     codes: { symbology: string; payload: string; page: number | null }[];  // đã che như ở trên
   };
   doc_type: 'hoa_don' | 'hop_dong' | 'bien_lai' | 'khac' | null;
+  currency: string | null;  // 'VND', hoặc ngoại tệ của các số tiền; null khi loại không có trường
   fields: Record<string, Field>;
   items: Record<'name' | 'quantity' | 'amount', Field>[];  // chỉ hóa đơn; dòng thiếu cột thì thiếu khoá
-  needs_review: ('total_mismatch' | 'missing_total' | 'empty_cell' | 'value_not_in_source' | 'partial')[];
+  needs_review: ('missing_total' | 'missing_lines' | 'total_mismatch' | 'foreign_currency' | 'empty_cell'
+    | 'unclear_date' | 'unclear_amount' | 'value_not_in_source' | 'partial')[];
   summary: string | null; summary_partial: boolean;
+  summary_unverified: boolean;  // tóm tắt có số, ngày hoặc số điện thoại không thấy trong tài liệu
   suggested_tags: string[];  // chỉ là gợi ý; nhãn của tệp chỉ đổi khi người dùng bấm
   analyzed_at: string | null;  // null: chưa xong
 };
 type Entry<T> = { text: string; value: T | null; page: number | null };  // value null = mơ hồ
-type Field = { value: string | number; in_source: boolean; page: number | null };
+type Field = {
+  value: string | number | null;  // ngày là ISO `YYYY-MM-DD`; null = không có giá trị chắc chắn
+  in_source: boolean; page: number | null;
+  raw?: string | null;  // chữ đã đọc khi không có value
+  currency?: string;  // số tiền ngoại tệ: value null, raw giữ con số
+  verified?: boolean;  // quantity, amount của dòng: thấy đúng trên dòng có tên hàng
+};
 ```
 
 Trường theo loại:
@@ -230,8 +241,15 @@ Trường theo loại:
 
 ### Cách đọc
 
-- Trang đọc bằng Vision lấy ngày, tiền, điện thoại, email, địa chỉ từ bộ nhận dạng của Apple. Trang và tệp có chữ sẵn dùng biểu thức chính quy, không lấy địa chỉ. Ngày hiểu là ngày/tháng/năm; tiền chỉ thành số đồng khi đơn vị rõ (`125.000 đ`, `125,000 VND`, `1,5 triệu`). Mơ hồ (`15/03/26`, `1,500 triệu`, ngoại tệ) thì giữ chữ gốc và để `value` trống.
-- `needs_review`: tổng các dòng khác tổng tiền (chấp nhận cả cách cộng thuế trừ giảm giá), thiếu tổng tiền, bảng có ô trống dưới dòng tiêu đề (dịch vụ hay đọc sót số một chữ số), giá trị không thấy trong tài liệu, hoặc chỉ đọc được một phần.
+- Mọi khối chữ, kể cả chữ OCR, được đọc bằng biểu thức chính quy. Trang đọc bằng Vision được thêm những gì chỉ bộ nhận dạng của Apple thấy (địa chỉ chỉ có từ đây); mỗi giá trị ghi một lần cho mỗi trang. Ngày hiểu là ngày/tháng/năm.
+- Tiền: `125.000 đ`, `125,000 VND`, `1 250 000 đ`, `1,5 triệu`, `1 triệu 500 nghìn`, `1 tỷ 200 triệu`, `2 triệu rưỡi`, `-125.000 đ`. Nguyên tắc: để trống và cảnh báo còn hơn sai. `2 triệu 5`, `1 tỷ hai trăm triệu`, `1,500 triệu`, ngày `15/03/26` hay `31/02/2026`, và số viết cách bằng khoảng trắng đứng sau một chữ không phải từ chỉ tiền (`SL 2 125 000 đ`) giữ chữ gốc, `value` trống. `1tr5`, `500k` không được nhận.
+- Số tiền của trường là ngoại tệ khi tài liệu viết đúng số đó với ngoại tệ, hoặc cả tài liệu chỉ có ngoại tệ. Không quy đổi, web không bao giờ ghi “đ” cho số đó.
+- `needs_review`: thiếu tổng tiền; không còn dòng hàng; tổng các dòng cộng thuế trừ giảm giá khác tổng tiền (tổng bằng đúng tổng các dòng dù có thuế chỉ được chấp nhận khi chữ ghi giá đã gồm thuế); ngoại tệ (khi đó không so tổng); bảng có ô trống dưới dòng tiêu đề (dịch vụ hay đọc sót số một chữ số); ngày hoặc số tiền không rõ; giá trị không thấy trong tài liệu; chỉ đọc được một phần.
+- Dòng hàng có tên bắt đầu bằng “tổng”, “cộng”, “thành tiền” (không phân biệt dấu, hoa thường) bị bỏ. Hạn chế: mặt hàng tên “Công tơ…”, “Công tắc…” cũng bị bỏ, khi đó `total_mismatch` hoặc `missing_lines` báo để xem lại.
+- Thành tiền 0 của một dòng được giữ; 0 ở trường khác nghĩa là không có.
+- `partial`: câu trả lời thiếu khoá, dòng thiếu khoá, hoặc danh sách dòng dài sát giới hạn token. Danh sách nhãn sai dạng làm job thất bại (`SwiftMLError`).
+- `summary_unverified` so số đã chuẩn hóa (`12 triệu` = `12.000.000`), ngày và số điện thoại. Nó không phát hiện được số có trong tài liệu nhưng gắn sai chỗ.
 - Mô hình có 8.192 token cho cả vào và ra. Tài liệu dài được chia theo `token-count`, tối đa 6 phần (trường lấy từ 3 phần đầu), tối đa 12 lời gọi LLM mỗi tệp. Quá 6 phần thì `summary_partial`; loại có trường mà quá 3 phần, hoặc câu trả lời bị cắt vì hết giới hạn token, thì `partial`. Dưới 40 ký tự thì không gọi LLM.
-- Chỉ dùng `on_device`. Chữ của tài liệu nằm giữa hai dấu phân cách và được dặn là dữ liệu; câu trả lời chỉ ghi vào bản ghi, không kích hoạt hành động nào. Dù vậy, chữ cố ý gài trong tài liệu vẫn có thể làm sai loại, tóm tắt và nhãn gợi ý của chính tài liệu đó.
+- Chỉ dùng `on_device`. Chữ của tài liệu nằm giữa hai dấu phân cách và được dặn là dữ liệu.
+- Hạn chế đã biết: chữ cố ý gài trong tài liệu vẫn có thể làm sai chính bản ghi của tài liệu đó (loại, trường, tóm tắt, nhãn gợi ý). Nó không kích hoạt hành động nào: câu trả lời chỉ được ghi vào bản ghi, nhãn chỉ thêm khi người dùng bấm.
 - LLM lỗi: dữ liệu nhanh vẫn được giữ, job thất bại kèm lý do, bấm “Thử lại” để làm tiếp.

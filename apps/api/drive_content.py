@@ -12,7 +12,14 @@ from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy, Document, Folder
 from memory_lab.drive.archive import iter_zip_files
 from memory_lab.drive.diff import diff_text
-from memory_lab.drive.insights import completed_run, insight_job, last_job, read_record
+from memory_lab.drive.insights import (
+    completed_run,
+    insight_job,
+    last_job,
+    outdated,
+    read_record,
+    shown_state,
+)
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.drive.preview import build_preview, preview_without_content, read_text
 from memory_lab.drive.transcribe import TranscriptionClient, transcript_job
@@ -259,7 +266,8 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         return {
             "available": svc.pipeline.reads_images,
             "insights": record,
-            "job": shown_job(svc, job) if job else None,
+            "job": shown_job(svc, shown_state(job)) if job else None,
+            "outdated": outdated(svc, doc, record),
         }
 
     @app.post("/drive/files/{identity}/insights", status_code=202)

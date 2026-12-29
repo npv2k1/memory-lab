@@ -1,14 +1,16 @@
 """Quick data of a document (UC6): dates, money, phones, emails, addresses and codes, without an LLM.
 
 Apple's data detectors supply them for pages read by OCR; other text is read with the regular expressions
-here, which leave addresses out. Vietnamese forms: day/month/year, "125.000 đ", "1,5 triệu". An ambiguous
-date or amount keeps its raw text and has no value.
+here, which leave addresses out; pages read by OCR get both. Vietnamese forms: day/month/year, "125.000 đ",
+"1 250 000 đ", "1,5 triệu", "1 triệu 500 nghìn", "2 triệu rưỡi". An ambiguous date or amount keeps its raw
+text and has no value: an empty value is better than a wrong one.
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterator
 from datetime import date
 from typing import Any
 
@@ -24,17 +26,47 @@ _DATE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER = r"\d+(?:[.,]\d+)*"
+_SPACE = "[ \u00a0\u202f]"
+_SPACED = rf"\d{{1,3}}(?:{_SPACE}\d{{3}})+(?!\d|[.,]\d)"  # "1 250 000"
 _SCALES = {"nghìn": 10**3, "ngàn": 10**3, "triệu": 10**6, "tỷ": 10**9, "tỉ": 10**9}
 _SCALE = "|".join(_SCALES)
+_CURRENCIES = {
+    "VNĐ": "VND", "VND": "VND", "ĐỒNG": "VND", "Đ": "VND", "₫": "VND", "USD": "USD", "US$": "USD", "$": "USD",
+    "EUR": "EUR", "€": "EUR", "GBP": "GBP", "£": "GBP", "JPY": "JPY", "¥": "JPY", "CNY": "CNY", "SGD": "SGD",
+    "AUD": "AUD",
+}
+_PREFIX = r"VNĐ|VND|USD|US\$|EUR|GBP|JPY|CNY|SGD|AUD|\$|€|£|¥"
+_SUFFIX = rf"(?:\s?(?P<suffix>{_PREFIX}|đồng|đ|₫)(?!\w))?"
 _MONEY = re.compile(
-    rf"(?:(?<!\w)(?P<prefix>VNĐ|VND|USD|\$)\s?)?(?<![\d.,])(?P<number>{_NUMBER})"
-    rf"(?:\s?(?P<scale>{_SCALE})(?!\w))?(?:\s?(?P<suffix>VNĐ|VND|đồng|đ|₫|USD|\$)(?!\w))?",
+    rf"(?:(?<!\w)(?P<prefix>{_PREFIX})\s?)?(?<![\d.,])(?P<number>{_SPACED}|{_NUMBER})"
+    rf"(?:\s?(?P<scale>{_SCALE})(?!\w))?{_SUFFIX}",
     re.IGNORECASE,
 )
+# What may follow "1 triệu": smaller parts, "rưỡi", or something that is not understood.
+_PART = re.compile(
+    rf"{_SPACE}+(?P<number>\d{{1,3}})(?![\d.,]){_SPACE}?(?P<scale>{_SCALE})(?!\w){_SUFFIX}", re.IGNORECASE
+)
+_HALF = re.compile(rf"{_SPACE}+rư(?:ỡ|ở)i(?!\w){_SUFFIX}", re.IGNORECASE)
+_TAIL = re.compile(
+    rf"{_SPACE}+(?:(?:lẻ|linh){_SPACE}+)?(?:"
+    rf"(?:{_NUMBER})(?![\d/.,-])(?:\s?(?:trăm|chục|mươi|{_SCALE})(?!\w))*"
+    rf"|(?:(?:một|hai|ba|bốn|năm|sáu|bảy|tám|chín|vài|mấy)\s+)?(?:trăm|chục|mươi|mười)(?!\w)(?:\s+(?:{_SCALE})(?!\w))?"
+    rf"){_SUFFIX}",
+    re.IGNORECASE,
+)
+# "một triệu 500 nghìn": the number goes on from words. After "1 triệu" it is another amount.
+_CONTINUES = re.compile(rf"(?:(?<!\d\s)(?<!\w)(?:{_SCALE})|trăm|mươi|mười)\s+$", re.IGNORECASE)
+# A spaced number is one amount only where a quantity cannot stand before it: "Bút 10 125 000 đ".
+_BEFORE_SPACED = re.compile(
+    r"(?:^|[\n:=(|+*•\-]|(?<!\w)(?:tổng|cộng|tiền|giá|phí|cọc|là|trị|toán|trả|thu|chi|lương|nộp|thuế|giảm))[ \t]*$",
+    re.IGNORECASE,
+)
+_SIGN = re.compile(r"(?:^|(?<=[\s(:=|]))[-−]$")
 _COUNTED = re.compile(r"\s*(?:người|lượt|cổ phiếu|đô)(?!\w)", re.IGNORECASE)  # "2 triệu người" is no money
 _GROUPED = re.compile(r"(\d{1,3})((?:([.,])\d{3})(?:\3\d{3})*)(?:(?!\3)[.,](\d{1,2}))?")
 _PHONE = re.compile(r"(?<![\w+.,/-])(?:\+84[ .-]?|\(?0)\d(?:[ .)-]{0,2}\d){7,9}(?!\w|[.,]\d)")
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Anchored and bounded: a long unbroken string must not be scanned again from each of its characters.
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}")
 
 
 def nfc(text: str) -> str:
@@ -75,28 +107,118 @@ def _number(token: str) -> tuple[float | None, bool]:
     return None, False
 
 
-def _amount(match: re.Match) -> tuple[int | None, str | None]:
-    marker = (match["prefix"] or match["suffix"] or "").upper()
-    scale = (match["scale"] or "").lower()
-    currency = "USD" if marker in ("USD", "$") else "VND" if marker or scale else None
-    value, doubtful = _number(match["number"])
-    if currency != "VND" or value is None or (scale and doubtful):  # "1,500 triệu": 1.5 or 1500?
-        return None, currency
-    value *= _SCALES.get(scale, 1)
-    return (round(value) if abs(value - round(value)) < 1e-6 else None), currency
+def _plain(token: str) -> tuple[float | None, bool]:
+    """``_number`` that also takes spaces between the thousands. "000" is a piece of a number, not zero."""
+    if len(token) > 1 and token[0] == "0" and token[1] not in ".,":
+        return None, False
+    if re.search(_SPACE, token):
+        return float(re.sub(_SPACE, "", token)), False
+    return _number(token)
+
+
+def _own_amount(text: str, position: int, last: float) -> bool:
+    """Whether another amount with its own, not smaller, unit starts here: "1 triệu 2 triệu"."""
+    following = _PART.match(text, position)
+    return bool(following) and _SCALES[following["scale"].lower()] >= last
+
+
+def _amount(text: str, match: re.Match) -> dict[str, Any]:
+    """The amount that starts with ``match``, with the parts that follow it."""
+    token, scale = match["number"], (match["scale"] or "").lower()
+    marker = match["suffix"] or match["prefix"]
+    end = match.end()
+    number_value, doubtful = _plain(token)
+    unclear = number_value is None or (bool(scale) and doubtful)  # "1,500 triệu": 1.5 or 1500?
+    value = 0.0 if unclear else number_value * _SCALES.get(scale, 1)
+    before = text[max(0, match.start() - 24) : match.start()]
+    if re.search(_SPACE, token) and not match["prefix"] and not _BEFORE_SPACED.search(before):
+        unclear = True
+    if _CONTINUES.search(before):
+        unclear = True
+    largest = scale
+    if scale and not match["suffix"]:
+        last = _SCALES[scale]
+        while (part := _PART.match(text, end)) and _SCALES[part["scale"].lower()] < last:
+            last = _SCALES[part["scale"].lower()]
+            value += int(part["number"]) * last
+            end, marker = part.end(), part["suffix"] or marker
+            if part["suffix"]:
+                break
+        else:
+            if half := _HALF.match(text, end):
+                value += last / 2
+                end, marker = half.end(), half["suffix"] or marker
+            elif (tail := _TAIL.match(text, end)) and not _own_amount(text, end, last):
+                unclear = True
+                end, marker = tail.end(), tail["suffix"] or marker
+    currency = _CURRENCIES.get(marker.upper()) if marker else "VND" if scale else None
+    sign = -1 if _SIGN.search(before) else 1
+    if re.search(r"\d[ \t]+[-−]$", before):  # "10.000 -125.000": a sign or a range?
+        unclear = True
+    number = None if unclear else sign * value
+    whole = number is not None and currency == "VND" and abs(number - round(number)) < 1e-6
+    return {
+        "start": match.start(), "end": end, "currency": currency, "scale": largest,
+        "number": number, "value": round(number) if whole else None,
+    }
+
+
+def _amounts(text: str) -> Iterator[dict[str, Any]]:
+    """Every number of ``text`` read as an amount, compound ones as a whole."""
+    position = 0
+    while match := _MONEY.search(text, position):
+        found = _amount(text, match)
+        position = found["end"]
+        yield {**found, "marked": bool(match["prefix"] or match["suffix"])}
+
+
+def _is_money(amount: dict[str, Any], text: str) -> bool:
+    if amount["marked"] or (amount["currency"] and amount["currency"] != "VND"):
+        return True
+    return amount["scale"] in ("triệu", "tỷ", "tỉ") and not _COUNTED.match(text, amount["end"])
+
+
+def money_in(text: str) -> list[tuple[float | None, str]]:
+    """(number or None when unclear, currency) of every amount of money written in ``text``."""
+    text = nfc(text)
+    return [(a["number"], a["currency"] or "VND") for a in _amounts(text) if _is_money(a, text)]
 
 
 def parse_money(text: str) -> tuple[int | None, str | None]:
     """(whole đồng or None, currency or None) of the first number in ``text``."""
-    match = _MONEY.search(nfc(text))
-    return _amount(match) if match else (None, None)
+    found = next(_amounts(nfc(text)), None)
+    return (found["value"], found["currency"]) if found else (None, None)
+
+
+def _strip(text: str) -> str:
+    return _PHONE.sub(" ; ", _DATE.sub(" ; ", nfc(text)))
 
 
 def numbers(text: str) -> set[float]:
-    """Every number written in ``text``, outside dates and phone numbers; "1,5 triệu" counts both ways."""
-    text = _PHONE.sub(" ", _DATE.sub(" ", nfc(text)))
+    """Every number written in ``text``, outside dates and phone numbers; "1,5 triệu" counts both ways.
+
+    A compound amount counts only as a whole, and an unclear one not at all.
+    """
+    text = _strip(text)
     found: set[float] = set()
-    for match in re.finditer(rf"({_NUMBER})(?:\s?({_SCALE})(?!\w))?", text, re.IGNORECASE):
+    pieces, last = [], 0
+    for amount in _amounts(text):
+        chunk = text[amount["start"] : amount["end"]]
+        # Each number is taken whole with its unit, so a long one is not scanned from every digit.
+        parts = sum(bool(m[1]) for m in re.finditer(rf"{_NUMBER}(\s?(?:{_SCALE})(?!\w))?", chunk, re.IGNORECASE))
+        spaced = re.search(rf"\d{_SPACE}\d{{3}}", chunk)
+        money = _is_money(amount, text)
+        if parts <= 1 and not (spaced and money) and (amount["number"] is not None or not money):
+            continue  # an ordinary number, read below
+        if amount["number"] is not None:
+            found.add(abs(amount["number"]))
+        pieces.append(text[last : amount["start"]])
+        last = amount["end"]
+    rest = " ; ".join([*pieces, text[last:]])
+    for cell in re.split(r"[|\n;]", rest):  # a cell or line that is one spaced number
+        if re.fullmatch(_SPACED, cell.strip()):
+            found.add(float(re.sub(_SPACE, "", cell.strip())))
+    for match in re.finditer(rf"({_NUMBER})(?:\s?({_SCALE})(?!\w))?", rest, re.IGNORECASE):
         value, doubtful = _number(match[1])
         if value is None:
             continue
@@ -106,41 +228,60 @@ def numbers(text: str) -> set[float]:
     return found
 
 
+def claimed_numbers(text: str) -> list[float | None]:
+    """What each number of ``text`` states ("12 triệu" states 12000000), None when it is unclear."""
+    text = _strip(text)
+    claimed = []
+    for amount in _amounts(text):
+        number = amount["number"]
+        if number is None and not _is_money(amount, text):  # "07" of "HĐ-07" is not money, just 7
+            number = _number(text[amount["start"] : amount["end"]].strip())[0]
+        claimed.append(None if number is None else abs(number))
+    return claimed
+
+
 def _phone(text: str) -> str:
     digits = re.sub(r"[^\d+]", "", text)
     return "0" + digits[3:] if digits.startswith("+84") else digits
-
-
-def _is_money(match: re.Match, text: str) -> bool:
-    if match["prefix"] or match["suffix"]:
-        return True
-    return (match["scale"] or "").lower() in ("triệu", "tỷ", "tỉ") and not _COUNTED.match(text, match.end())
 
 
 def _empty() -> dict[str, list]:
     return {"dates": [], "money": [], "phones": [], "emails": [], "addresses": [], "codes": []}
 
 
-def _add(found: dict[str, list], name: str, entry: dict[str, Any]) -> None:
-    if entry not in found[name] and len(found[name]) < MAX_ENTRIES:
+def _add(found: dict[str, list], name: str, entry: dict[str, Any], seen: set | None = None) -> None:
+    """Once per value and page; without a value, once per text. ``seen`` notes every text that was read."""
+    if seen is not None:
+        seen.add((name, entry.get("page"), entry.get("text")))
+
+    def key(item: dict) -> tuple:
+        value = item.get("value")
+        return (item.get("text") if value is None else value, item.get("currency"), item.get("page"))
+
+    if len(found[name]) < MAX_ENTRIES and all(key(old) != key(entry) for old in found[name]):
         found[name].append(entry)
 
 
-def find_quick(text: str, page: int | None = None, found: dict[str, list] | None = None) -> dict[str, list]:
+def find_quick(
+    text: str, page: int | None = None, found: dict[str, list] | None = None, seen: set | None = None
+) -> dict[str, list]:
     """Quick data of plain text. Addresses need Apple's detectors."""
     found = _empty() if found is None else found
     text = nfc(text)
     for match in _DATE.finditer(text):
-        _add(found, "dates", {"text": match[0], "value": _iso(match), "page": page})
-    for match in _MONEY.finditer(text):
-        if _is_money(match, text):
-            value, currency = _amount(match)
-            _add(found, "money", {"text": match[0], "value": value, "currency": currency, "page": page})
+        _add(found, "dates", {"text": match[0], "value": _iso(match), "page": page}, seen)
+    for amount in _amounts(text):
+        if _is_money(amount, text):
+            entry = {"text": text[amount["start"] : amount["end"]], "value": amount["value"]}
+            _add(found, "money", {**entry, "currency": amount["currency"], "page": page}, seen)
     for match in _PHONE.finditer(text):
-        _add(found, "phones", {"text": match[0], "value": _phone(match[0]), "page": page})
+        _add(found, "phones", {"text": match[0], "value": _phone(match[0]), "page": page}, seen)
     for match in _EMAIL.finditer(text):
-        _add(found, "emails", {"text": match[0], "value": match[0].lower(), "page": page})
+        _add(found, "emails", {"text": match[0], "value": match[0].lower(), "page": page}, seen)
     return found
+
+
+_DETECTED = {"date": "dates", "money": "money", "phone": "phones", "email": "emails", "address": "addresses"}
 
 
 def _detected(found: dict[str, list], kind: str, text: str, page: int) -> None:
@@ -160,18 +301,27 @@ def _detected(found: dict[str, list], kind: str, text: str, page: int) -> None:
 
 
 def quick_data(blocks: list[dict], artifact: dict) -> dict[str, list]:
-    """``blocks`` of the normalised document and the ``artifact`` of its parser."""
-    pages = artifact.get("pages") if artifact.get("parser") == "apple" else None
-    scanned = {page["number"] for page in pages or [] if page.get("ocr")}
+    """``blocks`` of the normalised document and the ``artifact`` of its parser.
+
+    The expressions read every block. Apple's detectors add what they alone found on the pages read by OCR.
+    """
     found = _empty()
-    for page in pages or []:
-        for item in page.get("data") or []:
-            _detected(found, item["type"], item["text"], page["number"])
-        for code in page.get("codes") or []:
-            _add(found, "codes", {**code, "page": page["number"]})
+    seen: set = set()  # repeated values included
     for block in blocks:
-        if block.get("page") not in scanned:
-            find_quick(block["text"], block.get("page"), found)
+        find_quick(block["text"], block.get("page"), found, seen)
+    pages = artifact.get("pages") if artifact.get("parser") == "apple" else None
+    for page in pages or []:
+        number = page["number"]
+        for item in page.get("data") or []:
+            name = _DETECTED.get(item["type"])
+            # A piece of what the expressions read ("1 triệu" of "1 triệu 500 nghìn") is not a second entry.
+            piece = nfc(item["text"])
+            if name and not any(piece in text for kind, at, text in seen if (kind, at) == (name, number)):
+                _detected(found, item["type"], item["text"], number)
+        for code in page.get("codes") or []:
+            entry = {**code, "page": number}
+            if entry not in found["codes"] and len(found["codes"]) < MAX_ENTRIES:
+                found["codes"].append(entry)
     for entries in found.values():
         entries.sort(key=lambda entry: entry["page"] or 0)
     return found
