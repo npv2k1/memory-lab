@@ -274,13 +274,14 @@ Trường theo loại:
 
 - Ảnh (PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF) được lập chỉ mục thì job nền `photo` lấy dấu ảnh (`featureprint`) và gợi ý chất lượng. Bật tính năng không tự xử lý ảnh đã có: ảnh cũ chỉ được xử lý khi bạn bấm “Tìm ảnh giống” trên ảnh đó (cần quyền sửa), hoặc khi chính bạn xử lý lại tệp.
 - Vì vậy “Tìm ảnh giống” chỉ so với những ảnh đã có dấu ảnh.
-- Job lỗi không đổi trạng thái tìm kiếm của tệp; bấm “Thử lại” để chạy lại. Gợi ý nào máy chủ không trả được (HTTP 404, 415, 422, 501) thì bỏ qua.
+- Job lỗi không đổi trạng thái tìm kiếm của tệp; bấm “Thử lại” để chạy lại. Máy Mac không trả lời thì job dừng ở lời gọi đầu tiên; gợi ý nào máy chủ không trả được (HTTP 404, 415, 422, 501) thì bỏ qua.
+- Job ảnh xếp sau mọi job khác (lập chỉ mục, phân tích) đang chờ trong cùng hàng đợi. Job đang chạy thì không bị ngắt.
 
 ### API
 
 | Lời gọi | Vai trò | Kết quả |
 |---|---|---|
-| `GET /drive/files/{id}/photo?version=` | viewer | `{available, applicable, analyzed, hints: ("blurry"\|"tilted")[], job}` |
+| `GET /drive/files/{id}/photo?version=` | viewer | `{available, applicable, comparable, analyzed, hints: ("blurry"\|"tilted")[], job}` |
 | `POST /drive/files/{id}/photo?version=` | editor, được sửa tệp | 202 job; chưa cấu hình: 409; không phải ảnh: 422 |
 | `GET /drive/files/{id}/similar?version=` | viewer | `{ready, best, items: [{id, version, filename, size_bytes, score, duplicate, best, hints}]}`; `ready: false` khi ảnh chưa có dấu ảnh |
 | `GET /drive/files/{id}/derived/{scan\|cutout\|thumbnail}?version=&download=` | viewer | tệp ảnh; không làm được: 422 kèm lý do; máy Mac tắt: 502 |
@@ -288,8 +289,9 @@ Trường theo loại:
 ### Ảnh giống và ảnh trùng
 
 - Tối đa 20 ảnh, gần nhất trước, không gồm chính nó. Kết quả được lọc theo quyền, thùng rác, tenant và thư mục đã tắt tìm kiếm ngay lúc hỏi; không có số đếm hay dấu hiệu nào về tệp ẩn. Chỉ phiên bản hiện tại của mỗi tệp.
-- Điểm là cosine giữa hai dấu ảnh (768 số, lưu ở collection Qdrant riêng `<collection>_photos`). Từ 0,85 là “giống”, từ 0,99 gắn “Có thể trùng”. Trong nhóm trùng, ảnh không bị mờ và có điểm `aesthetics` cao nhất được đánh dấu. Đây chỉ là gợi ý: không gì bị xóa hay gộp.
-- Mọi ảnh được thu về cạnh dài 360 px trước khi lấy dấu; gửi nguyên cỡ thì bản đổi cỡ của một ảnh có thể thấp điểm hơn ảnh khác hẳn.
+- Điểm là cosine giữa hai dấu ảnh (768 số, lưu ở collection Qdrant riêng `<collection>_photos`). Từ 0,85 thì được liệt kê là “Tương tự”, từ 0,99 có thể được gắn “Có thể trùng” (xem [điều kiện về chữ](#khi-nào-là-có-thể-trùng)). Trong nhóm trùng, ảnh không bị mờ và có điểm `aesthetics` cao nhất được đánh dấu. Đây chỉ là gợi ý: không gì bị xóa hay gộp.
+- Ảnh có cạnh dài hơn 360 px được thu về 360 px trước khi lấy dấu; gửi nguyên cỡ thì bản đổi cỡ của một ảnh có thể thấp điểm hơn ảnh khác hẳn. Ảnh nhỏ hơn giữ nguyên cỡ: đã đo, phóng to lên 360 px không khớp tốt hơn. Vì vậy bản thu rất nhỏ khớp kém (cạnh 240 px: 0,78–0,92; 120 px: 0,63–0,86) và có thể không được liệt kê.
+- **HEIC không được so sánh**: ở đây không giải mã được HEIC để đưa về cùng cỡ, nên không lấy dấu ảnh. Job vẫn chạy để có gợi ý chất lượng; giao diện ghi “Chưa so sánh được ảnh HEIC”.
 - Ngưỡng đo trên ảnh tổng hợp (24 ảnh gốc), chưa phải ảnh thật:
 
 | So với ảnh gốc | Thấp nhất | Ghi chú |
@@ -300,7 +302,19 @@ Trường theo loại:
 | Cắt 3% / 8% | 0,952 / 0,933 | thường chỉ là “giống” với giấy tờ |
 | Ảnh khác nhau | cao nhất 0,987 | hai trang chữ khác nội dung |
 
-- **Giấy tờ cùng mẫu** (hai hóa đơn chỉ khác số tiền) đạt trên 0,999 và bị gắn “Có thể trùng”. Hãy mở cả hai để so sánh trước khi xóa.
+#### Khi nào là “Có thể trùng”
+
+Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn chỉ khác số tiền đạt trên 0,999), nên ngoài điểm từ 0,99 còn so chữ đã lập chỉ mục của hai phiên bản hiện tại (chỉ của tệp người gọi được xem):
+
+- Cả hai không có chữ (ảnh chụp): chỉ theo dấu ảnh.
+- Cả hai có chữ: mọi con số phải giống nhau, đúng số lần, và phần chữ (bỏ hoa thường, dấu câu, khung bảng) giống từ 0,98 (`difflib`, so từng ký tự; dài quá 20.000 ký tự thì phải bằng hẳn). Chữ có phần `[đã che]` thì không coi là trùng.
+- Chữ của một bên chưa có (chưa lập chỉ mục, đang xử lý lại): không coi là trùng, trừ khi bên kia đã biết là không có chữ. Cả hai đều chưa biết cũng không coi là trùng.
+- Không đạt thì chỉ là “Tương tự”.
+
+Đo trên hóa đơn tiếng Việt tổng hợp đọc qua swift-ml: bản nén JPEG hoặc đổi cỡ 50% đạt 0,984–0,988; đổi tên người mua hoặc tên mặt hàng còn 0,96–0,97; khác tổng tiền, địa chỉ hay số hóa đơn bị loại nhờ con số. Hai hạn chế:
+
+- Tên chỉ khác một, hai ký tự (“Mẫu” và “Mậu”) đạt 0,99: không tách được khỏi lỗi đọc chữ. Hãy mở cả hai để so sánh trước khi xóa.
+- Ngược lại, nhiều bản sao thật chỉ được ghi “Tương tự”: khi đổi cỡ 75%, 40%, 30% OCR đã sót chữ số đứng một mình trong bảng, và cắt 3% còn 0,95.
 
 ### Gợi ý chất lượng
 
@@ -309,11 +323,11 @@ Trường theo loại:
 ### Bản tạo thêm
 
 - Làm khi được yêu cầu: `scan` (`document-scan`), `cutout` (`foreground`, PNG trong suốt), `thumbnail` (hình vuông tối đa 320 px quanh chủ thể theo `saliency`; không làm được cho HEIC). Ảnh lớn hơn `MAX_INDEX_BYTES` không được xử lý.
-- Cache ở `DATA_DIR/drive/derived`, theo hash nội dung của phiên bản và loại, giới hạn `PHOTO_CACHE_MAX_BYTES`. Nhiều request cùng lúc cho một bản chỉ gọi API một lần. Câu trả lời “không có chủ thể” hoặc “không thấy trang giấy” cũng được nhớ.
+- Cache ở `DATA_DIR/drive/derived`, theo hash nội dung của phiên bản và loại, giới hạn `PHOTO_CACHE_MAX_BYTES`; tệp tạm bỏ lại quá 5 phút được dọn. Trình duyệt không được lưu (`Cache-Control: private, no-store`). Nhiều request cùng lúc cho một bản chỉ gọi API một lần. Câu trả lời “không có chủ thể” hoặc “không thấy trang giấy” cũng được nhớ.
 - Ảnh gốc không bao giờ bị sửa hay thay. Bản tạo thêm theo đúng quyền của tệp gốc, gửi kèm `nosniff`.
 
 ### Xóa, thùng rác và dựng lại
 
-- Vào thùng rác thì ảnh biến khỏi kết quả; xóa hẳn thì xóa cả dấu ảnh, bản ghi và bản tạo thêm.
-- Dấu ảnh cũng được lưu trong `DATA_DIR/drive/photos`, nên mất Qdrant không phải gọi lại API: collection thiếu được điền lại ở lần dùng đầu tiên, hoặc chạy `memory-lab rebuild-photos`.
+- Vào thùng rác thì ảnh biến khỏi kết quả; xóa hẳn thì xóa cả dấu ảnh, bản ghi và bản tạo thêm. Qdrant không xóa được dấu ảnh thì lần xóa hẳn đó báo lỗi, tệp còn trong hệ thống để xóa lại.
+- Dấu ảnh cũng được lưu trong `DATA_DIR/drive/photos`, nên mất Qdrant không phải gọi lại API: collection thiếu, hoặc lần điền trước dừng giữa chừng, được điền lại ở lần dùng tiếp theo; hoặc chạy `memory-lab rebuild-photos`.
 - Với S3, `reindex-catalog` **không** khôi phục được dấu ảnh (chúng chỉ nằm trong `DATA_DIR`): sau đó phải bấm lại trên từng ảnh.

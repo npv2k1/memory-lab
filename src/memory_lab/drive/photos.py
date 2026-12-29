@@ -8,17 +8,22 @@ size-limited cache keyed by content hash and operation; nothing here changes or 
 from __future__ import annotations
 
 import io
-import logging
 import math
 import os
+import re
+import time
+import unicodedata
 import uuid
+from collections import Counter
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
 from memory_lab.core.models import Document, utc_now_iso
-from memory_lab.documents.images import scaled
+from memory_lab.documents.images import prepare_image, scaled
+from memory_lab.documents.parsers.apple import LABELS_PREFIX, NOTHING_FOUND, REDACTED
 from memory_lab.drive.insights import shown_state
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import READABLE_IMAGES, file_kind
@@ -26,19 +31,25 @@ from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.qdrant.index import QdrantIndex
 
 if TYPE_CHECKING:
+    from memory_lab.drive.service import View
     from memory_lab.enterprise.jobs import JobQueue
     from memory_lab.enterprise.tenant_registry import TenantServices
-
-logger = logging.getLogger(__name__)
 
 JOB_TYPE = "photo"
 NAMESPACE = "photos"  # its own collection, next to those of the text embeddings
 VECTOR_SIZE = 768
-FINGERPRINT_EDGE = 360  # one size for every image: otherwise a resized copy scores far lower
+# Larger images are scaled down to this, or a resized copy scores far lower than it should. Smaller ones
+# stay as they are: scaling them up did not make them match better.
+FINGERPRINT_EDGE = 360
 # Cosine of two fingerprints, measured on synthetic images (docs/drive.md, "Kho ảnh").
 DUPLICATE_SCORE = 0.99
 SIMILAR_SCORE = 0.85
 MAX_SIMILAR = 20
+# Of the recognised text of two look-alikes, with the same numbers (docs/drive.md, "Kho ảnh").
+SAME_TEXT = 0.98
+MAX_COMPARED_CHARS = 20_000  # longer texts must be equal
+_RESTORING = "drive/photos.restoring"  # present while the collection is being filled
+_STALE_TEMPORARY_S = 300
 FIRST_CANDIDATES = 100  # more are fetched while hidden ones leave the list short
 BLUR_CONFIDENCE = 0.9
 TILT_DEGREES = (3.0, 45.0)  # beyond that the picture is turned, not crooked
@@ -55,6 +66,11 @@ class Refused(Exception):
 
 def is_photo(doc: Document) -> bool:
     return doc.mime_type in READABLE_IMAGES and file_kind(doc.filename, doc.mime_type) == "image"
+
+
+def comparable(doc: Document) -> bool:
+    """HEIC cannot be decoded here, so it cannot be brought to the size the other fingerprints were made at."""
+    return doc.mime_type != "image/heic"
 
 
 def record_key(identity: str, version: str) -> str:
@@ -81,8 +97,17 @@ def _upsert(store: FileStore, index: QdrantIndex, tenant_id: str, identity: str,
 
 def restore(store: FileStore, index: QdrantIndex, tenant_id: str) -> int:
     """Fill the collection from the records, without any call to swift-ml."""
+    with store.lock("photos_restore"):
+        return _restore(store, index, tenant_id)
+
+
+def _restore(store: FileStore, index: QdrantIndex, tenant_id: str) -> int:
+    """The caller holds the restore lock. The marker stays when this stops halfway."""
+    paths = sorted(store.path("drive/photos").glob("*.json"))
+    if paths:
+        store.write(_RESTORING, b"")
     restored = 0
-    for path in sorted(store.path("drive/photos").glob("*.json")):
+    for path in paths:
         try:
             row = store.get(f"drive/photos/{path.name}")
             identity, version = row["document_id"], row["version"]
@@ -93,24 +118,27 @@ def restore(store: FileStore, index: QdrantIndex, tenant_id: str) -> int:
             if record and record.get("vector"):
                 _upsert(store, index, tenant_id, identity, version, record["vector"])
                 restored += 1
+    store.path(_RESTORING).unlink(missing_ok=True)
     return restored
 
 
 def _ensure_index(services: TenantServices) -> None:
-    index = services.pipeline.index
-    if not index.client.collection_exists(index.name(NAMESPACE)):
-        restore(services.store, index, services.tenant_id)
+    """Restore a collection that is missing, or that an earlier restore left unfinished."""
+    store, index = services.store, services.pipeline.index
+    with store.lock("photos_restore"):
+        if store.path(_RESTORING).exists() or not index.client.collection_exists(index.name(NAMESPACE)):
+            _restore(store, index, services.tenant_id)
 
 
 def forget(store: FileStore, index: Any, tenant_id: str, documents: list[Document]) -> None:
-    """Purge: the fingerprints, records and derived files of these versions."""
-    if not documents:
-        return
-    if hasattr(index, "delete_points"):
-        try:
-            index.delete_points([_point_id(tenant_id, d.id, d.version) for d in documents], NAMESPACE)
-        except Exception:  # an orphan point is never shown: results are checked against the files
-            logger.warning("qdrant_delete_photo_failed", exc_info=True)
+    """Purge: the fingerprints, records and derived files of these versions.
+
+    Only versions with a fingerprint need Qdrant. When it cannot delete, the error reaches the caller
+    with the records still there, so that the purge can be repeated.
+    """
+    fingerprinted = [d for d in documents if (read_record(store, d.id, d.version) or {}).get("vector")]
+    if fingerprinted and hasattr(index, "delete_points"):
+        index.delete_points([_point_id(tenant_id, d.id, d.version) for d in fingerprinted], NAMESPACE)
     for doc in documents:
         store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
         for path in store.path("drive/derived").glob(f"{doc.content_hash}-*"):
@@ -156,11 +184,8 @@ def analyze_photo(services: TenantServices, identity: str, version: str) -> None
     doc = services.drive.resolve_file(identity, version)
     if not is_photo(doc):
         raise ValueError("Tệp không phải ảnh đọc được")
-    content = services.store.raw_path(doc).read_bytes()
-    vector = client.featureprint(*scaled(content, doc.mime_type, FINGERPRINT_EDGE))
-    if len(vector) != VECTOR_SIZE or not all(map(math.isfinite, vector)) or not any(vector):
-        raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ")
-    _ensure_index(services)
+    # Once for every call below; the client passes a prepared image through.
+    content, mime = prepare_image(services.store.raw_path(doc).read_bytes(), doc.mime_type)
 
     def save(changes: dict[str, Any]) -> None:
         """A purge holds the same lock, so a purged version gets nothing again."""
@@ -168,10 +193,15 @@ def analyze_photo(services: TenantServices, identity: str, version: str) -> None
             services.store.document(identity, version)  # FileNotFoundError once purged
             record = read_record(services.store, identity, version) or {"document_id": identity, "version": version}
             services.store.put(record_key(identity, version), {**record, **changes})
-            if "vector" in changes:
+            if vector := changes.get("vector"):
                 _upsert(services.store, services.pipeline.index, services.tenant_id, identity, version, vector)
 
-    save({"vector": vector})
+    if comparable(doc):
+        vector = client.featureprint(*scaled(content, mime, FINGERPRINT_EDGE))
+        if len(vector) != VECTOR_SIZE or not all(map(math.isfinite, vector)) or not any(vector):
+            raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ")
+        _ensure_index(services)
+        save({"vector": vector})
     metrics: dict[str, float] = {}
     failure = None
     for name, ask, key in (
@@ -180,10 +210,12 @@ def analyze_photo(services: TenantServices, identity: str, version: str) -> None
         ("angle", client.horizon, "angleDegrees"),
     ):
         try:
-            answer = ask(content, doc.mime_type).get("metrics")
+            answer = ask(content, mime).get("metrics")
         except SwiftMLError as exc:
             if exc.status not in SKIPPED_STATUS:
                 failure = exc
+            if exc.unreachable:  # e.g. the Mac sleeps: the other calls would only time out too
+                break
             continue
         value = _number(answer.get(key)) if isinstance(answer, dict) else None
         if value is not None:
@@ -232,7 +264,8 @@ def similar(services: TenantServices, doc: Document) -> dict[str, Any]:
         if len(found) == MAX_SIMILAR or len(hits) < limit or hits[-1][1] < SIMILAR_SCORE:
             break
         limit *= 4
-    best = _best(services.store, [doc, *(other for score, other in found if score >= DUPLICATE_SCORE)])
+    duplicates = _duplicates(services, view, doc, found)
+    best = _best(services.store, [doc, *(other for _score, other in found if other.id in duplicates)])
     items = [
         {
             "id": other.id,
@@ -240,13 +273,64 @@ def similar(services: TenantServices, doc: Document) -> dict[str, Any]:
             "filename": other.filename,
             "size_bytes": services.store.raw_info(other)[0],
             "score": round(min(score, 1.0), 4),
-            "duplicate": score >= DUPLICATE_SCORE,
+            "duplicate": other.id in duplicates,
             "best": other.id == best,
             "hints": hints(read_record(services.store, other.id, other.version)),
         }
         for score, other in found
     ]
     return {"ready": True, "items": items, "best": best == doc.id}
+
+
+def _duplicates(
+    services: TenantServices, view: View, doc: Document, found: list[tuple[float, Document]]
+) -> set[str]:
+    """Ids of the look-alikes that may be the same picture. ``found`` holds only files the caller sees."""
+    close = [other for score, other in found if score >= DUPLICATE_SCORE]
+    if not close:
+        return set()
+    text = _recognised_text(services, view, doc)
+    return {other.id for other in close if _same_words(text, _recognised_text(services, view, other))}
+
+
+def _recognised_text(services: TenantServices, view: View, doc: Document) -> str | None:
+    """The indexed text of this version, "" when the image has none, None when that is not known."""
+    latest, completed = view.runs.get((doc.id, doc.version), (None, None))
+    if not completed or latest.get("status") == "processing":
+        return None
+    try:
+        blocks = services.store.get(f"runs/{completed['pipeline_run_id']}/normalized.json")["blocks"]
+    except FileNotFoundError:
+        return None
+    return "\n".join(
+        b["text"] for b in blocks if b["text"] != NOTHING_FOUND and not b["text"].startswith(LABELS_PREFIX)
+    )
+
+
+def _same_words(one: str | None, other: str | None) -> bool:
+    """Whether the text of two look-alikes allows calling them duplicates: a filled-in template looks the
+    same whoever it is for. Without any text the fingerprints decide alone."""
+    if one is None or other is None:
+        return (one if other is None else other) == ""  # unknown: never against one that has text
+    if not one or not other:
+        return one == other
+    if REDACTED in one or REDACTED in other:  # what was hidden may differ
+        return False
+    (numbers, words), (other_numbers, other_words) = _reading(one), _reading(other)
+    if numbers != other_numbers:
+        return False
+    if words == other_words:
+        return True
+    if max(len(words), len(other_words)) > MAX_COMPARED_CHARS:
+        return False
+    return SequenceMatcher(None, words, other_words, autojunk=False).ratio() >= SAME_TEXT
+
+
+def _reading(text: str) -> tuple[Counter, str]:
+    """(every number as often as it is written, the words), without case, punctuation or table marks."""
+    text = unicodedata.normalize("NFC", text).casefold()
+    numbers = Counter(re.sub(r"[.,]", ".", number) for number in re.findall(r"\d+(?:[.,]\d+)*", text))
+    return numbers, " ".join(re.findall(r"\w+", text))
 
 
 def _best(store: FileStore, group: list[Document]) -> str | None:
@@ -314,11 +398,13 @@ def _keep(store: FileStore, doc: Document, key: str, content: bytes, cache_max: 
 def _trim(directory: Path, cache_max: int) -> None:
     files = []
     for path in directory.iterdir():
-        if path.name.startswith(".tmp."):  # another view being written
-            continue
         try:
             stat = path.stat()
         except FileNotFoundError:
+            continue
+        if path.name.startswith(".tmp."):  # another view being written, unless its writer was killed
+            if stat.st_mtime < time.time() - _STALE_TEMPORARY_S:
+                path.unlink(missing_ok=True)
             continue
         files.append((stat.st_mtime_ns, stat.st_size, path))
     total = sum(size for _mtime, size, _path in files)

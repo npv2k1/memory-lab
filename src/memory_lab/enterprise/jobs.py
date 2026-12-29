@@ -20,6 +20,7 @@ from memory_lab.storage.filesystem.mime import is_indexable
 
 logger = logging.getLogger(__name__)
 REDIS_QUEUE_KEY = "mlab:jobs:queue"
+REDIS_BACKGROUND_KEY = "mlab:jobs:background"  # photo jobs: read only when the other list is empty
 SCHEDULE_INTERVAL_S = 600  # how often a worker looks for periodic work that is due
 
 
@@ -53,7 +54,7 @@ class JobQueue:
 
     def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         job = self.store.create_job(tenant_id, job_type, payload)
-        self.wake(job["id"])
+        self.wake(job["id"], background=job_type == PHOTO_JOB)
         return job
 
     def watch(self, registry: TenantContextRegistry) -> None:
@@ -83,11 +84,11 @@ class JobQueue:
             if is_photo(doc):
                 photo_job(registry.get(pipeline.tenant_id), self, doc, again=False)
 
-    def wake(self, job_id: str) -> None:
+    def wake(self, job_id: str, *, background: bool = False) -> None:
         """Tell workers waiting on Redis; without it they find the job on their next poll."""
         if self._redis is not None:
             try:
-                self._redis.lpush(REDIS_QUEUE_KEY, job_id)
+                self._redis.lpush(REDIS_BACKGROUND_KEY if background else REDIS_QUEUE_KEY, job_id)
             except Exception:
                 logger.warning("redis_job_push_failed", extra={"job_id": job_id})
 
@@ -187,7 +188,7 @@ class JobQueue:
         wid = worker_id or socket.gethostname()
         if self._redis is not None:
             try:
-                popped = self._redis.brpop(REDIS_QUEUE_KEY, timeout=block_seconds)
+                popped = self._redis.brpop([REDIS_QUEUE_KEY, REDIS_BACKGROUND_KEY], timeout=block_seconds)
                 if popped:
                     raw_id = popped[1]
                     job_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)

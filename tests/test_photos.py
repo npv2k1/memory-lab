@@ -3,9 +3,11 @@
 import base64
 import io
 import json
+import os
 import struct
 import threading
 import time
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -15,9 +17,11 @@ from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
 from memory_lab.cli import rebuild_photos
+from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.core.config import Settings
+from memory_lab.core.models import PipelineConfig
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.drive import photos
+from memory_lab.drive import insights, photos
 from memory_lab.observability import action_log
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.storage.filesystem.store import FileStore
@@ -69,19 +73,27 @@ class FakePhotos:
         self.broken: dict[str, httpx.Response] = {}
         self.salient: list = [{"x": 0.6, "y": 0.2, "width": 0.2, "height": 0.2}]
         self.delay = 0.0
+        self.texts: dict[bytes, list[str]] = {}  # recognised lines of an uploaded image
+        self.on: dict[str, object] = {}  # run while a request is being answered
 
     def __call__(self, request):
         name = request.url.path.rsplit("/", 1)[-1]
         self.calls.append(name)
         time.sleep(self.delay)
+        if name in self.on:
+            self.on[name]()
         if name in self.broken:
             return self.broken[name]
+        if name == "documents" and (lines := self.texts.get(request.content)):
+            annotations = [{"id": str(i), "kind": "text", "label": "paragraph", "text": t} for i, t in enumerate(lines)]
+            return _ok({"task": name, "image": {"width": 1, "height": 1}, "annotations": annotations})
         if name in ("documents", "barcodes", "classify"):
             annotations = [{"id": "c", "kind": "label", "label": "pattern", "confidence": 0.9}] if name == "classify" else []
             return _ok({"task": name, "image": {"width": 1, "height": 1}, "annotations": annotations})
         if request.url.path.startswith("/v1/llm/"):
             return _no(503, "unavailable")
-        image = Image.open(io.BytesIO(request.content)).convert("RGB")
+        heic = request.content[4:12] == b"ftypheic"
+        image = Image.new("RGB", (8, 8)) if heic else Image.open(io.BytesIO(request.content)).convert("RGB")
         if name == "featureprint":
             values = list(image.resize((16, 16), Image.BOX).tobytes())
             mean = sum(values) / len(values)
@@ -193,7 +205,9 @@ def test_without_swift_ml_there_is_no_photo_feature(tmp_path):
     app = build(tmp_path, None)
     doc = add(app, "a.png", png(1), process=False)
     assert work(app) == []
-    assert state(app, doc) == {"available": False, "applicable": True, "analyzed": False, "hints": [], "job": None}
+    assert state(app, doc) == {
+        "available": False, "applicable": True, "comparable": True, "analyzed": False, "hints": [], "job": None,
+    }
     assert similar(app, doc) == {"ready": False, "items": [], "best": False}
     for response in (
         app.post(f"/drive/files/{doc['id']}/photo", headers=app.owner),
@@ -210,7 +224,7 @@ def test_a_new_image_is_fingerprinted_after_indexing(app):
     doc = add(app, "a.png", png(1))
     assert [(j["job_type"], j["status"]) for j in work(app)] == [("photo", "completed")]
     assert state(app, doc) | {"job": None} == {
-        "available": True, "applicable": True, "analyzed": True, "hints": [], "job": None,
+        "available": True, "applicable": True, "comparable": True, "analyzed": True, "hints": [], "job": None,
     }
     [point] = points(app)
     assert point.payload == {"tenant_id": "default", "document_id": doc["id"], "version": doc["version"]}
@@ -512,8 +526,262 @@ def test_the_derived_cache_has_a_size_limit(tmp_path):
     assert len(list((tmp_path / "drive" / "derived").iterdir())) <= 1
 
 
-def test_no_vectors_in_the_action_log(app):
-    add(app, "a.png", png(1))
+def test_the_action_log_holds_no_names_text_or_vectors(app, tmp_path):
+    content = png(1)
+    app.fake.texts[content] = ["Hop dong tuyet mat so 4471"]
+    doc = add(app, "ten-rieng-cua-toi.png", content)
+    add(app, "ten-khac-cua-toi.png", png(1, (320, 240)))
+    action_log.clear()  # what follows is the photo features only
     work(app)
-    logged = json.dumps(ok(app.get("/logs/actions", headers=ADMIN)), ensure_ascii=False)
-    assert "vector" not in logged
+    assert state(app, doc)["analyzed"]
+    assert similar(app, doc)["items"]
+    for op in photos.OPERATIONS:
+        assert derived(app, doc, op).status_code == 200
+    logged = (tmp_path / "logs" / "actions.jsonl").read_text()
+    assert "swift_ml_featureprint" in logged  # there is something to look at
+    vector = photos.read_record(app.pipeline.store, doc["id"], doc["version"])["vector"]
+    encoded_vector = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode()
+    for secret in ("cua-toi", "tuyet mat", "4471", encoded_vector[:24], str(vector[0]), '"vector"'):
+        assert secret not in logged, secret
+
+
+# --- Duplicates need the same words ---
+
+INVOICE = [
+    "HOA DON BAN HANG", "Cong ty TNHH Sao Mai, ma so thue 0312345678", "Nguoi mua: Tran Thi Mau, 12 Le Loi",
+    "But bi Thien Long 10 250.000", "Giay in A4 5 400.000", "Tong cong: 1.250.000 d",
+]
+
+
+def invoice(app, name, size, lines, **options):
+    content = png(1, size)
+    if lines is not None:
+        app.fake.texts[content] = lines
+    return add(app, name, content, **options)
+
+
+def fingerprint_only(app, doc):
+    ok(app.post(f"/drive/files/{doc['id']}/photo", headers=app.owner), 202)
+
+
+def duplicates(app, doc, who=None):
+    return {item["filename"]: item["duplicate"] for item in similar(app, doc, who)["items"]}
+
+
+def replaced(old, new):
+    return [line.replace(old, new) for line in INVOICE]
+
+
+def test_an_invoice_of_the_same_template_is_not_a_duplicate(app):
+    original = invoice(app, "goc.png", (640, 480), INVOICE)
+    invoice(app, "nho.png", (320, 240), INVOICE)
+    invoice(app, "tong-khac.png", (641, 480), replaced("1.250.000", "1.350.000"))
+    invoice(app, "nguoi-khac.png", (642, 480), replaced("Tran Thi Mau", "Nguyen Van Hung"))
+    # What OCR does to a copy: a mark or two, other separators.
+    noisy = [line.replace("BAN HANG", "BAN HANC").replace("1.250.000", "1,250,000") for line in INVOICE]
+    invoice(app, "ban-sao.png", (643, 480), noisy)
+    work(app)
+    assert duplicates(app, original) == {
+        "nho.png": True, "ban-sao.png": True, "tong-khac.png": False, "nguoi-khac.png": False,
+    }
+
+
+def test_a_text_that_is_not_available_is_not_called_the_same(app):
+    written = invoice(app, "co-chu.png", (640, 480), INVOICE)
+    blank = invoice(app, "khong-chu.png", (641, 480), None)
+    unread = invoice(app, "chua-doc.png", (320, 240), INVOICE, process=False)
+    unread_too = invoice(app, "chua-doc-2.png", (321, 240), INVOICE, process=False)
+    fingerprint_only(app, unread)
+    fingerprint_only(app, unread_too)
+    work(app)
+    assert duplicates(app, written) == {"khong-chu.png": False, "chua-doc.png": False, "chua-doc-2.png": False}
+    # A photo known to have no text keeps the vector rule; two unknown ones could be anything.
+    assert duplicates(app, unread) == {"co-chu.png": False, "khong-chu.png": True, "chua-doc-2.png": False}
+    assert duplicates(app, blank) == {"co-chu.png": False, "chua-doc.png": True, "chua-doc-2.png": True}
+
+
+def test_a_file_being_processed_is_not_called_the_same(app):
+    original = invoice(app, "goc.png", (640, 480), INVOICE)
+    other = invoice(app, "nho.png", (320, 240), INVOICE)
+    work(app)
+    assert duplicates(app, original) == {"nho.png": True}
+    app.pipeline.prepare_run(other["id"], other["version"], PipelineConfig(**{**CONFIG, "chunk_size": 900}))
+    assert duplicates(app, original) == {"nho.png": False}
+
+
+def test_text_with_something_hidden_cannot_be_compared(app):
+    lines = ["Ma qr: otpauth://[đã che]"]
+    original = invoice(app, "goc.png", (640, 480), lines)
+    invoice(app, "nho.png", (320, 240), lines)
+    work(app)
+    assert duplicates(app, original) == {"nho.png": False}
+
+
+def test_a_hidden_duplicate_adds_neither_best_nor_hints(app):
+    scores = iter([0.2, 0.9, 0.1])
+    smudge = iter([0.0, 0.99, 0.0])
+    app.fake.metrics["aesthetics"] = lambda _image: {"overallScore": next(scores)}
+    app.fake.metrics["lens-smudge"] = lambda _image: {"confidence": next(smudge)}
+    docs = []
+    for name, width in (("goc.png", 640), ("an.png", 320), ("thay.png", 480)):
+        docs.append(add(app, name, png(1, (width, width * 3 // 4))))
+        work(app)
+    share(app, docs[1], NOBODY)
+    found = similar(app, docs[0], app.other)
+    assert names(found) == ["thay.png"] and found["best"]
+    assert [(item["best"], item["hints"]) for item in found["items"]] == [(False, [])]
+
+
+# --- HEIC is not compared ---
+
+HEIC = b"\0\0\0\x18ftypheic" + bytes(32)
+
+
+def test_heic_gets_hints_but_no_fingerprint(app):
+    app.fake.metrics["horizon"] = lambda _image: {"angleDegrees": 10}
+    doc = add(app, "a.heic", HEIC)
+    add(app, "b.png", png(1))
+    assert [j["status"] for j in work(app)] == ["completed", "completed"]
+    assert app.fake.count("featureprint") == 1
+    shown = state(app, doc)
+    assert (shown["analyzed"], shown["comparable"], shown["hints"]) == (True, False, ["tilted"])
+    assert similar(app, doc) == {"ready": False, "items": [], "best": False}
+    assert [p.payload["document_id"] for p in points(app)] != [doc["id"]] and len(points(app)) == 1
+
+
+# --- Failures, purges and stale jobs ---
+
+
+def test_a_rebuild_that_stopped_halfway_is_finished(app, monkeypatch):
+    mine = add(app, "mine.png", png(1))
+    add(app, "a.png", png(1, (320, 240)))
+    add(app, "b.png", png(1, (480, 360)))
+    work(app)
+    app.pipeline.index.client.delete_collection("docs_photos")
+    upsert, calls = app.pipeline.index.upsert_points, []
+
+    def fails_on_the_second(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("qdrant went away")
+        upsert(*args)
+
+    monkeypatch.setattr(app.pipeline.index, "upsert_points", fails_on_the_second)
+    with pytest.raises(OSError):
+        similar(app, mine)
+    monkeypatch.setattr(app.pipeline.index, "upsert_points", upsert)
+    assert len(points(app)) == 1
+    assert sorted(names(similar(app, mine))) == ["a.png", "b.png"]
+    assert len(points(app)) == 3
+
+
+def test_a_purge_that_cannot_delete_the_vector_can_be_retried(app, monkeypatch):
+    doc = add(app, "a.png", png(1))
+    work(app)
+    delete = app.pipeline.index.delete_points
+
+    def down(*_args):
+        raise OSError("qdrant is down")
+
+    monkeypatch.setattr(app.pipeline.index, "delete_points", down)
+    with pytest.raises(OSError):
+        app.pipeline.delete_document(doc["id"])
+    assert app.pipeline.store.document(doc["id"], doc["version"]) and len(points(app)) == 1
+    monkeypatch.setattr(app.pipeline.index, "delete_points", delete)
+    app.pipeline.delete_document(doc["id"])
+    assert points(app) == []
+
+
+def test_a_purge_without_a_fingerprint_does_not_need_qdrant(app, monkeypatch):
+    doc = add(app, "a.png", png(1), process=False)
+    monkeypatch.setattr(app.pipeline.index, "delete_points", lambda *_args: pytest.fail("asked Qdrant"))
+    app.pipeline.delete_document(doc["id"])
+
+
+@pytest.mark.parametrize("during", ["featureprint", "horizon"])
+def test_a_purge_while_the_photo_job_runs_leaves_nothing(app, tmp_path, during):
+    doc = add(app, "a.png", png(1))
+    app.fake.on[during] = lambda: app.pipeline.delete_document(doc["id"])
+    assert [j["status"] for j in work(app)] == ["failed"]
+    assert points(app) == []
+    assert list((tmp_path / "drive" / "photos").glob("*")) == []
+
+
+def test_a_purge_while_a_view_is_made_leaves_nothing(app, tmp_path):
+    doc = add(app, "a.png", png(1))
+    app.fake.on["foreground"] = lambda: app.pipeline.delete_document(doc["id"])
+    assert derived(app, doc, "cutout").status_code == 404
+    assert list((tmp_path / "drive" / "derived").glob("*")) == []
+
+
+def test_a_job_whose_worker_died_shows_failed_and_can_be_run_again(app, monkeypatch):
+    doc = add(app, "a.png", png(1))
+    first = app.app.state.job_queue.store.claim_next_queued_job("gone")
+    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(0))
+    shown = state(app, doc)["job"]
+    assert (shown["status"], shown["error"]) == ("failed", insights.STALE_ERROR)
+    again = ok(app.post(f"/drive/files/{doc['id']}/photo", headers=app.owner), 202)
+    assert again["id"] != first["id"]
+    assert [j["status"] for j in work(app)] == ["completed"]
+
+
+def test_a_server_that_does_not_answer_is_asked_once(app):
+    def asleep():
+        raise httpx.ConnectTimeout("no answer")
+
+    app.fake.on["aesthetics"] = asleep
+    add(app, "a.png", png(1))
+    assert [j["status"] for j in work(app)] == ["failed"]
+    assert app.fake.count("lens-smudge") == app.fake.count("horizon") == 0
+
+
+def test_the_image_is_prepared_once_for_the_hints(app, monkeypatch):
+    prepared = []
+    original = photos.prepare_image
+    monkeypatch.setattr(photos, "prepare_image", lambda *args: prepared.append(1) or original(*args))
+    add(app, "a.webp", encoded(picture(1), "WEBP"))
+    work(app)
+    assert len(prepared) == 1
+
+
+def test_orphaned_temporary_files_are_removed(app, tmp_path):
+    doc = add(app, "a.png", png(1))
+    directory = tmp_path / "drive" / "derived"
+    directory.mkdir(parents=True)
+    old, fresh = directory / ".tmp.old", directory / ".tmp.fresh"
+    old.write_bytes(b"x")
+    fresh.write_bytes(b"x")
+    os.utime(old, (time.time() - 3600,) * 2)
+    assert derived(app, doc, "cutout").status_code == 200
+    assert not old.exists() and fresh.exists()
+
+
+def test_derived_views_are_not_stored_by_the_browser(app):
+    doc = add(app, "a.png", png(1))
+    assert derived(app, doc, "cutout").headers["cache-control"] == "private, no-store"
+
+
+# --- The queue ---
+
+
+class FakeRedis:
+    def __init__(self):
+        self.lists: dict[str, list[str]] = {}
+
+    def lpush(self, key, value):
+        self.lists.setdefault(key, []).insert(0, value)
+
+    def brpop(self, keys, timeout):
+        for key in [keys] if isinstance(keys, str) else keys:
+            if self.lists.get(key):
+                return key, self.lists[key].pop()
+        return None
+
+
+@pytest.mark.parametrize("redis", [None, FakeRedis()], ids=["database", "redis"])
+def test_photo_jobs_wait_for_indexing_and_analysis(app, redis):
+    queue: JobQueue = app.app.state.job_queue
+    queue._redis = redis
+    queued = [queue.enqueue("default", kind, {}) for kind in ("photo", "photo", "document_process", "analyze")]
+    ran = [queue.pop_and_execute(app.app.state.registry)["id"] for _ in queued]
+    assert ran == [queued[i]["id"] for i in (2, 3, 0, 1)]
