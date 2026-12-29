@@ -34,6 +34,7 @@ class ExpenseBody(BaseModel):
     category_id: str = Field(pattern=_ID)
     confirmed_amount: StrictInt | None = None  # needed for a record that needs review
     acknowledge_previous: StrictBool = False  # another version is already in the book
+    acknowledge_similar: StrictBool = False  # another file seems to hold the same invoice
 
 
 class ResolveBody(BaseModel):
@@ -102,7 +103,9 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings) -> None:
             raise HTTPException(422, "Cần Content-Type: application/json")
         ctx, svc, book, doc = writer(request, identity)
         same_version(doc, payload.version)
-        record = expense.submit(svc, book, doc, payload.model_dump(), actor=ctx.actor)
+        record, similar = expense.submit(svc, book, doc, payload.model_dump(), actor=ctx.actor)
+        if similar:
+            return {"record": None, "similar": similar}
         return {"record": expense.public(record)}
 
     @app.post("/drive/files/{identity}/expense/resolve")

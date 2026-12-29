@@ -124,6 +124,17 @@ def resolve(app, action, attempt=1, who=None):
     return app.post(url(app.doc, "/resolve"), json=body, headers=who or app.owner)
 
 
+def newer_version(app):
+    """Upload and analyse another version of ``app.doc``."""
+    newer = ok(app.post(
+        f"/drive/files/{app.doc['id']}/versions",
+        files={"file": ("hoa-don.png", png(201, 100))}, headers=app.owner,
+    ), 201)
+    app.doc = {**app.doc, "version": newer["version"]}
+    reprocess(app, app.doc)
+    work(app)
+
+
 @pytest.mark.parametrize("settings", [
     {"ezbookkeeping_base_url": "", "ezbookkeeping_token": ""},
     {"ezbookkeeping_token": ""},
@@ -235,12 +246,20 @@ def test_sending_again_is_a_choice_with_the_same_session_id(tmp_path):
     assert len({sent["clientSessionId"] for sent in app.book.written}) == 1
 
 
-def test_a_refusal_of_a_resend_lets_the_user_draft_again(tmp_path):
+@pytest.mark.parametrize("mode", ["reject", "connect", "broken"])
+def test_nothing_after_an_unknown_outcome_makes_it_certainly_unwritten(tmp_path, mode):
+    """The first attempt may be in the book, whatever happens to the ones after it."""
     app = world(tmp_path)
     app.book.mode = "timeout"
     ok(confirm(app))
-    app.book.mode = "reject"
-    assert ok(resolve(app, "resend"))["record"]["state"] == "failed"
+    app.book.mode = mode
+    assert ok(resolve(app, "resend"))["record"]["state"] == "unknown"
+    app.book.mode = "ok"
+    assert ok(confirm(app))["record"]["state"] == "unknown"
+    assert app.book.sends == 2 and len(app.book.written) == 1
+    newer_version(app)
+    assert draft(app)["previous"] == [{"state": "unknown", "amount": 125000, "date": "2026-03-15"}]
+    assert confirm(app).status_code == 409 and app.book.sends == 2
 
 
 def test_a_crash_after_sending_leaves_an_unknown_outcome_after_a_restart(tmp_path):
@@ -420,3 +439,52 @@ def test_the_analysis_record_is_untouched(tmp_path):
     before = read(app, app.doc)["insights"]
     ok(confirm(app))
     assert read(app, app.doc)["insights"] == before
+
+
+# --- The same invoice in another file ---
+
+
+def another(app, name, **changes):
+    """A second analysed invoice, as ``app.doc``; returns the first one."""
+    first = app.doc
+    app.doc = add(app, name, f"# {name}\n\nHóa đơn ngày 15/03/2026, tổng cộng 125.000 đồng.\n".encode(), **changes)
+    work(app)
+    return first
+
+
+@pytest.mark.parametrize("seller", ["Công ty Sao Mai", "  công ty  SAO MAI ", ""])
+@pytest.mark.parametrize("mode", ["ok", "timeout"])
+def test_another_file_with_the_same_invoice_is_warned_about(tmp_path, seller, mode):
+    app = world(tmp_path)
+    app.book.mode = mode
+    first = ok(app.get(f"/drive/files/{app.doc['id']}", headers=app.owner))
+    ok(confirm(app, confirmed_amount=125000))
+    app.book.mode = "ok"
+    another(app, "ban-sao.md")
+    answer = ok(confirm(app, seller=seller, confirmed_amount=125000))
+    assert answer == {"record": None, "similar": [{
+        "file_id": first["id"], "filename": first["filename"],
+        "state": "recorded" if mode == "ok" else "unknown",
+    }]}
+    assert app.book.sends == 1 and state(app)["record"] is None
+    answer = ok(confirm(app, seller=seller, confirmed_amount=125000, acknowledge_similar=True))
+    assert answer["record"]["state"] == "recorded" and app.book.sends == 2
+
+
+@pytest.mark.parametrize("changes", [{"amount": 125001}, {"date": "2026-03-16"}, {"seller": "Quán Cơm"}])
+def test_a_different_invoice_is_not_warned_about(tmp_path, changes):
+    app = world(tmp_path)
+    ok(confirm(app, confirmed_amount=125000))
+    another(app, "khac.md")
+    body = {"confirmed_amount": changes.get("amount", 125000), **changes}
+    assert ok(confirm(app, **body))["record"]["state"] == "recorded"
+
+
+def test_the_warning_names_no_file_the_caller_may_not_see(tmp_path):
+    app = world(tmp_path)
+    ok(confirm(app, confirmed_amount=125000))
+    first = another(app, "cua-toi.md", who=app.other)
+    ok(app.put(f"/drive/files/{first['id']}/access", json={"access": NOBODY}, headers=app.owner))
+    response = confirm(app, app.other, confirmed_amount=125000)
+    assert ok(response)["record"]["state"] == "recorded" and first["id"] not in response.text
+    assert "similar" not in response.json()

@@ -3,6 +3,8 @@
 ``drive/expenses/{id}-{version}.json`` is written before the call to ezBookkeeping and completed after
 it, under a lock held across the call. A record left at "sending" whose lock is free belongs to a process
 that died: its outcome, like that of a call that timed out, is unknown, and only the user may send again.
+An unknown outcome stays unknown, whatever later attempts meet, until one succeeds or the user says the
+transaction is in the book: the first call may have written it.
 
 States: sending, recorded, unknown, failed (certainly not written).
 """
@@ -17,6 +19,7 @@ from glob import escape
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document, utc_now_iso
+from memory_lab.drive import access
 from memory_lab.drive.insights import outdated, read_record
 from memory_lab.drive.models import Conflict
 from memory_lab.providers.ezbookkeeping import (
@@ -24,7 +27,6 @@ from memory_lab.providers.ezbookkeeping import (
     EzBookkeepingClient,
     EzBookkeepingError,
     NotWritten,
-    Refused,
 )
 from memory_lab.storage.filesystem.store import FileStore, digest
 
@@ -122,6 +124,31 @@ def earlier(store: FileStore, identity: str, version: str) -> list[dict[str, Any
     ]
 
 
+def _seller(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def similar(store: FileStore, identity: str, amount: int, day: date, seller: str) -> list[dict[str, str]]:
+    """Other files whose transaction, written or maybe written, looks like this one: the same amount and
+    date, and the same seller or none. Only files the caller may see: nothing tells of the others."""
+    caller = access.current(store)
+    found: dict[str, dict[str, str]] = {}
+    for path in sorted(store.path("drive/expenses").glob("*.json")):
+        record = store.get(f"drive/expenses/{path.name}")
+        other = record["document_id"]
+        if other == identity or record["state"] not in _MAYBE_WRITTEN:
+            continue
+        if (record["amount"], record["date"]) != (amount, day.isoformat()):
+            continue
+        sellers = {_seller(record["seller"]), _seller(seller)}
+        if (len(sellers) > 1 and "" not in sellers) or not caller.can_view(other):
+            continue
+        if versions := store.versions(other):
+            name = access.current_of(versions).filename
+            found[other] = {"file_id": other, "filename": name, "state": record["state"]}
+    return list(found.values())
+
+
 def invoice_record(services: TenantServices, doc: Document) -> dict[str, Any]:
     """The finished analysis of this version, of an invoice or a receipt."""
     record = read_record(services.store, doc.id, doc.version)
@@ -159,6 +186,7 @@ def draft(
     note = " · ".join(str(part) for part in (number and number.get("value"), doc.filename) if part)
     return {
         "version": doc.version,
+        "filename": doc.filename,
         "values": {
             # Only a whole, positive đồng amount is proposed.
             "amount": amount if isinstance(amount, int) and 0 < amount <= MAX_AMOUNT else None,
@@ -184,18 +212,18 @@ def _chosen(options: list[dict[str, str]], identity: str, what: str) -> str:
     return found
 
 
+def _sending(store: FileStore, record: dict[str, Any]) -> dict[str, Any]:
+    return _write(store, {**record, "state": "sending", "error": None})
+
+
 def _send(store: FileStore, client: EzBookkeepingClient, record: dict[str, Any], *, resend: bool) -> dict[str, Any]:
-    """Under the lock."""
-    record = _write(store, {**record, "state": "sending", "error": None})
+    """Under the lock; ``record`` is already written as "sending"."""
     try:
         transaction = client.add(record["payload"])
-    except Refused as exc:
-        outcome = {"state": "failed", "error": str(exc)}
-    except NotWritten as exc:
-        # On a resend, not reaching the book says nothing about the attempt before.
-        outcome = {"state": "unknown" if resend else "failed", "error": str(exc)}
     except EzBookkeepingError as exc:
-        outcome = {"state": "unknown", "error": str(exc)}
+        # On a resend, nothing this attempt meets, a refusal included, says anything about the one before.
+        certain = isinstance(exc, NotWritten) and not resend
+        outcome = {"state": "failed" if certain else "unknown", "error": str(exc)}
     else:
         outcome = {"state": "recorded", "transaction_id": transaction}
     # Anything else leaves "sending", which reads as unknown.
@@ -210,13 +238,17 @@ def submit(
     *,
     actor: str,
     today: Callable[[], date] = date.today,
-) -> dict[str, Any]:
-    """Write the confirmed values, unless this version already has a transaction or may have one."""
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    """Write the confirmed values, unless this version already has a transaction or may have one.
+
+    (record, []) or, when another file seems to hold the same invoice and the user has not said to go on,
+    (None, those files) with nothing written.
+    """
     store = services.store
     with _sending_lock(store, doc.id):
         record = _settle(store, _read(store, doc.id, doc.version))
         if record and record["state"] in _MAYBE_WRITTEN:
-            return record
+            return record, []
         insight = invoice_record(services, doc)
         amount, day = values["amount"], values["date"]
         if doubts(insight) and values["confirmed_amount"] != amount:
@@ -242,12 +274,18 @@ def submit(
             # The same for every attempt of this version, for the server's duplicate check.
             "clientSessionId": digest(f"expense:{doc.id}:{doc.version}".encode())[:32],
         }
-        return _send(store, client, {
-            "schema": 1, "document_id": doc.id, "version": doc.version, "attempt": 1, "payload": payload,
-            "amount": amount, "date": day.isoformat(), "seller": values["seller"].strip(),
-            "note": values["note"].strip(), "account_name": account, "category_name": category,
-            "actor": actor, "manual": False, "transaction_id": None,
-        }, resend=False)
+        # Across files, so that two of the same invoice cannot both miss the other's record.
+        with store.lock("expense_book"):
+            found = similar(store, doc.id, amount, day, values["seller"])
+            if found and not values["acknowledge_similar"]:
+                return None, found
+            record = _sending(store, {
+                "schema": 1, "document_id": doc.id, "version": doc.version, "attempt": 1, "payload": payload,
+                "amount": amount, "date": day.isoformat(), "seller": values["seller"].strip(),
+                "note": values["note"].strip(), "account_name": account, "category_name": category,
+                "actor": actor, "manual": False, "transaction_id": None,
+            })
+        return _send(store, client, record, resend=False), []
 
 
 def resolve(
@@ -261,4 +299,4 @@ def resolve(
             raise Conflict("Trạng thái đã thay đổi: tải lại để xem")
         if action == "recorded":
             return _write(store, {**record, "state": "recorded", "manual": True, "error": None})
-        return _send(store, client, {**record, "attempt": attempt + 1}, resend=True)
+        return _send(store, client, _sending(store, {**record, "attempt": attempt + 1}), resend=True)
