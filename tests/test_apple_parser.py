@@ -223,10 +223,177 @@ def test_unreadable_files(tmp_path):
     with pytest.raises(ValueError, match="mã hoá hoặc hỏng"):
         parse(tmp_path, b"%PDF-1.4 damaged", FakeSwiftML(), name="a.pdf")
     assert not is_scanned_pdf(tmp_path / "a.pdf")
-    with pytest.raises(ValueError, match="chỉ đọc ảnh và PDF"):
+    with pytest.raises(ValueError, match="chỉ đọc ảnh và PDF.*chọn trình đọc .auto."):
         parse(tmp_path, b"just text", FakeSwiftML(), name="a.txt")
 
 
 def test_the_version_follows_the_languages(tmp_path):
     fake = FakeSwiftML()
     assert AppleParser(fake.client()).version != AppleParser(fake.client(languages="ja-JP")).version
+
+
+# --- Shapes measured on the live server -----------------------------------------------------------
+
+ZERO = (0, 0, 0, 0)
+
+
+def line(identity, text, x, y, width, height):
+    return note(identity, "paragraph", text, at=(x, y, width, height))
+
+
+def table_cell(identity, text, row, column, at):
+    return note(identity, "cell", text, at=at, parent="t", row=row, column=column, rowSpan=1, columnSpan=1)
+
+
+def live_invoice():
+    """An invented invoice as the server returns it: the empty cell has a zero box, which stretches the
+    table's own box to the top left corner of the page."""
+    cells = [
+        ("Mặt hàng", 0, 0, (0.088, 0.217, 0.106, 0.019)),
+        ("Thành tiền", 0, 1, (0.638, 0.216, 0.118, 0.020)),
+        ("Vở kẻ ngang", 1, 0, (0.088, 0.296, 0.139, 0.021)),
+        ("", 1, 1, ZERO),
+    ]
+    return [
+        note("title", "title", "HÓA ĐƠN BÁN HÀNG", at=ZERO),
+        line("p0", "HÓA ĐƠN BÁN HÀNG", 0.082, 0.044, 0.453, 0.031),
+        line("p1", "Ngày 15/03/2026. Khách hàng: Trần Thị Mẫu.", 0.076, 0.102, 0.765, 0.023),
+        line("p2", "Điện thoại: 024 1234 5678.", 0.076, 0.121, 0.585, 0.021),
+        *(line(f"c{i}p", text, *at) for i, (text, _, _, at) in enumerate(cells) if text),
+        line("p3", "Ghi chú: đổi trả trong 7 ngày.", 0.079, 0.41, 0.756, 0.023),
+        note("t", "table", kind="box", at=(0, 0, 0.756, 0.357)),
+        *(table_cell(f"c{i}", *cell) for i, cell in enumerate(cells)),
+    ]
+
+
+def test_text_above_a_table_stretched_by_an_empty_cell_is_kept(tmp_path):
+    parsed = parse(tmp_path, png(1000, 1000), FakeSwiftML(documents=live_invoice()))
+    assert [b.text for b in parsed.blocks] == [
+        "HÓA ĐƠN BÁN HÀNG",
+        "Ngày 15/03/2026. Khách hàng: Trần Thị Mẫu.",
+        "Điện thoại: 024 1234 5678.",
+        "| Mặt hàng | Thành tiền |\n| --- | --- |\n| Vở kẻ ngang |  |",
+        "Ghi chú: đổi trả trong 7 ngày.",
+    ]
+    title, table = parsed.blocks[0], parsed.blocks[3]
+    assert (title.bbox["l"], title.bbox["t"], title.bbox["b"]) == (82.0, 44.0, 75.0)
+    assert (table.bbox["l"], table.bbox["t"], table.bbox["r"], table.bbox["b"]) == (88.0, 216.0, 756.0, 317.0)
+
+
+def test_only_text_the_table_or_list_holds_is_dropped_under_it(tmp_path):
+    inside = (0.1, 0.5, 0.2, 0.02)
+    fake = FakeSwiftML(documents=[
+        line("a", "Gạo  tám", *inside),
+        line("b", "Gạo tám", *inside),  # one cell, so the second stays
+        line("c", "Ghi chú trong khung bảng", *inside),
+        line("d", "1", *inside),  # part of "10", not a word of it
+        line("e", "loại một", *inside),
+        line("f", "mục lồng bên trong", 0.1, 0.8, 0.2, 0.02),
+        note("t", "table", kind="box", at=(0, 0.4, 1, 0.2)),
+        table_cell("c0", "Gạo\ntám", 0, 0, (0, 0.4, 1, 0.2)),
+        table_cell("c1", "10 kg loại một", 0, 1, (0, 0.4, 1, 0.2)),
+        note("l", "list", kind="box", at=(0, 0.7, 1, 0.2)),
+        note("i", "item", "mục ngoài", parent="l"),
+    ])
+    assert [b.text for b in parse(tmp_path, png(), fake).blocks] == [
+        "| Gạo<br>tám | 10 kg loại một |\n| --- | --- |",
+        "Gạo tám", "Ghi chú trong khung bảng", "1",
+        "- mục ngoài", "mục lồng bên trong",
+    ]
+
+
+def test_a_list_inside_a_table_is_kept_unless_the_cells_hold_its_items(tmp_path):
+    table = [
+        note("t", "table", kind="box", at=(0, 0, 1, 1)),
+        table_cell("c", "một hai", 0, 0, (0, 0, 1, 1)),
+        note("l", "list", kind="box", at=(0.1, 0.1, 0.5, 0.5)),
+    ]
+    held = FakeSwiftML(documents=[*table, note("i", "item", "hai", parent="l")])
+    assert [b.type for b in parse(tmp_path, png(), held).blocks] == ["table"]
+    other = FakeSwiftML(documents=[*table, note("i", "item", "ba", parent="l")])
+    assert [b.type for b in parse(tmp_path, png(), other).blocks] == ["table", "list"]
+
+
+def test_no_block_stores_a_zero_size_box_or_is_ordered_by_one(tmp_path):
+    fake = FakeSwiftML(
+        documents=[
+            note("title", "title", "Tiêu đề", at=ZERO),
+            line("p", "không có vị trí", *ZERO),
+            line("q", "dưới bảng", 0.1, 0.9, 0.2, 0.02),
+            note("t", "table", kind="box", at=(0, 0, 1, 1)),
+            table_cell("c", "ô", 0, 0, (0.1, 0.5, 0.2, 0.02)),
+        ],
+        barcodes=[note("b", "qr", "mã", kind="box", at=ZERO)],
+    )
+    blocks = parse(tmp_path, png(), fake).blocks
+    assert [b.text for b in blocks] == ["Tiêu đề", "không có vị trí", "| ô |\n| --- |", "dưới bảng", "Mã qr: mã"]
+    assert [b.bbox is None for b in blocks] == [True, True, False, False, True]
+
+
+def test_cells_without_a_position_or_sharing_one_keep_all_their_text(tmp_path):
+    fake = FakeSwiftML(documents=[
+        note("t", "table", kind="box"),
+        note("a", "cell", "một", parent="t"),
+        note("b", "cell", "hai", parent="t"),
+        note("c", "cell", "ba", parent="t", row=1, column=0, rowSpan=0, columnSpan=0),
+        note("d", "cell", "bốn", parent="t", row=1, column=0),
+    ])
+    assert parse(tmp_path, png(), fake).blocks[0].text == "| một<br>hai |\n| --- |\n| ba<br>bốn |"
+
+
+def test_a_second_title_is_kept_as_text(tmp_path):
+    fake = FakeSwiftML(documents=[note("a", "title", "Phần một"), note("b", "title", "Phần hai")])
+    assert [(b.type, b.text) for b in parse(tmp_path, png(), fake).blocks] == [
+        ("title", "Phần một"), ("text", "Phần hai"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "WIFI:S:nha;P:pa;ss",
+        'WIFI:S:nha;P:"sec;ret',
+        "WIFI: P:secret",
+        "WIFI:S:nha;\nP:secret",
+        "\ufeffWIFI:S:nha;P:secret;;",
+        "WIFI:S:nha; p :secret",
+        "WIFI:S:nha;K:secret;;",
+        'WIFI:S:"nha;T:WPA;P:secret";;',
+        "WIFI:P:;secret",
+        "\ufeff otpauth://totp/a?secret=ABC",
+    ],
+)
+def test_redaction_fails_closed(payload):
+    redacted = redact_payload(payload)
+    for secret in ("secret", "ss", "ret", "ABC"):
+        assert secret not in redacted.replace("?secret", "")
+
+
+def test_redaction_keeps_the_fields_after_a_password():
+    assert redact_payload("WIFI:P:pa;ss;S:nha;H:true;;") == "WIFI:P:[đã che];[đã che];S:nha;H:true;;"
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"documents": [{"id": "p", "kind": "text", "label": "paragraph", "text": "a", "box": {"y": 0.1}},
+                       {"id": "t", "kind": "box", "label": "table", "box": {"x": 0, "y": 0, "width": 1, "height": 1}},
+                       {"id": "c", "parentId": "t", "kind": "text", "text": "a"}]},
+        {"documents": [note("p", "paragraph", 5)]},
+        {"documents": [note("t", "table", kind="box"), note("c", "cell", "a", parent="t", row="x")]},
+        {"barcodes": [note("b", "qr", 5, kind="box")]},
+        {"documents": ["not an object"]},
+    ],
+)
+def test_a_malformed_annotation_is_a_provider_error_naming_the_page(tmp_path, answers):
+    with pytest.raises(SwiftMLError, match=r"^Trang 1: swift-ml trả về annotations"):
+        parse(tmp_path, png(), FakeSwiftML(**answers))
+    with pytest.raises(SwiftMLError, match=r"^Trang 2: swift-ml trả về annotations"):
+        parse(tmp_path, pdf(TYPED, SCAN), FakeSwiftML(**answers), name="a.pdf")
+
+
+@pytest.mark.parametrize("prefix", [b"junk\n", b"\x00\x00junk"])
+def test_a_pdf_with_bytes_before_its_header_is_read(tmp_path, prefix):
+    parsed = parse(tmp_path, prefix + pdf(SCAN), FakeSwiftML(documents=[line("p", "ổn", 0, 0, 1, 1)]), name="a.pdf")
+    assert is_scanned_pdf(tmp_path / "a.pdf")
+    assert [b.text for b in parsed.blocks] == ["ổn"]
