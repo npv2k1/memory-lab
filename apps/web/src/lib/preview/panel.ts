@@ -21,8 +21,9 @@ export type PanelData = {
   photo: HTMLElement | null; // images only; draws and updates itself too
 };
 
-// No browser preview, so there is nothing to draw boxes on.
-const NO_IMAGE_PREVIEW = ['heic', 'heif', 'tif', 'tiff'];
+// No browser preview, so there is nothing to draw boxes on. HEIC has one while swift-ml is configured.
+const hasImagePreview = (extension: string, images: boolean) =>
+  !['tif', 'tiff', ...(images ? [] : ['heic', 'heif'])].includes(extension.toLowerCase());
 
 export type PanelActions = {
   selectChunk: (index: number) => void;
@@ -215,7 +216,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const rows = chunks.map(
       (c) => `<button type="button" class="ml-row fp-chunk" data-chunk="${c.index}" aria-current="${c.index === selected}">${rowBody(c, c.index === selected)}</button>`,
     );
-    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể.${file.kind !== 'image' ? ` Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.` : chunks.some((c) => c.boxes?.length) && !NO_IMAGE_PREVIEW.includes(file.extension.toLowerCase()) ? ' Bấm một đoạn để khoanh nó trên ảnh.' : ''}</p>
+    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể.${file.kind !== 'image' ? ` Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.` : chunks.some((c) => c.boxes?.length) && hasImagePreview(file.extension, data!.images) ? ' Bấm một đoạn để khoanh nó trên ảnh.' : ''}</p>
       <div class="ml-group fp-flat">${rows.join('')}</div>${usedAsSource()}`;
   }
 

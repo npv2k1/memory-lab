@@ -142,7 +142,8 @@ export type ActivityAction =
 export type Activity = { at: string; actor: Person; action: ActivityAction; detail: string; version: string | null };
 
 export type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: string; version: string } & (
-  | { type: 'pdf' | 'image' | 'video' | 'audio' }
+  | { type: 'pdf' | 'video' | 'audio' }
+  | { type: 'image'; converted?: boolean } // converted: no browser shows the original, ask for derived/preview
   | { type: 'text'; language: string | null; markdown: boolean; text: string; line_count: number; truncated: boolean }
   | { type: 'sheet'; sheets: { name: string; rows: string[][]; row_count: number; column_count: number }[]; truncated: boolean }
   | {

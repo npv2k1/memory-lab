@@ -3,19 +3,19 @@ import { formatNumber } from '../core/format';
 import { icon } from '../ui/icons';
 import { skeleton } from '../ui/states';
 import { fractions, placeBox } from './boxes';
-import { mediaSource, noPreview } from './fallback';
+import { convertedSource, mediaSource, noPreview } from './fallback';
 import type { Chunk, Host, Viewer } from './types';
 
 const ZOOMS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8];
 
-export function imageViewer(host: Host): Viewer {
+export function imageViewer(host: Host, converted = false): Viewer {
   let dead = false;
   let zoom: number | null = null; // null = fit
   let turns = 0;
   let chunk: Chunk | null = null;
   let revealed: string | null = null; // the chunk already scrolled to
   let resize: ResizeObserver | null = null;
-  const source = mediaSource(host);
+  const source = converted ? convertedSource(host) : mediaSource(host);
 
   host.stage.innerHTML = `<div class="fp-image">
     <div class="fp-scroll fp-image__scroll" tabindex="0" role="region" aria-label="Ảnh, kéo để di chuyển">
@@ -126,8 +126,8 @@ export function imageViewer(host: Host): Viewer {
   scroller.addEventListener('pointerup', () => (grab = null));
   scroller.addEventListener('pointercancel', () => (grab = null));
 
-  const failed = () => {
-    if (!dead) noPreview(host, 'Không tải được ảnh: tệp bị hỏng hoặc trình duyệt không đọc được định dạng này.');
+  const failed = (reason = 'tệp bị hỏng hoặc trình duyệt không đọc được định dạng này.') => {
+    if (!dead) noPreview(host, `Không tải được ảnh: ${reason}`);
   };
   image.addEventListener('load', () => {
     if (dead) return;
@@ -138,8 +138,9 @@ export function imageViewer(host: Host): Viewer {
     resize = new ResizeObserver(layout);
     resize.observe(scroller);
   });
-  image.addEventListener('error', failed);
-  source.url.then((url) => !dead && (image.src = url), failed);
+  image.addEventListener('error', () => failed());
+  // The server says why it could not convert a picture.
+  source.url.then((url) => !dead && (image.src = url), (err) => failed(converted ? (err as Error).message : undefined));
 
   return {
     select(next, asked) {

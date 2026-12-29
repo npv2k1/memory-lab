@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from apps.api.drive_access import shown_job
 from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy, Document, Folder
+from memory_lab.documents import images
 from memory_lab.drive import access
 from memory_lab.drive.archive import iter_zip_files
 from memory_lab.drive.diff import diff_text
@@ -80,6 +81,9 @@ def _latest_blocks(svc: TenantServices, doc: Document) -> list[dict] | None:
 
 
 def _preview_part(svc: TenantServices, doc: Document) -> dict[str, Any]:
+    # No browser shows HEIC: the viewer asks for the JPEG at derived/preview instead of the original.
+    if doc.mime_type == "image/heic" and svc.pipeline.reads_images and images.can_decode_heic():
+        return {"type": "image", "converted": True}
     described = {
         "filename": doc.filename,
         "mime_type": doc.mime_type,

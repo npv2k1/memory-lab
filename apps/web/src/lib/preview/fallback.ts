@@ -1,5 +1,5 @@
 /** The panel shown instead of a preview, and getting at the original file. */
-import { blobUrl, openSource, sourceHref } from '../core/api';
+import { apiBlob, blobUrl, openSource, sourceHref } from '../core/api';
 import { esc } from '../core/dom';
 import { fileTypeMeta, formatBytes, formatRelativeTime } from '../core/format';
 import { links } from '../core/router';
@@ -11,6 +11,25 @@ export function download(host: Pick<Host, 'file' | 'version'>): void {
   openSource(host.file.id, host.version, { download: true, filename: host.file.filename }).catch((err) =>
     toast(`Không tải được tệp: ${err.message}`, 'err'),
   );
+}
+
+/** The JPEG the server makes of a picture no browser shows (HEIC). */
+export function convertedSource(host: Pick<Host, 'file' | 'version'>): { url: Promise<string>; release: () => void } {
+  let released = false;
+  let object = '';
+  const path = `/drive/files/${encodeURIComponent(host.file.id)}/derived/preview?version=${encodeURIComponent(host.version)}`;
+  const url = apiBlob(path).then((blob) => {
+    object = URL.createObjectURL(blob);
+    if (released) URL.revokeObjectURL(object);
+    return object;
+  });
+  return {
+    url,
+    release() {
+      released = true;
+      if (object) URL.revokeObjectURL(object);
+    },
+  };
 }
 
 /**

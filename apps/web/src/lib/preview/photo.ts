@@ -18,7 +18,6 @@ const VIEWS = [
 type State = {
   available: boolean;
   applicable: boolean;
-  comparable: boolean; // false for HEIC: it has no fingerprint
   analyzed: boolean;
   hints: string[];
   job: Job | null;
@@ -78,10 +77,6 @@ export function createPhoto(host: PhotoHost) {
   }
 
   function search(): string {
-    if (!state!.comparable) {
-      const hints = !state!.analyzed && !running() && host.canEdit() ? button('data-photo-retry', 'Phân tích ảnh') : '';
-      return `<p class="ds-text-callout ds-fg-secondary">Chưa so sánh được ảnh HEIC</p>${state!.job?.status === 'failed' ? '' : hints}`;
-    }
     return `${button('data-photo-similar', 'Tìm ảnh giống', running())}${found()}`;
   }
 

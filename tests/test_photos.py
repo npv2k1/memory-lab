@@ -207,7 +207,7 @@ def test_without_swift_ml_there_is_no_photo_feature(tmp_path):
     doc = add(app, "a.png", png(1), process=False)
     assert work(app) == []
     assert state(app, doc) == {
-        "available": False, "applicable": True, "comparable": True, "analyzed": False, "hints": [], "job": None,
+        "available": False, "applicable": True, "analyzed": False, "hints": [], "job": None,
     }
     assert similar(app, doc) == {"ready": False, "items": [], "best": False}
     for response in (
@@ -225,7 +225,7 @@ def test_a_new_image_is_fingerprinted_after_indexing(app):
     doc = add(app, "a.png", png(1))
     assert [(j["job_type"], j["status"]) for j in work(app)] == [("photo", "completed")]
     assert state(app, doc) | {"job": None} == {
-        "available": True, "applicable": True, "comparable": True, "analyzed": True, "hints": [], "job": None,
+        "available": True, "applicable": True, "analyzed": True, "hints": [], "job": None,
     }
     [point] = points(app)
     assert point.payload == {"tenant_id": "default", "document_id": doc["id"], "version": doc["version"]}
@@ -463,14 +463,6 @@ def test_the_thumbnail_stays_inside_the_picture(app, salient):
     assert image.width == image.height
 
 
-def test_a_heic_picture_gets_no_thumbnail(app):
-    content = b"\0\0\0\x18ftypheic" + bytes(32)
-    doc = add(app, "a.heic", content, process=False)
-    response = derived(app, doc, "thumbnail")
-    assert response.status_code == 422 and "HEIC" in response.json()["detail"]
-    assert app.fake.calls == []
-
-
 def test_derived_views_follow_the_access_of_the_original(app):
     doc = add(app, "a.png", png(1))
     assert derived(app, doc, "cutout").status_code == 200
@@ -679,23 +671,6 @@ def test_what_the_time_of_a_request_does_not_cover_is_only_similar(app, monkeypa
     assert duplicates(app, original) == {"nho.png": True, "sai-chinh-ta.png": True}
     monkeypatch.setattr(photos, "TEXT_BUDGET_S", -1.0)
     assert duplicates(app, original) == {"nho.png": True, "sai-chinh-ta.png": False}  # equal text costs nothing
-
-
-# --- HEIC is not compared ---
-
-HEIC = b"\0\0\0\x18ftypheic" + bytes(32)
-
-
-def test_heic_gets_hints_but_no_fingerprint(app):
-    app.fake.metrics["horizon"] = lambda _image: {"angleDegrees": 10}
-    doc = add(app, "a.heic", HEIC)
-    add(app, "b.png", png(1))
-    assert [j["status"] for j in work(app)] == ["completed", "completed"]
-    assert app.fake.count("featureprint") == 1
-    shown = state(app, doc)
-    assert (shown["analyzed"], shown["comparable"], shown["hints"]) == (True, False, ["tilted"])
-    assert similar(app, doc) == {"ready": False, "items": [], "best": False}
-    assert [p.payload["document_id"] for p in points(app)] != [doc["id"]] and len(points(app)) == 1
 
 
 # --- Failures, purges and stale jobs ---

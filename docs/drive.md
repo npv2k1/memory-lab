@@ -165,6 +165,7 @@ Chỉ có khi đặt `SWIFT_ML_BASE_URL`; để trống thì mọi thứ như kh
 
 - Ảnh PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF (xét theo nội dung tệp), không quá `MAX_INDEX_BYTES`. SVG, ICO, PSD vẫn chỉ lưu trữ.
 - Ảnh được đọc chữ, bảng, danh sách và mã QR/mã vạch. Ảnh không có chữ và mã thì lấy nhãn nhận diện vật thể.
+- HEIC/HEIF (ảnh iPhone) được giải mã tại máy chủ bằng `pillow-heif` rồi gửi đi dưới dạng JPEG: đã xoay đúng chiều, chỉ ảnh chính của tệp, giữ hồ sơ màu, không kèm EXIF/XMP (không có vị trí). Cùng một bản JPEG đó dùng để đọc chữ, lấy dấu ảnh và xem trước, nên khung khoanh khớp ảnh. HEIC trên 20 MB được thu nhỏ như ảnh khác (cạnh dài tối đa 6000 px); giới hạn điểm ảnh và lỗi tệp hỏng cũng như ảnh khác. Thiếu `pillow-heif` hoặc thư viện không nạp được thì HEIC được gửi nguyên (tối đa 20 MB), không có dấu ảnh, ảnh thu nhỏ hay xem trước.
 - TIFF nhiều trang được đọc từng trang theo thứ tự, mỗi trang có số trang riêng (swift-ml chỉ đọc trang đầu của một tệp nên từng trang được gửi riêng). Thư mục TIFF được đánh dấu là bản thu nhỏ (`NewSubfileType`) không tính là trang, trừ khi tệp chỉ có bản thu nhỏ.
 - PDF scan: trang cần OCR là trang gần như không có lớp chữ (dưới 20 ký tự) nhưng có ảnh, hoặc có dưới 200 ký tự (dấu chữ ký, chân trang của máy quét) trong khi một ảnh phủ ít nhất 70% diện tích trang. Khi trình đọc là `auto` và có ít nhất một trang như vậy, cả tệp dùng trình đọc `apple`; trang còn lại vẫn lấy từ lớp chữ. PDF khác, PDF mã hoá hoặc hỏng vẫn dùng Docling.
 - Có thể chọn trình đọc `apple` trong Cài đặt hoặc “Xử lý lại với tuỳ chọn”. `apple` chỉ đọc ảnh và PDF, và không dùng được với cách chia đoạn `hybrid` (cách chia `auto` thành `fixed`).
@@ -182,7 +183,8 @@ Lần xử lý ảnh hoặc PDF scan bị đánh dấu lỗi kèm thông báo; x
 
 ### Giới hạn
 
-- Trình duyệt không hiển thị HEIC và TIFF nên không có xem trước, và do đó không khoanh được đoạn trên ảnh; chữ vẫn tìm được.
+- Trình duyệt không hiển thị HEIC nên bản xem trước là JPEG do máy chủ tạo (`GET /drive/files/{id}/derived/preview`): theo đúng quyền của tệp, `private, no-store`, lưu trong cache bản tạo thêm và bị xóa cùng tệp; tải xuống vẫn là tệp gốc. Ảnh lớn hơn `MAX_INDEX_BYTES` không có xem trước. Danh sách tệp vẫn hiện hình vẽ thay cho ảnh HEIC.
+- Trình duyệt không hiển thị TIFF nên không có xem trước, và do đó không khoanh được đoạn trên ảnh; chữ vẫn tìm được.
 - Chỉ một trang scan là cả tệp PDF dùng trình đọc `apple`: các trang còn lại lấy từ lớp chữ, không qua Docling (không có bố cục, bảng của Docling).
 - Ảnh (hoặc trang TIFF) vượt giới hạn điểm ảnh của Pillow (khoảng 89 triệu) bị từ chối.
 - TIFF hơn 500 trang bị từ chối trước khi gửi trang nào; hãy tách tệp.
@@ -342,17 +344,17 @@ Bước phân tích ghi `language` (mã BCP-47, `null` khi quá ít chữ) vào 
 
 | Lời gọi | Vai trò | Kết quả |
 |---|---|---|
-| `GET /drive/files/{id}/photo?version=` | viewer | `{available, applicable, comparable, analyzed, hints: ("blurry"\|"tilted")[], job}` |
+| `GET /drive/files/{id}/photo?version=` | viewer | `{available, applicable, analyzed, hints: ("blurry"\|"tilted")[], job}` |
 | `POST /drive/files/{id}/photo?version=` | editor, được sửa tệp | 202 job; chưa cấu hình: 409; không phải ảnh: 422 |
 | `GET /drive/files/{id}/similar?version=` | viewer | `{ready, best, items: [{id, version, filename, size_bytes, score, duplicate, best, hints}]}`; `ready: false` khi ảnh chưa có dấu ảnh |
-| `GET /drive/files/{id}/derived/{scan\|cutout\|thumbnail}?version=&download=` | viewer | tệp ảnh; không làm được: 422 kèm lý do; máy Mac tắt: 502 |
+| `GET /drive/files/{id}/derived/{scan\|cutout\|thumbnail\|preview}?version=&download=` | viewer | tệp ảnh (`preview` chỉ cho HEIC); không làm được: 422 kèm lý do; máy Mac tắt: 502 |
 
 ### Ảnh giống và ảnh trùng
 
 - Tối đa 20 ảnh, gần nhất trước, không gồm chính nó. Kết quả được lọc theo quyền, thùng rác, tenant và thư mục đã tắt tìm kiếm ngay lúc hỏi; không có số đếm hay dấu hiệu nào về tệp ẩn. Chỉ phiên bản hiện tại của mỗi tệp.
 - Điểm là cosine giữa hai dấu ảnh (768 số, lưu ở collection Qdrant riêng `<collection>_photos`). Từ 0,85 thì được liệt kê là “Tương tự”, từ 0,99 có thể được gắn “Có thể trùng” (xem [điều kiện về chữ](#khi-nào-là-có-thể-trùng)). Trong nhóm trùng, ảnh không bị mờ và có điểm `aesthetics` cao nhất được đánh dấu. Đây chỉ là gợi ý: không gì bị xóa hay gộp.
 - Ảnh có cạnh dài hơn 360 px được thu về 360 px trước khi lấy dấu; gửi nguyên cỡ thì bản đổi cỡ của một ảnh có thể thấp điểm hơn ảnh khác hẳn. Ảnh nhỏ hơn giữ nguyên cỡ: đã đo, phóng to lên 360 px không khớp tốt hơn. Vì vậy bản thu rất nhỏ khớp kém (cạnh 240 px: 0,78–0,92; 120 px: 0,63–0,86) và có thể không được liệt kê.
-- **HEIC không được so sánh**: ở đây không giải mã được HEIC để đưa về cùng cỡ, nên không lấy dấu ảnh. Job vẫn chạy để có gợi ý chất lượng; giao diện ghi “Chưa so sánh được ảnh HEIC”.
+- HEIC được lấy dấu ở cùng cỡ như ảnh khác, nên so được với bản JPEG của cùng bức ảnh. Ảnh HEIC đã xử lý trước đây chưa có dấu: bấm “Tìm ảnh giống” trên ảnh đó hoặc xử lý lại tệp.
 - Ngưỡng đo trên ảnh tổng hợp (24 ảnh gốc), chưa phải ảnh thật:
 
 | So với ảnh gốc | Thấp nhất | Ghi chú |
@@ -383,7 +385,7 @@ Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn ch
 
 ### Bản tạo thêm
 
-- Làm khi được yêu cầu: `scan` (`document-scan`), `cutout` (`foreground`, PNG trong suốt), `thumbnail` (hình vuông tối đa 320 px quanh chủ thể theo `saliency`; không làm được cho HEIC). Ảnh lớn hơn `MAX_INDEX_BYTES` không được xử lý.
+- Làm khi được yêu cầu: `scan` (`document-scan`), `cutout` (`foreground`, PNG trong suốt), `thumbnail` (hình vuông tối đa 320 px quanh chủ thể theo `saliency`), và `preview` (JPEG của ảnh HEIC để trình duyệt hiển thị, không gọi API). Ảnh lớn hơn `MAX_INDEX_BYTES` không được xử lý.
 - Cache ở `DATA_DIR/drive/derived`, theo hash nội dung của phiên bản và loại, giới hạn `PHOTO_CACHE_MAX_BYTES`; tệp tạm bỏ lại quá 5 phút được dọn. Trình duyệt không được lưu (`Cache-Control: private, no-store`). Nhiều request cùng lúc cho một bản chỉ gọi API một lần. Câu trả lời “không có chủ thể” hoặc “không thấy trang giấy” cũng được nhớ.
 - Ảnh gốc không bao giờ bị sửa hay thay. Bản tạo thêm theo đúng quyền của tệp gốc, gửi kèm `nosniff`.
 

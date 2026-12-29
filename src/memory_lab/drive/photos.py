@@ -60,6 +60,7 @@ SKIPPED_STATUS = (404, 415, 422, 501)  # the server cannot say this about this i
 REFUSALS = {"no_foreground": "Ảnh không có chủ thể rõ ràng", "no_document": "Không tìm thấy trang giấy trong ảnh"}
 THUMBNAIL_EDGE = 320
 OPERATIONS = ("scan", "cutout", "thumbnail")
+PREVIEW = "preview"  # HEIC only: the picture as a browser can show it
 _EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png"}
 
 
@@ -69,11 +70,6 @@ class Refused(Exception):
 
 def is_photo(doc: Document) -> bool:
     return doc.mime_type in READABLE_IMAGES and file_kind(doc.filename, doc.mime_type) == "image"
-
-
-def comparable(doc: Document) -> bool:
-    """HEIC cannot be decoded here, so it cannot be brought to the size the other fingerprints were made at."""
-    return doc.mime_type != "image/heic"
 
 
 def record_key(identity: str, version: str) -> str:
@@ -162,7 +158,8 @@ def photo_job(services: TenantServices, queue: JobQueue, doc: Document, *, again
         job = last_job(services, queue, record)
         if job and shown_state(job)["status"] in ("queued", "running"):
             return job
-        if record.get("analyzed_at") and not again:
+        # A HEIC analysed before it could be decoded has no fingerprint yet, and gets one now.
+        if record.get("analyzed_at") and record.get("vector") and not again:
             return None
         job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
         store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})
@@ -200,8 +197,10 @@ def analyze_photo(services: TenantServices, identity: str, version: str) -> None
             if vector := changes.get("vector"):
                 _upsert(services.store, services.pipeline.index, services.tenant_id, identity, version, vector)
 
-    if comparable(doc):
-        vector = client.featureprint(*scaled(content, mime, FINGERPRINT_EDGE))
+    small = scaled(content, mime, FINGERPRINT_EDGE)
+    # Still HEIC when pillow-heif is missing: not brought to the size of the others, so not compared.
+    if small[1] != "image/heic":
+        vector = client.featureprint(*small)
         if len(vector) != VECTOR_SIZE or not all(map(math.isfinite, vector)) or not any(vector):
             raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ")
         _ensure_index(services)
@@ -441,6 +440,11 @@ def trim_cache(directory: Path, cache_max: int) -> None:
 
 
 def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str) -> tuple[bytes, str]:
+    if operation == PREVIEW:
+        made, mime = prepare_image(content, mime_type)  # the very picture swift-ml reads, so boxes fit
+        if mime != "image/jpeg":
+            raise Refused("Chưa xem trước được ảnh HEIC này")
+        return made, mime
     if operation == "scan":
         return client.document_scan(content, mime_type)
     if operation == "cutout":

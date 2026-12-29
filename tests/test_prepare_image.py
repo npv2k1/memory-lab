@@ -37,7 +37,8 @@ def test_the_content_decides_the_type_when_the_declared_one_is_wrong():
     assert prepare_image(content, "image/jpeg; charset=binary") == (content, "image/png")
 
 
-def test_heic_passes_unchanged():
+def test_heic_passes_unchanged_without_pillow_heif(monkeypatch):
+    monkeypatch.setattr(images, "can_decode_heic", lambda: False)
     assert prepare_image(HEIC, "image/heic") == (HEIC, "image/heic")
     assert prepare_image(HEIC, "IMAGE/HEIF") == (HEIC, "image/heic")
 
@@ -110,7 +111,8 @@ def test_16_bit_grayscale_keeps_its_brightness(monkeypatch):
     assert result.getpixel((0, 0)) == 0x40
 
 
-def test_large_heic_is_a_clear_error(monkeypatch):
+def test_large_heic_is_a_clear_error_without_pillow_heif(monkeypatch):
+    monkeypatch.setattr(images, "can_decode_heic", lambda: False)
     monkeypatch.setattr(images, "MAX_BYTES", len(HEIC) - 1)
     with pytest.raises(ValueError, match="HEIC"):
         prepare_image(HEIC, "image/heic")

@@ -15,7 +15,7 @@ from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantServices
 
 OFF = "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL"
-NAMES = {"scan": "ban-quet", "cutout": "tach-nen", "thumbnail": "thu-nho"}
+NAMES = {"scan": "ban-quet", "cutout": "tach-nen", "thumbnail": "thu-nho", "preview": "xem-truoc"}
 
 
 def _file(svc: TenantServices, identity: str, version: str | None) -> Document:
@@ -44,7 +44,6 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         return {
             "available": svc.pipeline.reads_images,
             "applicable": photos.is_photo(doc),
-            "comparable": photos.comparable(doc),
             "analyzed": bool(record and record.get("analyzed_at")),
             "hints": photos.hints(record),
             "job": shown_job(svc, shown_state(job)) if job else None,
@@ -77,7 +76,8 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
     ):
         _ctx, svc = resolve(request, "viewer")
         doc = _file(svc, identity, version)
-        if operation not in photos.OPERATIONS:
+        preview = operation == photos.PREVIEW and doc.mime_type == "image/heic"
+        if operation not in photos.OPERATIONS and not preview:
             raise HTTPException(404, "Không có bản tạo thêm này")
         _usable(svc, doc)
         try:

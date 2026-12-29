@@ -17,7 +17,7 @@ export function mountViewer(host: Host, preview: Preview, settings: Promise<Driv
     case 'text':
       return textViewer(host, preview);
     case 'image':
-      return imageViewer(host);
+      return imageViewer(host, preview.converted);
     case 'video':
     case 'audio':
       return mediaViewer(host, preview.type, settings);
