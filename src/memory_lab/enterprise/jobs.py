@@ -9,6 +9,7 @@ from memory_lab.core.models import Document, PipelineConfig
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
+from memory_lab.drive.faces import JOB_TYPE as FACES_JOB, group_faces
 from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, automatic, insight_job
 from memory_lab.drive.photos import JOB_TYPE as PHOTO_JOB, analyze_photo, is_photo, photo_job
 from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
@@ -158,6 +159,13 @@ class JobQueue:
                 except Exception:
                     logger.warning("reanalyze_not_queued", extra={"job_id": job_id}, exc_info=True)
                 return done
+            if job["job_type"] == FACES_JOB:
+                payload = job["payload"]
+                done = group_faces(tenant_services, payload["bank_id"], payload["run"])
+                return self.store.update_job(
+                    job_id, status="completed" if done else "cancelled", progress=100,
+                    result={"bank_id": payload["bank_id"]}, worker_id=wid,
+                ) or job
             if job["job_type"] == PHOTO_JOB:
                 payload = job["payload"]
                 analyze_photo(tenant_services, payload["document_id"], payload["version"])

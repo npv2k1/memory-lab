@@ -36,6 +36,7 @@ from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
 from memory_lab.drive.expense import record_key as expense_key
+from memory_lab.drive.faces import forget as forget_faces
 from memory_lab.drive.insights import record_key
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.translate import (
@@ -890,6 +891,7 @@ class DocumentPipeline:
                 except FileNotFoundError:  # directory without metadata
                     continue
         drop_photo_vectors(self.store, self.index, self.tenant_id, documents)  # first: if it fails, nothing changed
+        forget_faces(self.store, documents)  # face data goes before anything else of these files
         namespaces = self._namespaces(list(doomed), runs)
         whole: list[str] = []
         partial: dict[str, list[str]] = {}

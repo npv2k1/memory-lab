@@ -1,0 +1,14 @@
+/* "Nhóm khuôn mặt" of a space. */
+.ml-faces { display: flex; flex-direction: column; gap: 12px; }
+.ml-faces__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ml-faces__consent { display: flex; flex-direction: column; gap: 8px; }
+.ml-faces__consent ul { margin: 0; padding-left: 20px; }
+.ml-faces__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; align-items: start; }
+.ml-faces__grid li { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ml-faces__photo { position: relative; display: block; min-height: 72px; background: var(--systemQuinary, rgba(127, 127, 127, 0.15)); border-radius: 8px; overflow: hidden; }
+.ml-faces__photo img { display: block; width: 100%; height: auto; }
+/* The boxes are shares of the picture, so they only show once it is there. */
+.ml-faces__photo i { position: absolute; display: none; border: 2px solid var(--keyColor, #0a84ff); border-radius: 4px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8); }
+.ml-faces__photo.is-loaded { min-height: 0; }
+.ml-faces__photo.is-loaded i { display: block; }
+.ml-faces__name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

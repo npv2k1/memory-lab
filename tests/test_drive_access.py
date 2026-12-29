@@ -154,6 +154,7 @@ def request_for(method, path):
         ("PATCH", "/drive/files/{identity}"): {"json": {"tags": ["x"]}},
         ("PATCH", "/drive/folders/{folder_id}"): {"json": {"name": "renamed"}},
         ("PATCH", "/drive/spaces/{bank_id}"): {"json": {"index_enabled": False}},
+        ("PUT", "/drive/spaces/{bank_id}/faces"): {"json": {"enabled": False}},
         ("POST", "/runs/{run_id}/invalidate"): {"json": {"stages": ["index"]}},
         ("POST", "/drive/files/{identity}/expense"): {"json": {
             "version": "v", "amount": 1, "date": "2026-03-15", "account_id": "1", "category_id": "2",
@@ -190,7 +191,7 @@ def test_every_item_route_answers_hidden_like_unknown(app, world):
     ok(app.put(f"/drive/files/{upload_id(app, bank)}/access", json={"access": NOBODY}, headers=app.owner))
     hidden = {
         "identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank, "operation": "cutout",
+        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank, "operation": "cutout", "group_id": "g",
     }
     unknown = {**hidden, "identity": "0" * 64, "version": "1" * 64, "folder_id": "2" * 32, "run_id": "3" * 64,
                "bank_id": "neverused"}
@@ -393,7 +394,7 @@ def test_something_shared_inside_a_hidden_folder_shows_without_the_folder(app, w
 def test_read_only_reads_everything_and_changes_nothing(app, world):
     share(app, app.owner, "folders", world.folder["id"], READ_ONLY)
     ids = {"identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default", "operation": "cutout"}
+           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default", "operation": "cutout", "group_id": "g"}
     share(app, ADMIN, "spaces", "default", READ_ONLY)
     changed = 0
     for method, path in item_routes(app):

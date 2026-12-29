@@ -64,6 +64,7 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
 | `GET`, `POST /drive/files/{id}/insights` | viewer, editor | Phân tích tài liệu, xem [bên dưới](#phân-tích-tài-liệu-swift-ml) |
 | `/drive/files/{id}/photo`, `/similar`, `/derived/{op}` | viewer, editor | Ảnh: gợi ý chất lượng, ảnh giống, bản tạo thêm; xem [Kho ảnh](#kho-ảnh-swift-ml) |
+| `/drive/spaces/{bank_id}/faces` | viewer, admin | Nhóm ảnh theo khuôn mặt, mặc định tắt; xem [bên dưới](#nhóm-khuôn-mặt-swift-ml) |
 | `GET /drive/members` | viewer | `Person[]` có `role` |
 | `GET /drive/{files\|folders\|spaces}/{id}/access` | viewer | `Sharing` |
 | `PUT /drive/{files\|folders\|spaces}/{id}/access` | editor | body `{access: AccessPolicy \| null}` → `Sharing` |
@@ -399,3 +400,42 @@ Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn ch
 - Vào thùng rác thì ảnh biến khỏi kết quả; xóa hẳn thì xóa cả dấu ảnh, bản ghi và bản tạo thêm. Dấu ảnh được xóa trước tiên: Qdrant không xóa được thì lần xóa hẳn đó báo lỗi và chưa có gì thay đổi, chỉ cần xóa lại. “Dọn thùng rác” không báo lỗi theo từng tệp: cả lần gọi báo lỗi, các tệp chưa xóa vẫn ở thùng rác.
 - Dấu ảnh cũng được lưu trong `DATA_DIR/drive/photos`, nên mất Qdrant không phải gọi lại API: collection thiếu, hoặc lần điền trước dừng giữa chừng, được điền lại ở lần dùng tiếp theo; hoặc chạy `memory-lab rebuild-photos`.
 - Với S3, `reindex-catalog` **không** khôi phục được dấu ảnh (chúng chỉ nằm trong `DATA_DIR`): sau đó phải bấm lại trên từng ảnh.
+
+## Nhóm khuôn mặt (swift-ml)
+
+Gom các ảnh trong một không gian có vẻ cùng một người (UC15). Khuôn mặt là dữ liệu sinh trắc học nên **mặc định tắt**; khi tắt, không endpoint khuôn mặt nào của swift-ml được gọi.
+
+### Bật, chạy, tắt
+
+- Chỉ quản trị viên bật được, cho từng không gian, ở Cài đặt → Không gian → "Khuôn mặt…", sau khi xác nhận: cái gì được lưu, xử lý ở đâu (máy Mac của bạn), và người trong ảnh có thể cần đồng ý.
+- Bật xong chưa có gì chạy. "Nhóm ảnh" tạo một job nền `faces`, huỷ được. Ảnh thêm sau chỉ vào nhóm khi nhóm lại.
+- Lỗi hoặc huỷ giữ nguyên nhóm cũ và không đổi trạng thái tệp nào. Huỷ khi yêu cầu đã gửi đi thì kết quả bị bỏ.
+- Tắt, hoặc xoá không gian (`DELETE /memory/banks/{id}`), xoá ngay toàn bộ dữ liệu khuôn mặt của không gian; job đang chạy không ghi lại được.
+
+### Lưu gì
+
+Một tệp cho mỗi không gian, `DATA_DIR/drive/faces/{bank}.json`: với mỗi khuôn mặt trong nhóm là tệp, phiên bản, khung bao và mã nhóm; khung đã bấm "Không phải người này"; và danh sách tệp bị bỏ ra ở lần chạy gần nhất. Không có vector, ảnh cắt, tên, tuổi, giới tính hay cảm xúc; không vào Qdrant, tìm kiếm, MCP, bản phân tích hay nhật ký. Vector trong câu trả lời bị bỏ ngay. Nhóm dưới hai ảnh không được lưu.
+
+Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2048 điểm và không còn EXIF, đánh số thay cho mã tệp. **HEIC được gửi nguyên tệp, kể cả EXIF.**
+
+### Giới hạn mỗi lần nhóm
+
+- Không có vector khuôn mặt thì không nối được nhóm giữa hai lần gửi, nên một lần nhóm là đúng một yêu cầu `/v1/media/faces/cluster`: **tối đa 50 ảnh, mới nhất trước**, tổng không quá 100 MB. Hợp đồng API không nêu giới hạn; 50 là số đo được (51 ảnh bị từ chối).
+- Ảnh bị bỏ ra được liệt kê kèm lý do cho quản trị viên. Không gian nhiều hơn 50 ảnh thì ảnh cũ không được nhóm.
+- Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. HEIC chỉ dùng được nếu swift-ml đọc được nguyên tệp; máy chủ bỏ qua ảnh nó không đọc được mà không báo.
+
+### Ai thấy gì
+
+- Không xét và không hiện: tệp trong thùng rác, tệp đã đóng với mọi người ở chính tệp hay thư mục (kể cả với chủ tệp và quản trị viên), và tệp ở nơi đã tắt lập chỉ mục.
+- Mỗi người chỉ thấy tệp mình được xem; nhóm còn dưới hai tệp thì không hiện, và không có số đếm tệp bị ẩn. Nhóm không có tên ("Nhóm 1") và có thể sai.
+- Người sửa được tệp bấm "Không phải người này" để đưa ảnh ra khỏi nhóm; khuôn mặt đó không được xếp nhóm ở các lần sau (đến khi tắt tính năng).
+- Xoá hẳn tệp xoá dữ liệu khuôn mặt của nó trước mọi thứ khác; tệp sang không gian khác mất dữ liệu khuôn mặt ở không gian cũ.
+
+### API
+
+| Lời gọi | Vai trò | Kết quả |
+|---|---|---|
+| `GET /drive/spaces/{bank_id}/faces` | viewer | `{enabled, available, can_manage, groups?: [{id, name, files: [{id, version, filename, boxes, can_remove}]}]}`; quản trị viên thêm `job`, `last_run` |
+| `PUT /drive/spaces/{bank_id}/faces` | admin | body `{enabled, confirmed}`; bật mà `confirmed` không phải `true`: 422; chưa cấu hình swift-ml: 409 |
+| `POST`, `DELETE /drive/spaces/{bank_id}/faces/run` | admin | bắt đầu (202 job; đang tắt: 409) hoặc huỷ |
+| `DELETE /drive/spaces/{bank_id}/faces/groups/{group}/files/{id}` | editor, sửa được tệp | "Không phải người này" |

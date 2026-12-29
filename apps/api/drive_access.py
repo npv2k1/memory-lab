@@ -87,6 +87,8 @@ def shown_job(svc: TenantServices, job: dict[str, Any]) -> dict[str, Any] | None
     caller = access.current(svc.store)
     if caller.full:
         return job
+    if job.get("job_type") == "faces":  # who is grouped and when is for administrators
+        return None
     payload = job.get("payload") or {}
     if document_id := payload.get("document_id"):
         if not caller.can_view(document_id):
