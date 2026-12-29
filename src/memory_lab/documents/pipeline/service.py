@@ -36,6 +36,7 @@ from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
 from memory_lab.drive.insights import record_key
+from memory_lab.drive.photos import drop_vectors as drop_photo_vectors
 from memory_lab.drive.photos import forget as forget_photos
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
@@ -800,11 +801,18 @@ class DocumentPipeline:
 
         Metadata goes last: after an error the same versions are still there to be deleted again.
         """
+        documents: list[Document] = []
+        for identity, versions in doomed.items():
+            for version in versions:
+                try:
+                    documents.append(self.store.document(identity, version))
+                except FileNotFoundError:  # directory without metadata
+                    continue
+        drop_photo_vectors(self.store, self.index, self.tenant_id, documents)  # first: if it fails, nothing changed
         namespaces = self._namespaces(list(doomed), runs)
         whole: list[str] = []
         partial: dict[str, list[str]] = {}
         deleted_runs: list[str] = []
-        documents: list[Document] = []
         for identity, versions in doomed.items():
             root = self.store.path(f"documents/{identity}")
             everything = all(p.name in versions for p in root.iterdir() if p.is_dir())
@@ -812,11 +820,8 @@ class DocumentPipeline:
                 whole.append(identity)
             else:
                 partial[identity] = versions
-            for version in versions:
-                try:
-                    documents.append(self.store.document(identity, version))
-                except FileNotFoundError:  # directory without metadata
-                    shutil.rmtree(root / version, ignore_errors=True)
+            for version in set(versions) - {doc.version for doc in documents if doc.id == identity}:
+                shutil.rmtree(root / version, ignore_errors=True)  # directory without metadata
             for run_id, manifest in runs.get(identity, []):
                 run_dir = self.store.path(f"runs/{run_id}")
                 if not run_dir.exists() or not (everything or manifest.get("version") in versions):
@@ -841,7 +846,7 @@ class DocumentPipeline:
 
         for doc in documents:  # before the metadata, so a repeated purge still finds them
             self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
-        forget_photos(self.store, self.index, self.tenant_id, documents)
+        forget_photos(self.store, documents)
         self.store.delete_versions(documents)
         for identity in doomed:  # empty parent folders
             root = self.store.path(f"documents/{identity}")

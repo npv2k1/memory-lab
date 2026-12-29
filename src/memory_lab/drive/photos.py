@@ -48,6 +48,9 @@ MAX_SIMILAR = 20
 # Of the recognised text of two look-alikes, with the same numbers (docs/drive.md, "Kho ảnh").
 SAME_TEXT = 0.98
 MAX_COMPARED_CHARS = 20_000  # longer texts must be equal
+TEXT_BUDGET_S = 2.0  # for comparing texts in one request; what is left over is "Tương tự"
+MAX_WORD_PAIRS = 1_000_000  # bounds one comparison: a few words repeated thousands of times are not compared
+MAX_HUNK_CHARS = 200  # a longer run of differing words counts as different
 _RESTORING = "drive/photos.restoring"  # present while the collection is being filled
 _STALE_TEMPORARY_S = 300
 FIRST_CANDIDATES = 100  # more are fetched while hidden ones leave the list short
@@ -130,15 +133,16 @@ def _ensure_index(services: TenantServices) -> None:
             _restore(store, index, services.tenant_id)
 
 
-def forget(store: FileStore, index: Any, tenant_id: str, documents: list[Document]) -> None:
-    """Purge: the fingerprints, records and derived files of these versions.
-
-    Only versions with a fingerprint need Qdrant. When it cannot delete, the error reaches the caller
-    with the records still there, so that the purge can be repeated.
-    """
+def drop_vectors(store: FileStore, index: Any, tenant_id: str, documents: list[Document]) -> None:
+    """The first step of a purge: when Qdrant cannot delete, the error reaches the caller before anything
+    else is gone, and the purge can simply be repeated. Only versions with a fingerprint need Qdrant."""
     fingerprinted = [d for d in documents if (read_record(store, d.id, d.version) or {}).get("vector")]
     if fingerprinted and hasattr(index, "delete_points"):
         index.delete_points([_point_id(tenant_id, d.id, d.version) for d in fingerprinted], NAMESPACE)
+
+
+def forget(store: FileStore, documents: list[Document]) -> None:
+    """Purge: the records and derived files of these versions, after ``drop_vectors``."""
     for doc in documents:
         store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
         for path in store.path("drive/derived").glob(f"{doc.content_hash}-*"):
@@ -290,7 +294,8 @@ def _duplicates(
     if not close:
         return set()
     text = _recognised_text(services, view, doc)
-    return {other.id for other in close if _same_words(text, _recognised_text(services, view, other))}
+    deadline = time.monotonic() + TEXT_BUDGET_S
+    return {other.id for other in close if _same_words(text, _recognised_text(services, view, other), deadline)}
 
 
 def _recognised_text(services: TenantServices, view: View, doc: Document) -> str | None:
@@ -307,11 +312,11 @@ def _recognised_text(services: TenantServices, view: View, doc: Document) -> str
     )
 
 
-def _same_words(one: str | None, other: str | None) -> bool:
+def _same_words(one: str | None, other: str | None, deadline: float) -> bool:
     """Whether the text of two look-alikes allows calling them duplicates: a filled-in template looks the
     same whoever it is for. Without any text the fingerprints decide alone."""
-    if one is None or other is None:
-        return (one if other is None else other) == ""  # unknown: never against one that has text
+    if one is None or other is None:  # not read yet: nothing is known until both are
+        return False
     if not one or not other:
         return one == other
     if REDACTED in one or REDACTED in other:  # what was hidden may differ
@@ -321,9 +326,29 @@ def _same_words(one: str | None, other: str | None) -> bool:
         return False
     if words == other_words:
         return True
-    if max(len(words), len(other_words)) > MAX_COMPARED_CHARS:
+    shorter, longer = sorted((len(words), len(other_words)))
+    if longer > MAX_COMPARED_CHARS or 2 * shorter < SAME_TEXT * (shorter + longer) or time.monotonic() > deadline:
         return False
-    return SequenceMatcher(None, words, other_words, autojunk=False).ratio() >= SAME_TEXT
+    if SequenceMatcher(None, words, other_words, autojunk=False).quick_ratio() < SAME_TEXT:  # an upper bound
+        return False
+    return _likeness(words.split(), other_words.split()) >= SAME_TEXT
+
+
+def _likeness(one: list[str], other: list[str]) -> float:
+    """The share of characters two texts have in common, as ``SequenceMatcher`` counts it on the whole
+    strings, but found word by word: only the words that differ are compared character by character."""
+    counts = Counter(other)
+    if sum(counts[word] for word in one) > MAX_WORD_PAIRS:
+        return 0.0
+    same = 0
+    for tag, start, end, other_start, other_end in SequenceMatcher(None, one, other, autojunk=False).get_opcodes():
+        if tag == "equal":
+            same += sum(len(word) + 1 for word in one[start:end])
+        elif tag == "replace":
+            a, b = (f"{' '.join(part)} " for part in (one[start:end], other[other_start:other_end]))
+            if max(len(a), len(b)) <= MAX_HUNK_CHARS:
+                same += sum(m.size for m in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    return 2 * same / sum(len(word) + 1 for word in (*one, *other))
 
 
 def _reading(text: str) -> tuple[Counter, str]:

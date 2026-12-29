@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import random
 import struct
 import threading
 import time
@@ -595,9 +596,9 @@ def test_a_text_that_is_not_available_is_not_called_the_same(app):
     fingerprint_only(app, unread_too)
     work(app)
     assert duplicates(app, written) == {"khong-chu.png": False, "chua-doc.png": False, "chua-doc-2.png": False}
-    # A photo known to have no text keeps the vector rule; two unknown ones could be anything.
-    assert duplicates(app, unread) == {"co-chu.png": False, "khong-chu.png": True, "chua-doc-2.png": False}
-    assert duplicates(app, blank) == {"co-chu.png": False, "chua-doc.png": True, "chua-doc-2.png": True}
+    # Until both are read it is only "Tương tự", also next to a photo known to have no text.
+    assert duplicates(app, unread) == {"co-chu.png": False, "khong-chu.png": False, "chua-doc-2.png": False}
+    assert duplicates(app, blank) == {"co-chu.png": False, "chua-doc.png": False, "chua-doc-2.png": False}
 
 
 def test_a_file_being_processed_is_not_called_the_same(app):
@@ -630,6 +631,54 @@ def test_a_hidden_duplicate_adds_neither_best_nor_hints(app):
     found = similar(app, docs[0], app.other)
     assert names(found) == ["thay.png"] and found["best"]
     assert [(item["best"], item["hints"]) for item in found["items"]] == [(False, [])]
+
+
+def long_text(seed=0, chars=19_500):
+    """Lines of made-up words, close to the longest text that is compared."""
+    draw = random.Random(seed)
+    letters = "abcdeghiklmnopqrstuvxy"
+    words = ["".join(draw.choices(letters, k=draw.randint(2, 7))) for _ in range(600)]
+    lines, size = [], 0
+    while size < chars:
+        lines.append(" ".join(draw.choices(words, k=12)))
+        size += len(lines[-1]) + 1
+    return lines
+
+
+def misread(lines, every):
+    """The text as OCR might read a copy: one letter wrong in every ``every``-th line."""
+    return [("z" + line[1:]) if i % every == 0 else line for i, line in enumerate(lines)]
+
+
+def test_long_texts_are_compared_in_time(app):
+    lines = long_text()
+    original = invoice(app, "goc.png", (640, 480), lines)
+    for i, width in enumerate((320, 400, 480)):
+        invoice(app, f"sao-{i}.png", (width, width * 3 // 4), misread(lines, i + 3))
+    invoice(app, "khac.png", (560, 420), long_text(1))
+    work(app)
+    started = time.monotonic()
+    found = duplicates(app, original)
+    assert time.monotonic() - started < 15  # generous; it was more than 10 s for one pair
+    assert found == {"sao-0.png": True, "sao-1.png": True, "sao-2.png": True, "khac.png": False}
+
+
+def test_texts_of_a_few_repeated_words_do_not_hold_up_a_request():
+    one = " ".join("ab" for _ in range(6_600))
+    other = " ".join("ab" if i % 90 else "cd" for i in range(6_600))
+    started = time.monotonic()
+    assert not photos._same_words(one, other, time.monotonic() + 60)
+    assert time.monotonic() - started < 5
+
+
+def test_what_the_time_of_a_request_does_not_cover_is_only_similar(app, monkeypatch):
+    original = invoice(app, "goc.png", (640, 480), INVOICE)
+    invoice(app, "nho.png", (320, 240), INVOICE)
+    invoice(app, "sai-chinh-ta.png", (480, 360), replaced("BAN HANG", "BAN HANC"))
+    work(app)
+    assert duplicates(app, original) == {"nho.png": True, "sai-chinh-ta.png": True}
+    monkeypatch.setattr(photos, "TEXT_BUDGET_S", -1.0)
+    assert duplicates(app, original) == {"nho.png": True, "sai-chinh-ta.png": False}  # equal text costs nothing
 
 
 # --- HEIC is not compared ---
@@ -690,6 +739,30 @@ def test_a_purge_that_cannot_delete_the_vector_can_be_retried(app, monkeypatch):
     monkeypatch.setattr(app.pipeline.index, "delete_points", delete)
     app.pipeline.delete_document(doc["id"])
     assert points(app) == []
+
+
+@pytest.mark.parametrize("how", ["one file", "empty the trash"])
+def test_a_purge_that_cannot_delete_the_vector_changes_nothing(app, tmp_path, monkeypatch, how):
+    doc = add(app, "a.png", png(1))
+    work(app)
+    if how == "empty the trash":
+        assert app.pipeline.trash_files([doc["id"]]) == [doc["id"]]
+
+    def files():
+        return {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file() and "logs" not in p.parts}
+
+    def index_points():
+        client = app.pipeline.index.client
+        return {c.name: client.count(c.name).count for c in client.get_collections().collections}
+
+    def down(*_args):
+        raise OSError("qdrant is down")
+
+    before = files(), index_points()
+    monkeypatch.setattr(app.pipeline.index, "delete_points", down)
+    with pytest.raises(OSError):
+        app.pipeline.delete_document(doc["id"]) if how == "one file" else app.pipeline.purge_trashed([doc["id"]])
+    assert (files(), index_points()) == before
 
 
 def test_a_purge_without_a_fingerprint_does_not_need_qdrant(app, monkeypatch):
