@@ -148,15 +148,30 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 | `MAX_INDEX_BYTES` | 50 MB | Tệp lớn hơn chỉ lưu trữ |
 | `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY` | trống | API chép lời kiểu OpenAI (`POST /audio/transcriptions`); trống cả cái này lẫn `SWIFT_ML_BASE_URL` thì nút “Chép lời” tắt |
 | `SWIFT_ML_BASE_URL` | trống | Địa chỉ dịch vụ swift-ml (Apple Vision) chạy trên máy Mac; trống thì tắt |
-| `SWIFT_ML_TIMEOUT_S` | `60` | Thời gian chờ mỗi request, tính bằng giây |
+| `SWIFT_ML_TIMEOUT_S` | `60` | Thời gian chờ mỗi request, tính bằng giây; kết nối chờ tối đa 5 giây |
 | `SWIFT_ML_LANGUAGES` | `vi-VT,en-US` | Ngôn ngữ nhận dạng chữ; đổi thì lần xử lý sau tạo run mới |
-| `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
+| `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16). Nên để ít nhất 2: để 1 thì một lần chép lời, phân tích video hay nhóm khuôn mặt giữ lượt duy nhất tới khi xong, mọi cuộc gọi khác phải chờ (xem trước bỏ cuộc sau 1 giây) |
 | `SWIFT_ML_INSIGHTS` | `true` | Tự phân tích tệp sau khi lập chỉ mục; chỉ có tác dụng khi đã đặt `SWIFT_ML_BASE_URL` |
 | `PHOTO_CACHE_MAX_BYTES` | 512 MB | Dung lượng tối đa của bản tạo thêm từ ảnh, mỗi tenant; vượt thì bỏ bản lâu không dùng nhất |
 | `SWIFT_ML_MEDIA_TIMEOUT_S` | `600` | Thời gian chờ của chép lời, phân tích video và nhóm khuôn mặt (tạo giọng đọc dùng `SWIFT_ML_TIMEOUT_S`). Ba việc này chiếm nhiều nhất `SWIFT_ML_MAX_PARALLEL` − 1 lượt gọi cùng lúc |
 | `SWIFT_ML_SPEECH_LOCALE` | trống | Ngôn ngữ (ví dụ `en-US`) được chọn sẵn để chép lời bằng swift-ml; request không nêu ngôn ngữ chỉ dùng nó khi không có `TRANSCRIBE_*` |
 | `SWIFT_ML_VIDEO` | `true` | Tự đọc khung hình của video mới tải lên |
 | `SPEECH_CACHE_MAX_BYTES` | 200 MB | Dung lượng tối đa của giọng đọc đã tạo, mỗi tenant |
+
+## Khi máy Mac không trả lời
+
+- Kết nối tới swift-ml chờ tối đa 5 giây, kể cả gửi âm thanh và video.
+- Những cuộc gọi chỉ vì một trang đang mở (thông tin “Nghe”, danh sách ngôn ngữ chép lời, giọng đọc) chờ tối đa 5 giây, chờ lượt tối đa 1 giây, và sau một lần không kết nối được thì trong 45 giây báo lỗi ngay mà không gọi. Việc người dùng bấm (chép lời, nghe một đoạn) và job nền vẫn gọi thật; gọi được một lần là hết chặn. Mỗi tiến trình tự nhớ trạng thái này.
+- Hộp “Chép lời” khi đó vẫn mời dịch vụ `TRANSCRIBE_*` và nói rằng không liên lạc được máy Mac.
+
+## Quay lại phiên bản cũ
+
+Trước khi chạy lại bản Memory Lab chưa có các tính năng swift-ml:
+
+1. Tắt “Nhóm khuôn mặt” ở mọi không gian. Bản cũ không biết dữ liệu khuôn mặt nên xóa hẳn tệp không xóa được nó.
+2. Ngừng tải lên và bấm chạy, để hàng đợi cạn. Bản cũ không chạy được job `analyze`, `translate`, `photo`, `video`, `faces` (báo lỗi), và job chép lời đã chọn ngôn ngữ của swift-ml sẽ bị nó gửi tới `TRANSCRIBE_*`.
+3. Còn lại trong dữ liệu và bản cũ không xóa khi xóa hẳn tệp: `DATA_DIR/drive/{insights,expenses,translations,videos,speech,speech-voices,derived,photos}`, vector ảnh trong Qdrant, và các đoạn chữ đã đọc từ ảnh, video trong chỉ mục (tới khi xử lý lại). Đừng xóa `drive/expenses` nếu còn định nâng cấp lại: đó là ghi nhớ để không ghi một hóa đơn hai lần.
+4. Bản dịch và bản chép lời thành tệp thường: không còn theo quyền, thư mục và thùng rác của tệp gốc. Đổi quyền tệp gốc thì nhớ đổi cả chúng.
 
 ## Ảnh, bản scan và mã QR (swift-ml)
 
@@ -203,7 +218,8 @@ Mỗi phiên bản tệp đã xử lý có thể được phân tích một lầ
 ### Khi nào chạy
 
 - Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt, và chỉ cho tài liệu, bảng tính, ảnh do người dùng tải lên. Trang web, mã nguồn và tệp do hệ thống tạo (bản chép lời, nhận theo nhãn “chép lời”; bản dịch, nhận theo bản ghi dịch) không tự chạy; vẫn phân tích tay được mọi tệp đã lập chỉ mục. Phân tích thất bại thì lần xử lý sau xếp lại.
-- Xử lý lại ra cùng run id thì không chạy lại. Ra run id khác (đổi trình đọc hay tham số) thì bản phân tích thành cũ: tệp được tự phân tích sẽ chạy lại (kể cả khi lần xử lý đó xảy ra trong lúc đang phân tích), tệp khác hiện “Kết quả cũ” (`outdated: true`).
+- Job phân tích tự xếp không ai chờ, nên chạy sau mọi job người dùng đang chờ (lập chỉ mục, chép lời, dịch, nút “Phân tích”), và trước job ảnh, video. Bấm “Phân tích” cho tệp đang có job tự xếp còn chờ thì job đó được đưa lên trước.
+- Xử lý lại ra cùng run id thì không chạy lại. Ra run id khác (đổi trình đọc hay tham số) thì bản phân tích thành cũ: tệp được tự phân tích sẽ chạy lại (kể cả khi lần xử lý đó xảy ra trong lúc đang phân tích), tệp khác hiện “Kết quả cũ” (`outdated: true`). Bản phân tích đã xong của lần xử lý cũ được giữ (đánh dấu cũ) cho tới khi bản mới xong; phân tích lại thất bại thì nó vẫn còn. Bản cũ không dùng để ghi vào sổ chi tiêu.
 - `POST /drive/files/{id}/insights` (nút “Phân tích”, “Thử lại”, “Phân tích lại”) luôn chạy lại, trừ khi đang có job cho phiên bản đó. Tệp chưa từng xử lý: 409.
 - Tệp cũ không tự được phân tích.
 
@@ -211,7 +227,7 @@ Mỗi phiên bản tệp đã xử lý có thể được phân tích một lầ
 
 | Lời gọi | Vai trò | Kết quả |
 |---|---|---|
-| `GET /drive/files/{id}/insights?version=` | viewer | `{available: bool, insights: Insights \| null, job: Job \| null, outdated: bool}`. Job `running` quá 1 giờ (worker đã chết) được trả về là `failed` kèm lý do, để thử lại |
+| `GET /drive/files/{id}/insights?version=` | viewer | `{available: bool, insights: Insights \| null, job: Job \| null, outdated: bool}`. Job `running` quá 1 giờ, hoặc quá hai lần `SWIFT_ML_MEDIA_TIMEOUT_S` nếu lâu hơn (worker đã chết), được trả về là `failed` kèm lý do, để thử lại |
 | `POST /drive/files/{id}/insights` | editor | 202 job; phải sửa được tệp. Chưa cấu hình hoặc tệp chưa xử lý: 409 |
 | `GET /drive?...&date_from=&date_to=&amount_min=&amount_max=` | viewer | `Listing` chỉ còn các tệp có ngày trong khoảng và có số tiền (đồng) trong khoảng. Ngày dạng `YYYY-MM-DD` |
 
@@ -318,7 +334,7 @@ Cả bản cài đặt chỉ có một sổ, nên chỉ tenant mặc định đ�
 - Máy chủ không tự gửi một phiên bản tệp hai lần: bản ghi `drive/expenses/{id}-{version}.json` được viết trước khi gọi và hoàn tất sau đó, nên bấm hai lần, hai tab, hai tiến trình hay khởi động lại không gửi lại. Đây không phải bảo đảm “nhiều nhất một giao dịch trong sổ”: khi người dùng chọn “Gửi lại” mà lần trước thật ra đã ghi, sổ có thể có hai giao dịch.
 - Gửi rồi mà không biết kết quả (quá giờ, đứt kết nối, tiến trình chết, lỗi 5xx): trạng thái “Chưa rõ đã ghi hay chưa”, không tự gửi lại. Người dùng mở sổ kiểm tra rồi chọn “Đã ghi” hoặc “Gửi lại”. Đã một lần không rõ kết quả thì mọi lần gửi sau không thành công (kể cả bị sổ từ chối) vẫn để trạng thái chưa rõ; chỉ một lần thành công hoặc nút “Đã ghi” mới kết thúc. Mỗi phiên bản gửi cùng một `clientSessionId`, nhưng ezBookkeeping chỉ nhớ nó trong bộ nhớ, mặc định 5 phút, nên “Gửi lại” sau đó có thể ghi trùng.
 - Phiên bản mới của tệp đã ghi: phải xác nhận vẫn muốn ghi thêm. 
-- Trước khi ghi, máy chủ cảnh báo khi một tệp khác người gọi được xem đã có giao dịch (hoặc chưa rõ) cùng số tiền, ngày và cùng người bán (hoặc một bên không ghi người bán); ghi tiếp cần `acknowledge_similar`. Tệp người gọi không được xem không được nhắc tới, và giao dịch nhập tay trong sổ hay tệp đã xoá hẳn thì không phát hiện được.
+- Trước khi ghi, máy chủ cảnh báo khi một tệp khác người gọi được xem đã có giao dịch (hoặc chưa rõ) cùng số tiền, ngày và cùng người bán (hoặc một bên không ghi người bán), hoặc tệp đó đang có cùng nội dung với tệp này; ghi tiếp cần `acknowledge_similar`. Tệp người gọi không được xem không được nhắc tới, và giao dịch nhập tay trong sổ hay tệp đã xoá hẳn thì không phát hiện được.
 - Xoá hẳn tệp hoặc phiên bản chỉ xoá bản ghi cục bộ, **không bao giờ xoá hay sửa giao dịch trong sổ**.
 
 ## Ngôn ngữ và bản dịch tiếng Việt
@@ -351,7 +367,7 @@ Bước phân tích ghi `language` (mã BCP-47, `null` khi quá ít chữ) vào 
 - Ảnh (PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF) được lập chỉ mục thì job nền `photo` lấy dấu ảnh (`featureprint`) và gợi ý chất lượng. Bật tính năng không tự xử lý ảnh đã có: ảnh cũ chỉ được xử lý khi bạn bấm “Tìm ảnh giống” trên ảnh đó (cần quyền sửa), hoặc khi chính bạn xử lý lại tệp.
 - Vì vậy “Tìm ảnh giống” chỉ so với những ảnh đã có dấu ảnh.
 - Job lỗi không đổi trạng thái tìm kiếm của tệp; bấm “Thử lại” để chạy lại. Máy Mac không trả lời thì job dừng ở lời gọi đầu tiên; gợi ý nào máy chủ không trả được (HTTP 404, 415, 422, 501) thì bỏ qua.
-- Job ảnh và video xếp sau mọi job khác (lập chỉ mục, phân tích) đang chờ trong cùng hàng đợi. Job đang chạy thì không bị ngắt.
+- Thứ tự trong cùng hàng đợi: job người dùng đang chờ, rồi job phân tích tự xếp, rồi job ảnh và video. Job đang chạy thì không bị ngắt.
 
 ### API
 
@@ -464,7 +480,7 @@ Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2
 - Không có vector khuôn mặt thì không nối được nhóm giữa hai lần gửi, nên một lần nhóm là đúng một yêu cầu `/v1/media/faces/cluster`: **tối đa 50 ảnh, mới nhất trước**, tổng không quá 100 MB. Hợp đồng API không nêu giới hạn; 50 là số đo được (51 ảnh bị từ chối).
 - Ảnh bị bỏ ra được liệt kê kèm lý do cho quản trị viên. Không gian nhiều hơn 50 ảnh thì ảnh cũ không được nhóm.
 - Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. Mỗi ảnh giữ tối đa 32 khuôn mặt, lớn nhất trước.
-- Một lần nhóm có thể giữ một worker tới 10 phút (`SWIFT_ML_MEDIA_TIMEOUT_S`). Yêu cầu nhóm dùng chung lượt với các cuộc gọi âm thanh và video: trong mỗi tiến trình, tổng cộng nhiều nhất `SWIFT_ML_MAX_PARALLEL` - 1 (ít nhất 1) cuộc gọi dài cùng lúc. Thời hạn coi job đã chết (một giờ) tính từ lúc job bắt đầu chạy, không tính thời gian chờ trong hàng đợi.
+- Một lần nhóm có thể giữ một worker tới 10 phút (`SWIFT_ML_MEDIA_TIMEOUT_S`). Yêu cầu nhóm dùng chung lượt với các cuộc gọi âm thanh và video: trong mỗi tiến trình, tổng cộng nhiều nhất `SWIFT_ML_MAX_PARALLEL` - 1 (ít nhất 1) cuộc gọi dài cùng lúc. Thời hạn coi job đã chết (một giờ, hoặc hai lần `SWIFT_ML_MEDIA_TIMEOUT_S` nếu lâu hơn) tính từ lúc job bắt đầu chạy, không tính thời gian chờ trong hàng đợi.
 - Khuôn mặt máy không xếp vào ai (không có `entityId`) thì không thuộc nhóm nào.
 - Câu trả lời có khuôn mặt nhưng không khuôn nào đọc được thì job báo lỗi và giữ nhóm cũ.
 
