@@ -34,24 +34,38 @@ RENDER_DPI = 200
 REDACTED = "[đã che]"
 
 _OTP = re.compile(r"otpauth(-migration)?://", re.IGNORECASE)
-# A field of a WIFI: code, or a separator. Only a value that starts with a quote may hold a bare ";".
-_WIFI_TOKEN = re.compile(r'[A-Za-z]:"(?:\\.|[^\\"])*"(?=;|$)|(?:\\.|[^\\;])+|;|\\', re.DOTALL)
+# A field of a WIFI: code, or a separator. Only a quoted password or key may hold a bare ";": allowing it in
+# other fields would let a quote in the network name swallow the password.
+_WIFI_TOKEN = re.compile(
+    r'\s*[PK]\s*:"(?:\\.|[^\\"])*"(?=;|$)|(?:\\.|[^\\;])+|;|\\', re.DOTALL | re.IGNORECASE
+)
+_WIFI_SECRET = re.compile(r"(\s*[PK]\s*:)(.*)", re.DOTALL | re.IGNORECASE)
+_WIFI_FIELD = re.compile(r"\s*(?:T|S|H|R|E|A|I|PH2)\s*:", re.IGNORECASE)
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s")
 
 Page = tuple[list[Block], dict[str, Any]]  # blocks and the artifact entry
 
 
 def redact_payload(payload: str) -> str:
-    """Hide one-time-password secrets and Wi-Fi passwords of a QR or barcode payload."""
-    text = payload.strip()
+    """Hide one-time-password secrets and Wi-Fi passwords of a QR or barcode payload.
+
+    It fails closed: after a password, whatever is not a known field is hidden too.
+    """
+    text = payload.strip().lstrip("\ufeff").strip()
     if otp := _OTP.match(text):
         return otp[0] + REDACTED
     if text[:5].upper() != "WIFI:":
         return payload
-    fields = (
-        token[:2] + REDACTED if token[:2].upper() == "P:" and len(token) > 2 else token
-        for token in _WIFI_TOKEN.findall(text[5:])
-    )
+    fields = []
+    hidden = False
+    for token in _WIFI_TOKEN.findall(text[5:]):
+        if token != ";":
+            if secret := _WIFI_SECRET.fullmatch(token):
+                hidden = True
+                token = secret[1] + (REDACTED if secret[2] else "")
+            elif hidden and not _WIFI_FIELD.match(token):
+                token = REDACTED
+        fields.append(token)
     return text[:5] + "".join(fields)
 
 
@@ -101,12 +115,13 @@ class AppleParser:
     def parse(self, path: Path) -> ParsedDocument:
         with path.open("rb") as handle:
             mime_type = sniff_mime(path.name, handle.read(8192))
-        if mime_type == "application/pdf":
+        # pdfium decides what a .pdf is, as in is_scanned_pdf: it accepts bytes before the header.
+        if mime_type == "application/pdf" or (path.suffix.lower() == ".pdf" and mime_type not in READABLE_IMAGES):
             pages = self._read_pdf(path)
         elif mime_type in READABLE_IMAGES:
             pages = [self._read_image(path.read_bytes(), mime_type, 1)]
         else:
-            raise ValueError("Trình đọc apple chỉ đọc ảnh và PDF")
+            raise ValueError("Trình đọc apple chỉ đọc ảnh và PDF: hãy chọn trình đọc “auto”")
         return ParsedDocument(
             blocks=[block for blocks, _ in pages for block in blocks],
             artifact={"parser": "apple", "pages": [record for _, record in pages]},
@@ -130,6 +145,8 @@ class AppleParser:
             try:
                 pages[number] = future.result()
             except SwiftMLError as exc:
+                if str(exc).startswith(f"Trang {number}:"):
+                    raise
                 raise SwiftMLError(f"Trang {number}: {exc}") from exc
             except ValueError as exc:
                 raise ValueError(f"Trang {number}: {exc}") from exc
@@ -192,14 +209,23 @@ class AppleParser:
     ) -> Page:
         content, mime_type = prepare_image(content, mime_type)  # once for both requests
         result = self.client.documents(content, mime_type)
+        barcodes = self.client.barcodes(content, mime_type)
+        try:
+            return self._build_page(result, barcodes, content, mime_type, number, size)
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise SwiftMLError(f"Trang {number}: swift-ml trả về annotations không đúng định dạng") from exc
+
+    def _build_page(
+        self, result: dict, barcodes: dict, content: bytes, mime_type: str, number: int,
+        size: tuple[int, int] | None,
+    ) -> Page:
         annotations = _annotations(result)
-        barcodes = _annotations(self.client.barcodes(content, mime_type))
         image = result.get("image") or {}
         width, height = size or (image.get("width"), image.get("height"))
 
         def block(text: str, kind: str, box: dict | None = None) -> Block:
             bbox = None
-            if box and width and height:
+            if _sized(box) and width and height:
                 bbox = {
                     "l": round(box["x"] * width, 2),
                     "t": round(box["y"] * height, 2),
@@ -211,7 +237,7 @@ class AppleParser:
 
         blocks, title = _layout(annotations, block)
         codes = []
-        for code in barcodes:
+        for code in _annotations(barcodes):
             if payload := redact_payload(code.get("text") or ""):
                 symbology = code.get("label") or "mã vạch"
                 codes.append({"symbology": symbology, "payload": payload})
@@ -251,13 +277,18 @@ def _text_page(text: str, number: int, size: tuple[int, int]) -> Page:
 def _annotations(result: dict) -> list[dict]:
     annotations = result.get("annotations")
     if not isinstance(annotations, list) or not all(isinstance(item, dict) for item in annotations):
-        raise SwiftMLError("swift-ml trả về phản hồi thiếu annotations")
+        raise TypeError("annotations")
     return annotations
+
+
+def _sized(box: dict | None) -> bool:
+    """The server gives a zero-size box to what it cannot place."""
+    return bool(box) and box["width"] > 0 and box["height"] > 0
 
 
 def _inside(box: dict | None, outer: dict) -> bool:
     """Whether the centre of ``box`` lies in ``outer``."""
-    if not box:
+    if not _sized(box):
         return False
     x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     return (
@@ -265,21 +296,59 @@ def _inside(box: dict | None, outer: dict) -> bool:
     )
 
 
+def _extent(container: dict, children: list[dict]) -> dict | None:
+    """Around the children that have a place. The server's own box of a table with an empty cell reaches
+    the top left corner of the page, so it counts only when no child has one."""
+    boxes = [box for child in children if _sized(box := child.get("box"))]
+    if not boxes:
+        return container.get("box") if _sized(container.get("box")) else None
+    left, top = min(box["x"] for box in boxes), min(box["y"] for box in boxes)
+    return {
+        "x": left,
+        "y": top,
+        "width": max(box["x"] + box["width"] for box in boxes) - left,
+        "height": max(box["y"] + box["height"] for box in boxes) - top,
+    }
+
+
+def _normalised(item: dict) -> str:
+    return " ".join((item.get("text") or "").split())
+
+
+def _take(text: str, held: list[str]) -> bool:
+    """Whether a cell or item still holds ``text`` as whole words; that occurrence is then used up.
+    A ``.`` or ``,`` between digits is part of the word, so 500 is not held by 1.500."""
+    pattern = re.compile(rf"(?<!\w)(?<!\d[.,](?=\d)){re.escape(text)}(?!\w)(?!(?<=\d)[.,]\d)")
+    for index, value in enumerate(held):
+        if found := pattern.search(value):
+            held[index] = f"{value[:found.start()]}\0{value[found.end():]}"
+            return True
+    return False
+
+
+def _holds_all(cells: list[str], items: list[str]) -> bool:
+    """Whether the cells hold every item, each occurrence counted once. ``cells`` is not used up."""
+    left = list(cells)
+    return all(_take(item, left) for item in items if item)
+
+
 def _markdown_table(cells: list[dict]) -> str:
-    """Cells placed by row and column; the positions a span covers stay empty."""
-    grid: dict[tuple[int, int], str] = {}
+    """Cells placed by row and column; the positions a span covers stay empty. Cells that share a
+    position, or have none, are all kept."""
+    grid: dict[tuple[int, int], list[str]] = {}
     rows = columns = 0
     for cell in cells:
         attributes = cell.get("attributes") or {}
-        row, column = int(attributes.get("row", 0)), int(attributes.get("column", 0))
-        rows = max(rows, row + int(attributes.get("rowSpan", 1)))
-        columns = max(columns, column + int(attributes.get("columnSpan", 1)))
+        row, column = (max(0, int(attributes.get(name, 0))) for name in ("row", "column"))
+        rows = max(rows, row + max(1, int(attributes.get("rowSpan", 1))))
+        columns = max(columns, column + max(1, int(attributes.get("columnSpan", 1))))
         text = (cell.get("text") or "").strip().replace("\\", "\\\\").replace("|", "\\|")
-        grid[row, column] = "<br>".join(text.splitlines())
+        grid.setdefault((row, column), []).extend(text.splitlines())
     if not any(grid.values()):
         return ""
     lines = [
-        "| " + " | ".join(grid.get((row, column), "") for column in range(columns)) + " |" for row in range(rows)
+        "| " + " | ".join("<br>".join(grid.get((row, column), [])) for column in range(columns)) + " |"
+        for row in range(rows)
     ]
     lines.insert(1, "|" + " --- |" * columns)
     return "\n".join(lines)
@@ -291,40 +360,56 @@ def _list_text(items: list[dict]) -> str:
 
 
 def _layout(annotations: list[dict], block: Callable[..., Block]) -> tuple[list[Block], str]:
-    """Blocks in reading order, and the title. Text returned twice (in a table or list, or the title
-    repeated as a paragraph) is kept once."""
+    """Blocks in reading order, and the title. A paragraph is left out only when a table or list under it,
+    or the title, already holds its text: a repeat is acceptable, a loss is not."""
     children: dict[str, list[dict]] = {}
     for item in annotations:
         if item.get("parentId"):
             children.setdefault(item["parentId"], []).append(item)
-    containers: list[tuple[dict, Block]] = []  # box, block
+    containers: list[tuple[dict | None, list[str], Block]] = []  # extent, texts it holds, block
+    tables: list[tuple[dict, list[str]]] = []  # extent, cell texts
     for kind, render in (("table", _markdown_table), ("list", _list_text)):
         for item in annotations:
-            if item.get("kind") != "box" or item.get("label") != kind or not item.get("box"):
+            if item.get("kind") != "box" or item.get("label") != kind:
                 continue
-            if any(_inside(item["box"], outer) for outer, _ in containers):
-                continue  # a list inside a table cell is already in the table
-            if text := render(children.get(item.get("id"), [])):
-                containers.append((item["box"], block(text, kind, item["box"])))
+            inner = children.get(item.get("id"), [])
+            if not (text := render(inner)):
+                continue
+            extent = _extent(item, inner)
+            held = [_normalised(child) for child in inner]
+            if kind == "list" and any(
+                _inside(extent, outer) and _holds_all(cells, held) for outer, cells in tables
+            ):
+                continue  # already in the cells of a table
+            if kind == "table" and extent:
+                tables.append((extent, held))
+            containers.append((extent, held, block(text, kind, extent)))
 
-    title = ""
-    blocks: list[Block] = []
-    paragraphs: list[tuple[float, Block]] = []  # top, block
+    texts = [item for item in annotations if item.get("kind") == "text" and not item.get("parentId")]
+    title_item = next((item for item in texts if item.get("label") == "title" and _normalised(item)), None)
+    title = (title_item.get("text") or "").strip() if title_item else ""
+    heading = block(title, "title", title_item.get("box")) if title_item else None
+    paragraphs: list[tuple[float | None, Block]] = []  # top, block
     repeated = False
-    for item in annotations:
+    for item in texts:
         text = (item.get("text") or "").strip()
-        if item.get("kind") != "text" or item.get("parentId") or not text:
+        label = item.get("label")
+        if item is title_item or label not in ("title", "paragraph") or not text:
             continue
-        if item.get("label") == "title" and not title:
-            title = text
-            blocks.append(block(text, "title", item.get("box")))
-        elif item.get("label") == "paragraph":
-            if text == title and not repeated:
-                repeated = True
-            elif not any(_inside(item.get("box"), outer) for outer, _ in containers):
-                paragraphs.append(((item.get("box") or {}).get("y", 0.0), block(text, "text", item.get("box"))))
-    # Tables and lists go before the first paragraph that starts below them.
-    for box, container in sorted(containers, key=lambda pair: pair[0]["y"]):
-        position = next((i for i, (top, _) in enumerate(paragraphs) if top > box["y"]), len(paragraphs))
-        paragraphs.insert(position, (box["y"], container))
-    return blocks + [item for _, item in paragraphs], title
+        box = item.get("box")
+        if heading and label == "paragraph" and not repeated and _normalised(item) == _normalised(title_item):
+            repeated = True  # the title again, and often the only one of the two with a place
+            heading.bbox = heading.bbox or block(text, "title", box).bbox
+        elif label == "title" or not any(
+            extent and _inside(box, extent) and _take(_normalised(item), held)
+            for extent, held, _ in containers
+        ):
+            paragraphs.append((box["y"] if _sized(box) else None, block(text, "text", box)))
+    # Tables and lists go before the first paragraph that starts below them; without a place, last.
+    for extent, _, container in sorted(containers, key=lambda c: c[0]["y"] if c[0] else float("inf")):
+        top = extent["y"] if extent else None
+        position = len(paragraphs) if top is None else next(
+            (i for i, (other, _) in enumerate(paragraphs) if other is not None and other > top), len(paragraphs)
+        )
+        paragraphs.insert(position, (top, container))
+    return ([heading] if heading else []) + [item for _, item in paragraphs], title
