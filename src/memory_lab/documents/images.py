@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 from PIL import Image, ImageOps
 
@@ -13,6 +16,7 @@ _PASS_THROUGH = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", 
 _OPENABLE = ("JPEG", "PNG", "TIFF", "WEBP", "GIF", "BMP", "AVIF")
 _HEIC_MIMES = {"image/heic", "image/heif"}
 _DAMAGED = "Không đọc được ảnh: tệp hỏng hoặc định dạng không được hỗ trợ"
+_TOO_MANY_PIXELS = "Ảnh có quá nhiều điểm ảnh để xử lý"
 
 
 def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
@@ -39,21 +43,47 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
         raise ValueError(_DAMAGED) from exc
 
 
-def _decode(content: bytes) -> Image.Image:
-    """Open and fully decode the first frame, so that damaged files fail here."""
-    too_many = "Ảnh có quá nhiều điểm ảnh để xử lý"
+def open_tiff(path: Path) -> tuple[Image.Image, int]:
+    """A TIFF and how many pages it has. Pages are decoded one at a time by ``read_frame``."""
+    with _readable():
+        image = Image.open(path, formats=("TIFF",))
+        return image, image.n_frames
+
+
+def read_frame(image: Image.Image, index: int) -> Image.Image:
+    """One page of a multi-page image as a copy of its own: upright and without transparency."""
+    with _readable():
+        image.seek(index)
+    _load(image)
+    with _readable():
+        return _flatten(_upright(image.copy()))
+
+
+@contextmanager
+def _readable() -> Iterator[None]:
+    """Turn whatever Pillow raises for an unusable image into a ValueError."""
     try:
-        image = Image.open(io.BytesIO(content), formats=_OPENABLE)
-        # Pillow only warns between its limit and twice the limit.
-        oversized = bool(Image.MAX_IMAGE_PIXELS) and image.width * image.height > Image.MAX_IMAGE_PIXELS
-        if not oversized:
-            image.load()
+        yield
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise ValueError(too_many) from exc
+        raise ValueError(_TOO_MANY_PIXELS) from exc
     except Exception as exc:  # damaged files make Pillow's decoders raise many different types
         raise ValueError(_DAMAGED) from exc
-    if oversized:
-        raise ValueError(too_many)
+
+
+def _load(image: Image.Image) -> None:
+    """Fully decode the current frame, so that damaged files fail here."""
+    # Pillow only warns between its limit and twice the limit.
+    if Image.MAX_IMAGE_PIXELS and image.width * image.height > Image.MAX_IMAGE_PIXELS:
+        raise ValueError(_TOO_MANY_PIXELS)
+    with _readable():
+        image.load()
+
+
+def _decode(content: bytes) -> Image.Image:
+    """Open and fully decode the first frame."""
+    with _readable():
+        image = Image.open(io.BytesIO(content), formats=_OPENABLE)
+    _load(image)
     return image
 
 

@@ -70,6 +70,14 @@ def text_object(document, page, text, x, y):
     pdfium_c.FPDFPage_InsertObject(page.raw, obj)
 
 
+def tiff(*sizes, mode="L", compression=None):
+    """A multi-page TIFF, one frame per size in pixels."""
+    frames = [Image.new(mode, size, "white") for size in sizes]
+    buffer = io.BytesIO()
+    frames[0].save(buffer, "TIFF", save_all=True, append_images=frames[1:], compression=compression)
+    return buffer.getvalue()
+
+
 def image_object(document, page, width, height):
     buffer = io.BytesIO()
     Image.new("RGB", (16, 16), "gray").save(buffer, "JPEG")
@@ -80,13 +88,22 @@ def image_object(document, page, width, height):
 
 
 def pdf(*pages):
-    """One dict per page: ``text`` (lines), ``image`` (bool), ``size`` in points, ``rotation``."""
+    """One dict per page: ``text`` (lines), ``image`` (True, or the share of the page it covers),
+    ``form`` (the image is wrapped in a form XObject), ``size`` in points, ``rotation``."""
     document = pdfium.PdfDocument.new()
     for spec in pages:
         width, height = spec.get("size", (200, 300))
         page = document.new_page(width, height)
         if spec.get("image"):
-            image_object(document, page, width, height)
+            covered = height * float(spec["image"])
+            if spec.get("form"):
+                scanner = pdfium.PdfDocument.new()
+                scanned = scanner.new_page(width, height)
+                image_object(scanner, scanned, width, covered)
+                scanned.gen_content()
+                page.insert_obj(scanner.page_as_xobject(0, document).as_pageobject())
+            else:
+                image_object(document, page, width, covered)
         for number, line in enumerate(spec.get("text", [])):
             text_object(document, page, line, 10, height - 20 * (number + 1))
         page.gen_content()
