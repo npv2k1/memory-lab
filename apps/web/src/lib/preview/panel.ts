@@ -17,7 +17,11 @@ export type PanelData = {
   detail: DocDetail | Error | null; // null: still loading
   selected: number | null; // chunk index
   insights: HTMLElement; // draws and updates itself; the panel only places it
+  images: boolean; // swift-ml is configured
 };
+
+// No browser preview, so there is nothing to draw boxes on.
+const NO_IMAGE_PREVIEW = ['heic', 'heif', 'tif', 'tiff'];
 
 export type PanelActions = {
   selectChunk: (index: number) => void;
@@ -78,6 +82,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const { file } = data!;
     const { search } = file;
     const canEdit = file.my_access === 'edit';
+    const retry = data!.images || file.kind !== 'image'; // no reader for images while swift-ml is off
     const button = (label: string) =>
       canEdit ? ` <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-process>${label}</button>` : '';
     switch (search.state) {
@@ -86,7 +91,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
       case 'processing':
         return `<span class="ds-badge ds-badge--blue ds-badge--pill">Đang xử lý ${Math.round(search.progress)}%</span>`;
       case 'failed':
-        return `<span class="ds-badge ds-badge--red ds-badge--pill">Lỗi</span>${button('Thử lại')}
+        return `<span class="ds-badge ds-badge--red ds-badge--pill">Lỗi</span>${retry ? button('Thử lại') : ''}
           ${search.error ? `<span class="ds-text-callout fp-danger">${esc(search.error)}</span>` : ''}`;
       case 'not_indexed':
         return `<span class="ds-badge ds-badge--neutral ds-badge--pill">Chưa vào chỉ mục</span>${button('Đưa vào chỉ mục')}`;
@@ -195,7 +200,8 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const { file, selected } = data!;
     const { chunks } = data!.detail;
     if (!chunks.length) {
-      const process = file.my_access === 'edit' && (file.search.state === 'not_indexed' || file.search.state === 'failed');
+      const retry = file.search.state === 'failed' && (data!.images || file.kind !== 'image');
+      const process = file.my_access === 'edit' && (file.search.state === 'not_indexed' || retry);
       const why =
         file.search.state === 'processing'
           ? 'Tệp đang được xử lý. Các đoạn sẽ hiện ở đây khi xong.'
@@ -208,7 +214,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const rows = chunks.map(
       (c) => `<button type="button" class="ml-row fp-chunk" data-chunk="${c.index}" aria-current="${c.index === selected}">${rowBody(c, c.index === selected)}</button>`,
     );
-    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể.${file.kind === 'image' ? '' : ` Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.`}</p>
+    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể.${file.kind !== 'image' ? ` Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.` : chunks.some((c) => c.boxes?.length) && !NO_IMAGE_PREVIEW.includes(file.extension.toLowerCase()) ? ' Bấm một đoạn để khoanh nó trên ảnh.' : ''}</p>
       <div class="ml-group fp-flat">${rows.join('')}</div>${usedAsSource()}`;
   }
 

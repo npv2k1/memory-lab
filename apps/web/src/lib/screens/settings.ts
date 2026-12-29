@@ -109,6 +109,7 @@ function showFeatureSettings(data: any) {
   savedFeatures = data.settings;
   overridden = data.overridden.length > 0;
   featureFields().forEach((el) => writeFeatureField(el, data.settings[el.dataset.feature!]));
+  labelAppleParser();
   $('feat-summary').textContent = overridden
     ? `Đã lưu lúc ${formatDateTime(data.updated_at)}, ghi đè mặc định trong .env của máy chủ.`
     : 'Đang dùng mặc định trong .env của máy chủ. Thay đổi ở đây ghi đè mặc định đó.';
@@ -234,7 +235,17 @@ function applyRole() {
 
 /** The Apple parser can be picked only when the server has it. */
 function allowAppleParser(on: boolean) {
-  $select('feat-parser').querySelector<HTMLOptionElement>('option[value="apple"]')!.disabled = !on;
+  appleOption().disabled = !on;
+  labelAppleParser();
+}
+
+const appleOption = () => $select('feat-parser').querySelector<HTMLOptionElement>('option[value="apple"]')!;
+
+/** A saved choice stays visible, with the reason it cannot run. */
+function labelAppleParser() {
+  const option = appleOption();
+  const name = option.textContent!.replace(' (chưa cấu hình)', '');
+  option.textContent = option.disabled && savedFeatures?.parser === 'apple' ? `${name} (chưa cấu hình)` : name;
 }
 
 /** The Apple parser does not do Docling's structural chunking: the field just changed wins. */

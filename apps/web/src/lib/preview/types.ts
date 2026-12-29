@@ -1,6 +1,9 @@
 /** What the preview screen and its viewers share. */
 import type { DriveFileDetail, Preview } from '../core/types';
 
+/** A block's place on its page, from the top left; `width` and `height` are the page in the same unit. */
+export type BlockBox = { page: number; l: number; t: number; r: number; b: number; width: number; height: number; main?: boolean };
+
 /** One chunk of GET /documents/{id}/versions/{v}/detail. */
 export type Chunk = {
   id: string;
@@ -11,6 +14,8 @@ export type Chunk = {
   line_start: number | null;
   element_type: string;
   symbol: string | null;
+  boxes?: BlockBox[]; // apple parser only; older servers omit it
+  main_page?: number; // where most of the chunk is, past its overlap; apple parser only
   entities: { id: string; name: string }[];
 };
 
@@ -36,7 +41,8 @@ export type VersionRef = { version: string; number: number };
 /** Each viewer drops its own late results after destroy(). */
 export type Viewer = {
   setChunks?: (chunks: Chunk[]) => void;
-  select?: (chunk: Chunk | null) => void; // highlight and scroll to it
+  /** Highlight and scroll to it. `asked`: the user chose it just now, so show it even if it was shown before. */
+  select?: (chunk: Chunk | null, asked?: boolean) => void;
   zoom?: (step: 1 | -1 | 0) => void; // 0 = back to fit
   compare?: (from: VersionRef, to: VersionRef) => void; // text files only
   destroy?: () => void;

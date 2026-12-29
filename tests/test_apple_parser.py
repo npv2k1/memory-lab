@@ -1,11 +1,12 @@
 import io
 import threading
 import time
+import traceback
 
 import httpx
 import pytest
-from apple_fixtures import SCAN, TYPED, FakeSwiftML, note, pdf, png
-from PIL import Image
+from apple_fixtures import SCAN, TYPED, FakeSwiftML, note, pdf, png, tiff, tiff_directories
+from PIL import Image, TiffImagePlugin
 
 from memory_lab.documents.parsers import apple
 from memory_lab.documents.parsers.apple import AppleParser, is_scanned_pdf, redact_payload
@@ -443,3 +444,153 @@ def test_digits_of_a_formatted_number_are_not_a_word_of_their_own(tmp_path, cell
         table_cell("c", cell_text, 0, 0, at),
     ])
     assert (paragraph_text in [b.text for b in parse(tmp_path, png(), fake).blocks]) is kept
+
+
+# --- Scans with a little text of their own ---------------------------------------------------------
+
+STAMP = ["Signed by A. Nguyen, 2026-03-15", "Scanned with a free scanner app"]
+TYPED_PAGE = ["This is a typed page with plenty of its own text."] * 5
+
+
+@pytest.mark.parametrize("form", [False, True])
+def test_a_full_page_scan_with_a_stamp_is_read_by_ocr(tmp_path, form):
+    content = pdf({"image": True, "form": form, "size": (600, 800), "text": STAMP})
+    parsed = parse(tmp_path, content, FakeSwiftML(documents=[paragraph("p", "Toàn bộ hợp đồng")]), name="a.pdf")
+    assert [b.text for b in parsed.blocks] == ["Toàn bộ hợp đồng"]
+    assert is_scanned_pdf(tmp_path / "a.pdf")
+
+
+def test_stamped_and_plain_scans_are_both_read_by_ocr(tmp_path):
+    fake = FakeSwiftML(documents=[paragraph("p", "trang quét")])
+    stamped = {"image": 0.75, "size": (600, 800), "text": STAMP}
+    parsed = parse(tmp_path, pdf(stamped, SCAN), fake, name="a.pdf")
+    assert [(p["number"], p["ocr"]) for p in parsed.artifact["pages"]] == [(1, True), (2, True)]
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        {"image": True, "size": (600, 800), "text": TYPED_PAGE},  # 200 characters or more
+        {"image": 0.6, "size": (600, 800), "text": STAMP},  # the picture leaves room for more
+    ],
+)
+def test_a_typed_page_with_a_picture_keeps_its_text_layer(tmp_path, page):
+    fake = FakeSwiftML()
+    parsed = parse(tmp_path, pdf(page), fake, name="a.pdf")
+    assert parsed.artifact["pages"][0]["ocr"] is False
+    assert not fake.requests
+    assert not is_scanned_pdf(tmp_path / "a.pdf")
+
+
+# --- Multi-page TIFF (the server reads only the first page of a file) ------------------------------
+
+
+def by_width(request):
+    return [paragraph("p", f"rộng {Image.open(io.BytesIO(request.content)).width}")]
+
+
+def test_every_frame_of_a_tiff_is_a_page(tmp_path):
+    lock = threading.Lock()
+    running = [0, 0]  # now, most at once
+
+    def documents(request):
+        with lock:
+            running[0] += 1
+            running[1] = max(running)
+        width = Image.open(io.BytesIO(request.content)).width
+        time.sleep(0.1 if width == 100 else 0.02)  # the first page finishes last
+        with lock:
+            running[0] -= 1
+        return by_width(request)
+
+    fake = FakeSwiftML(documents=documents)
+    widths = [100, 200, 300, 400, 500]
+    content = tiff(*((w, 50) for w in widths), compression="tiff_deflate")
+    parsed = parse(tmp_path, content, fake, name="a.tif", max_parallel=2)
+    assert [(b.page, b.text) for b in parsed.blocks] == [(n, f"rộng {w}") for n, w in enumerate(widths, start=1)]
+    assert [(p["number"], p["width"], p["height"]) for p in parsed.artifact["pages"]] == [
+        (n, w, 50) for n, w in enumerate(widths, start=1)
+    ]
+    assert len({b.id for b in parsed.blocks}) == 5
+    assert running[1] == 2
+    assert all(Image.open(io.BytesIO(r.content)).format == "PNG" for r in fake.calls("documents"))
+
+
+def test_a_tiff_over_20_mb_is_read_frame_by_frame(tmp_path):
+    content = tiff((5000, 4400), (4400, 5000))
+    assert len(content) > 40 * 1024 * 1024
+    parsed = parse(tmp_path, content, FakeSwiftML(documents=by_width), name="a.tif")
+    assert [(b.page, b.text) for b in parsed.blocks] == [(1, "rộng 5000"), (2, "rộng 4400")]
+
+
+def test_a_failing_tiff_frame_names_its_page(tmp_path, monkeypatch):
+    def documents(request):
+        if Image.open(io.BytesIO(request.content)).width == 200:
+            return httpx.Response(503)
+        return by_width(request)
+
+    with pytest.raises(SwiftMLError, match="^Trang 2: swift-ml trả về HTTP 503"):
+        parse(tmp_path, tiff((100, 50), (200, 50)), FakeSwiftML(documents=documents), name="a.tif")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 6000)
+    with pytest.raises(ValueError, match="^Trang 2: Ảnh có quá nhiều điểm ảnh"):
+        parse(tmp_path, tiff((100, 50), (200, 50)), FakeSwiftML(documents=by_width), name="a.tif")
+
+
+def test_a_malformed_annotation_leaves_no_document_text_in_the_traceback(tmp_path):
+    fake = FakeSwiftML(documents=[
+        note("t", "table", kind="box"), note("c", "cell", "a", parent="t", row="BI-MAT-42"),
+    ])
+    with pytest.raises(SwiftMLError) as caught:
+        parse(tmp_path, png(), fake)
+    assert "BI-MAT-42" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("compression", [None, "tiff_deflate"])
+@pytest.mark.parametrize(("orientation", "turn"), [(6, Image.Transpose.ROTATE_270), (8, Image.Transpose.ROTATE_90)])
+def test_turned_tiff_pages_arrive_upright(tmp_path, orientation, turn, compression):
+    stored = Image.new("L", (300, 100), 255)
+    stored.paste(0, (0, 0, 60, 20))  # one corner, to tell the turns apart
+    buffer = io.BytesIO()
+    stored.save(
+        buffer, "TIFF", save_all=True, append_images=[stored], compression=compression, tiffinfo={274: orientation}
+    )
+    fake = FakeSwiftML(documents=[paragraph("p", "trang")])
+    parsed = parse(tmp_path, buffer.getvalue(), fake, name="a.tif")
+    assert [(p["width"], p["height"]) for p in parsed.artifact["pages"]] == [(100, 300)] * 2
+    for request in fake.calls("documents"):
+        sent = Image.open(io.BytesIO(request.content))
+        assert sent.size == (100, 300)
+        assert sent.convert("L").tobytes() == stored.transpose(turn).tobytes()
+
+
+def test_a_tiff_of_more_than_500_pages_is_refused_before_any_request(tmp_path, monkeypatch):
+    known = TiffImagePlugin.TiffImageFile.n_frames.fget
+
+    def counted(image):
+        assert image._n_frames is not None, "n_frames walks the whole file"
+        return known(image)
+
+    monkeypatch.setattr(TiffImagePlugin.TiffImageFile, "n_frames", property(counted))
+    fake = FakeSwiftML()
+    with pytest.raises(ValueError, match="^Tệp TIFF có hơn 500 trang"):
+        parse(tmp_path, tiff(*[(4, 4)] * 501), fake, name="a.tif")
+    assert not fake.requests
+    assert len(parse(tmp_path, tiff(*[(4, 4)] * 500), fake, name="b.tif").artifact["pages"]) == 500
+
+
+@pytest.mark.parametrize(
+    ("directories", "widths"),
+    [
+        ([((100, 50), None), ((20, 10), 1), ((200, 50), 2), ((20, 10), 3)], [100, 200]),
+        ([((20, 10), 1), ((100, 50), 0)], [100]),  # the file as a whole would be read as its thumbnail
+        ([((100, 50), 1), ((200, 50), 1)], [100, 200]),  # never skip all of them
+    ],
+)
+def test_reduced_copies_in_a_tiff_are_not_pages(tmp_path, directories, widths):
+    parsed = parse(tmp_path, tiff_directories(*directories), FakeSwiftML(documents=by_width), name="a.tif")
+    assert [(b.page, b.text) for b in parsed.blocks] == [(n, f"rộng {w}") for n, w in enumerate(widths, start=1)]
+
+
+def test_thumbnails_do_not_count_toward_the_page_cap(tmp_path):
+    content = tiff_directories(*[((4, 4), None), ((2, 2), 1)] * 300)
+    assert len(parse(tmp_path, content, FakeSwiftML(), name="a.tif").artifact["pages"]) == 300

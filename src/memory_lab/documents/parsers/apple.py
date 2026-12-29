@@ -10,8 +10,9 @@ import io
 import re
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from memory_lab.core.models import Block, ParsedDocument
-from memory_lab.documents.images import MAX_LONG_EDGE, prepare_image
+from memory_lab.documents.images import MAX_LONG_EDGE, open_tiff, prepare_image, read_frame
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import READABLE_IMAGES, sniff_mime
 
@@ -30,6 +31,9 @@ except ImportError:
     PDFIUM_LOCK = threading.Lock()
 
 MIN_TEXT_CHARS = 20  # a page with less text than this and an image is a scan
+# So is a page with a little more text (a signature stamp, a scanner's footer) over an image of most of it.
+SCAN_TEXT_CHARS = 200
+SCAN_IMAGE_SHARE = 0.7
 RENDER_DPI = 200
 REDACTED = "[đã che]"
 
@@ -44,6 +48,7 @@ _WIFI_FIELD = re.compile(r"\s*(?:T|S|H|R|E|A|I|PH2)\s*:", re.IGNORECASE)
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s")
 
 Page = tuple[list[Block], dict[str, Any]]  # blocks and the artifact entry
+Loaded = Iterator[tuple[int, Page | Callable[[], Page]]]  # page number -> the page, or the request that reads it
 
 
 def redact_payload(payload: str) -> str:
@@ -100,8 +105,27 @@ def _page_text(page: pdfium.PdfPage) -> str:
 
 
 def _needs_ocr(page: pdfium.PdfPage, text: str) -> bool:
+    if len(text) >= SCAN_TEXT_CHARS:
+        return False
     images = page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE])
-    return len(text) < MIN_TEXT_CHARS and next(images, None) is not None
+    if len(text) < MIN_TEXT_CHARS:
+        return next(images, None) is not None
+    return any(_page_share(page, image) >= SCAN_IMAGE_SHARE for image in images)
+
+
+def _page_share(page: pdfium.PdfPage, image: pdfium.PdfObject) -> float:
+    """The share of the page area the image covers."""
+    left, bottom, right, top = image.get_bounds()
+    form = image.container
+    while form is not None:  # bounds inside a form XObject are in the space of the form
+        left, bottom, right, top = form.get_matrix().on_rect(left, bottom, right, top)
+        form = form.container
+    page_left, page_bottom, page_right, page_top = page.get_bbox()
+    covered = max(0.0, min(right, page_right) - max(left, page_left)) * max(
+        0.0, min(top, page_top) - max(bottom, page_bottom)
+    )
+    area = (page_right - page_left) * (page_top - page_bottom)
+    return covered / area if area > 0 else 0.0
 
 
 class AppleParser:
@@ -118,6 +142,8 @@ class AppleParser:
         # pdfium decides what a .pdf is, as in is_scanned_pdf: it accepts bytes before the header.
         if mime_type == "application/pdf" or (path.suffix.lower() == ".pdf" and mime_type not in READABLE_IMAGES):
             pages = self._read_pdf(path)
+        elif mime_type == "image/tiff":
+            pages = self._read_tiff(path)
         elif mime_type in READABLE_IMAGES:
             pages = [self._read_image(path.read_bytes(), mime_type, 1)]
         else:
@@ -130,13 +156,47 @@ class AppleParser:
     # --- PDF ---
 
     def _read_pdf(self, path: Path) -> list[Page]:
-        """Pages in order. Scans are sent ``max_parallel`` at a time, so only that many stay rendered."""
         try:
             with PDFIUM_LOCK:
                 document = pdfium.PdfDocument(path)
                 count = len(document)
         except pdfium.PdfiumError as exc:
             raise ValueError("Không mở được PDF: tệp mã hoá hoặc hỏng") from exc
+        try:
+            return self._in_order(self._pdf_pages(document, count))
+        finally:
+            with PDFIUM_LOCK:
+                document.close()
+
+    def _pdf_pages(self, document: pdfium.PdfDocument, count: int) -> Loaded:
+        for number in range(1, count + 1):
+            text, image, size = self._load_page(document, number)
+            if image is None:
+                yield number, _text_page(text, number, size)
+            else:
+                yield number, partial(self._read_scan, image, number, size)
+
+    # --- Multi-page TIFF ---
+
+    def _read_tiff(self, path: Path) -> list[Page]:
+        """Every page of a TIFF; the server would read only the first one of the file."""
+        with open_tiff(path) as (image, pages, directories):
+            if directories == 1:
+                return [self._read_image(path.read_bytes(), "image/tiff", 1)]
+            return self._in_order(self._tiff_pages(image, pages))
+
+    def _tiff_pages(self, image: Any, pages: list[int]) -> Loaded:
+        for number, index in enumerate(pages, start=1):
+            try:
+                frame = read_frame(image, index)
+            except ValueError as exc:
+                raise ValueError(f"Trang {number}: {exc}") from exc
+            yield number, partial(self._read_scan, frame, number)
+
+    # --- Pages ---
+
+    def _in_order(self, loaded: Loaded) -> list[Page]:
+        """Pages in order. Requests run ``max_parallel`` at a time, so only that many images stay in memory."""
         pages: dict[int, Page] = {}
         pending: deque[tuple[int, Future[Page]]] = deque()
 
@@ -151,26 +211,21 @@ class AppleParser:
             except ValueError as exc:
                 raise ValueError(f"Trang {number}: {exc}") from exc
 
-        try:
-            with ThreadPoolExecutor(max_workers=self.client.max_parallel) as pool:
-                try:
-                    for number in range(1, count + 1):
-                        text, image, size = self._load_page(document, number)
-                        if image is None:
-                            pages[number] = _text_page(text, number, size)
-                            continue
-                        if len(pending) >= self.client.max_parallel:
-                            collect()
-                        context = contextvars.copy_context()  # keeps the request id in the action log
-                        pending.append((number, pool.submit(context.run, self._read_scan, image, number, size)))
-                    while pending:
+        with ThreadPoolExecutor(max_workers=self.client.max_parallel) as pool:
+            try:
+                for number, page in loaded:
+                    if not callable(page):
+                        pages[number] = page
+                        continue
+                    if len(pending) >= self.client.max_parallel:
                         collect()
-                finally:
-                    for _, future in pending:
-                        future.cancel()
-        finally:
-            with PDFIUM_LOCK:
-                document.close()
+                    context = contextvars.copy_context()  # keeps the request id in the action log
+                    pending.append((number, pool.submit(context.run, page)))
+                while pending:
+                    collect()
+            finally:
+                for _, future in pending:
+                    future.cancel()
         return [pages[number] for number in sorted(pages)]
 
     @staticmethod
@@ -197,7 +252,7 @@ class AppleParser:
         except pdfium.PdfiumError as exc:
             raise ValueError(f"Trang {number}: không đọc được trang PDF") from exc
 
-    def _read_scan(self, image: Any, number: int, size: tuple[int, int]) -> Page:
+    def _read_scan(self, image: Any, number: int, size: tuple[int, int] | None = None) -> Page:
         buffer = io.BytesIO()
         image.save(buffer, "PNG")
         return self._read_image(buffer.getvalue(), "image/png", number, size)
@@ -213,7 +268,10 @@ class AppleParser:
         try:
             return self._build_page(result, barcodes, content, mime_type, number, size)
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise SwiftMLError(f"Trang {number}: swift-ml trả về annotations không đúng định dạng") from exc
+            # Not chained: the original message can quote the document, and tracebacks are logged.
+            raise SwiftMLError(
+                f"Trang {number}: swift-ml trả về annotations không đúng định dạng ({type(exc).__name__})"
+            ) from None
 
     def _build_page(
         self, result: dict, barcodes: dict, content: bytes, mime_type: str, number: int,

@@ -70,7 +70,7 @@ class QdrantIndex:
                 models.PointStruct(id=chunk.id, vector=vector, payload=chunk.model_dump())
                 for chunk, vector in zip(chunks[offset:offset + 64], vectors[offset:offset + 64], strict=True)
             ]
-            with action_log.span("qdrant", "upsert", collection=name, points=len(points), batch_offset=offset):
+            with action_log.span("qdrant", "upsert", quiet=True, collection=name, points=len(points), batch_offset=offset):
                 self.client.upsert(name, points=points, wait=True)
 
     def search(
@@ -81,7 +81,7 @@ class QdrantIndex:
             return []
         query_filter = self._build_filter(filters) or models.Filter()
         query_filter.must_not = [TRASHED]
-        with action_log.span("qdrant", "query_points", collection=name, limit=limit, filters=filters) as span:
+        with action_log.span("qdrant", "query_points", quiet=True, collection=name, limit=limit, filters=filters) as span:
             hits = self.client.query_points(
                 name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
             ).points
@@ -105,7 +105,7 @@ class QdrantIndex:
         query_filter = self._build_filter(filters)
         if query_filter is None or not self.client.collection_exists(name):
             return
-        with action_log.span("qdrant", "set_payload", collection=name, filters=filters):
+        with action_log.span("qdrant", "set_payload", quiet=True, collection=name, filters=filters):
             self.client.set_payload(name, payload=payload, points=query_filter, wait=True)
 
     def upsert_points(
@@ -123,7 +123,7 @@ class QdrantIndex:
             models.PointStruct(id=pid, vector=vec, payload=payload)
             for pid, vec, payload in zip(point_ids, vectors, payloads, strict=True)
         ]
-        with action_log.span("qdrant", "upsert", collection=name, points=len(points)):
+        with action_log.span("qdrant", "upsert", quiet=True, collection=name, points=len(points)):
             self.client.upsert(name, points=points, wait=True)
 
     def search_points(
@@ -133,7 +133,7 @@ class QdrantIndex:
         if not self.client.collection_exists(name):
             return []
         query_filter = self._build_filter(filters)
-        with action_log.span("qdrant", "query_points", collection=name, limit=limit, filters=filters) as span:
+        with action_log.span("qdrant", "query_points", quiet=True, collection=name, limit=limit, filters=filters) as span:
             hits = self.client.query_points(
                 name, query=vector, limit=limit, query_filter=query_filter, with_payload=True
             ).points

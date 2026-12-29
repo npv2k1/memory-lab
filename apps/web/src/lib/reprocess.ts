@@ -7,6 +7,12 @@ import { toast } from './ui/toast';
 /** Default chunk size and overlap of each unit. */
 export const DEFAULT_SIZES: Record<string, [number, number]> = { tokens: [512, 64], chars: [1200, 150] };
 
+// What the Apple parser reads, as the server judges it (READABLE_IMAGES, or a .pdf name).
+const APPLE_TYPES = ['png', 'jpeg', 'heic', 'tiff', 'webp', 'gif', 'bmp', 'avif'].map((t) => `image/${t}`);
+const appleReads = (f: ReprocessTarget) => APPLE_TYPES.includes(f.mime_type) || f.filename.toLowerCase().endsWith('.pdf');
+
+export type ReprocessTarget = { filename: string; mime_type: string };
+
 export type ProcessConfig = { parser: string; chunker: string; size_unit: string; chunk_size: number; overlap: number };
 
 const FIELDS = `
@@ -46,7 +52,7 @@ const FIELDS = `
   </div>`;
 
 /** Starts from the current settings. null when dismissed or when they cannot be read. */
-export async function askReprocessOptions(filename: string): Promise<ProcessConfig | null> {
+export async function askReprocessOptions(targets: ReprocessTarget[]): Promise<ProcessConfig | null> {
   let saved: any;
   let apple = false;
   try {
@@ -67,10 +73,17 @@ export async function askReprocessOptions(filename: string): Promise<ProcessConf
   form.innerHTML = FIELDS;
   const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
   for (const name of ['parser', 'chunker', 'size_unit', 'chunk_size', 'overlap']) field(name).value = String(saved[name]);
-  form.querySelector<HTMLOptionElement>('option[value="apple"]')!.disabled = !apple;
-  field('parser').addEventListener('change', () => {
+  const option = form.querySelector<HTMLOptionElement>('option[value="apple"]')!;
+  option.disabled = !apple;
+  // A saved choice stays visible, with the reason it cannot run.
+  if (!apple && saved.parser === 'apple') option.textContent += ' (chưa cấu hình)';
+  const noHybrid = () => {
     if (field('parser').value === 'apple' && field('chunker').value === 'hybrid') field('chunker').value = 'auto';
-  });
+  };
+  noHybrid(); // the server refuses the pair, which older saved settings may hold
+  // What is sent counts as asked for, so a default that cannot run here must not be preselected.
+  if (saved.parser === 'apple' && !(apple && targets.every(appleReads))) field('parser').value = 'auto';
+  field('parser').addEventListener('change', noHybrid);
   field('chunker').addEventListener('change', () => {
     if (field('chunker').value === 'hybrid') field('parser').value = 'docling';
   });
@@ -84,7 +97,7 @@ export async function askReprocessOptions(filename: string): Promise<ProcessConf
   const dialog = openDialog({
     id: 'reprocess-modal',
     title: 'Xử lý lại với tuỳ chọn',
-    subtitle: `Tài liệu: ${filename}`,
+    subtitle: `Tài liệu: ${targets.length === 1 ? targets[0].filename : `${targets.length} tệp`}`,
     body: form,
     footer: [
       dialogButton('Huỷ', { id: 'btn-cancel-reprocess', onClick: () => dialog.close() }),

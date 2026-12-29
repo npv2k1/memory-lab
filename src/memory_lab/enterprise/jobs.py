@@ -45,11 +45,10 @@ class JobQueue:
         version: str,
         config: PipelineConfig,
     ) -> dict[str, Any]:
-        return self.enqueue(
-            tenant_id,
-            "document_process",
-            {"document_id": document_id, "version": version, "config": config.model_dump()},
-        )
+        payload = {"document_id": document_id, "version": version, "config": config.model_dump()}
+        if config.parser_from_defaults:
+            payload["parser_from_defaults"] = True
+        return self.enqueue(tenant_id, "document_process", payload)
 
     def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         job = self.store.create_job(tenant_id, job_type, payload)
@@ -101,6 +100,7 @@ class JobQueue:
             if job["job_type"] == "document_process":
                 payload = job["payload"]
                 config = PipelineConfig.model_validate(payload["config"])
+                config.parser_from_defaults = payload.get("parser_from_defaults", False)
                 manifest = tenant_services.pipeline.process(
                     payload["document_id"], payload["version"], config
                 )

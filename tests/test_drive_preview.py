@@ -771,6 +771,20 @@ def test_sharing_cannot_change_while_a_transcript_is_being_written(tmp_path, mon
     assert waited == [True] and seen_by_bob(app, transcript) == [False]
 
 
+def test_a_transcript_is_processed_when_apple_is_the_default_parser(tmp_path, provider):
+    app = make_app(
+        tmp_path, transcribe_base_url=provider.url, transcribe_model="whisper-1",
+        transcribe_api_key="test-key-not-real", default_parser="apple",
+    )
+    recording = upload(app, "a.mp4", MP4)
+    start(app, recording)
+    transcribed_job = run_job(app)
+    assert transcribed_job["status"] == "completed", transcribed_job["error"]
+    processed = run_job(app)
+    assert processed["status"] == "completed", processed["error"]
+    assert processed["result"]["config"]["parser"] == "text"
+
+
 def test_transcribe_failure_is_on_the_job_and_can_be_retried(tmp_path, provider):
     app = transcribing_app(tmp_path, provider)
     audio = upload(app, "a.mp4", MP4)

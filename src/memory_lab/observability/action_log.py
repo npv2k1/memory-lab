@@ -32,6 +32,13 @@ def get_context() -> dict[str, str | None]:
     return dict(_context.get())
 
 
+def describe_error(exc: BaseException) -> str:
+    """The type of an exception, and its message only when its class says it never quotes content
+    (``safe_to_log``): libraries and servers echo their input in error messages."""
+    name = type(exc).__name__
+    return f"{name}: {exc}" if getattr(exc, "safe_to_log", False) else name
+
+
 def _clean(value: Any, depth: int = 0) -> Any:
     if isinstance(value, str):
         return value if len(value) <= TEXT_LIMIT else f"{value[:TEXT_LIMIT]}… (+{len(value) - TEXT_LIMIT} chars)"
@@ -120,15 +127,16 @@ class ActionLog:
         return entry
 
     @contextmanager
-    def span(self, kind: str, action: str, **attrs: Any) -> Iterator[dict[str, Any]]:
-        """Time a block; callers may add result attrs to the yielded dict. Errors are logged and re-raised."""
+    def span(self, kind: str, action: str, *, quiet: bool = False, **attrs: Any) -> Iterator[dict[str, Any]]:
+        """Time a block; callers may add result attrs to the yielded dict. Errors are logged and re-raised.
+        ``quiet`` is for work on document content: see ``describe_error``."""
         started = time.perf_counter()
         try:
             yield attrs
         except Exception as exc:
             self.record(
                 kind, action, status="error", duration_ms=(time.perf_counter() - started) * 1000,
-                error=f"{type(exc).__name__}: {exc}", **attrs,
+                error=describe_error(exc) if quiet else f"{type(exc).__name__}: {exc}", **attrs,
             )
             raise
         self.record(kind, action, duration_ms=(time.perf_counter() - started) * 1000, **attrs)

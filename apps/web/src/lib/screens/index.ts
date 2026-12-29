@@ -329,7 +329,8 @@ function row(f: DriveFile): string {
   const name = esc(f.filename);
   const id = esc(f.id);
   const state = f.search.state;
-  const action = !editable ? '' : state === 'failed' ? 'Thử lại' : state === 'not_indexed' && f.auto_index ? 'Xử lý' : '';
+  const retry = state === 'failed' && (images || f.kind !== 'image'); // no reader for images while swift-ml is off
+  const action = !editable ? '' : retry ? 'Thử lại' : state === 'not_indexed' && f.auto_index ? 'Xử lý' : '';
   const check = !selecting
     ? ''
     : `<input type="checkbox" class="ds-checkbox" data-select="${id}" data-key="select:${id}" aria-label="Chọn ${name}" ${selected.has(f.id) ? 'checked' : ''} ${editable ? '' : 'disabled'} />`;
@@ -379,7 +380,7 @@ async function reprocess(targets: DriveFile[], withOptions: boolean): Promise<vo
   if (!targets.length) return;
   let config: ProcessConfig | object = {};
   if (withOptions) {
-    const chosen = await askReprocessOptions(targets.length === 1 ? targets[0].filename : `${targets.length} tệp`);
+    const chosen = await askReprocessOptions(targets);
     if (!chosen) return;
     config = chosen;
   }
