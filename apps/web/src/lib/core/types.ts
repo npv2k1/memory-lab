@@ -149,7 +149,14 @@ export type Citation = { query: string; chunk_id: string; chunk_index: number; h
 export type ExtractResult = { folder: Folder; files: number; skipped: { name: string; reason: string }[] };
 export type Job = { id: string; status: string; [key: string]: unknown };
 
-export type FieldValue = { value: string | number; in_source: boolean; page: number | null };
+export type FieldValue = {
+  value: string | number | null; // null: nothing safe to show
+  in_source: boolean;
+  page: number | null;
+  raw?: string | null; // what was read when it has no value
+  currency?: string; // an amount that is not đồng
+  verified?: boolean; // item numbers: found in the line of the item
+};
 export type QuickEntry = { text: string; value: string | number | null; page: number | null };
 export type Insights = {
   schema: number;
@@ -161,10 +168,11 @@ export type Insights = {
   needs_review: string[];
   summary: string | null;
   summary_partial: boolean;
+  summary_unverified: boolean;
   suggested_tags: string[];
   analyzed_at: string | null;
 };
-export type InsightState = { available: boolean; insights: Insights | null; job: Job | null };
+export type InsightState = { available: boolean; insights: Insights | null; job: Job | null; outdated: boolean };
 
 // ---------- Documents and runs (the API that was there before Drive) ----------
 export type RunManifest = {

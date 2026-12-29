@@ -98,15 +98,22 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     $('file-preview-body').replaceChildren();
     s.panel = createPanel($('file-preview-aside'), panelActions(s), doan === null ? lastTab : 'chunks');
     let myRole = 'viewer'; // until the settings arrive
+    let tagging: Promise<void> = Promise.resolve(); // one after the other, so that no tag is written over
     s.insights = createInsights({
       fileId: id,
       version: () => s.version,
       isCurrent: () => s.version === s.file!.version,
       canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
       tags: () => s.file!.tags,
-      async addTag(tag) {
-        await driveApi.updateFile(id, { tags: [...s.file!.tags, tag] });
-        await refresh(s);
+      addTag(tag) {
+        const added = tagging.catch(() => {}).then(async () => {
+          const tags = [...new Set([...s.file!.tags, tag])];
+          await driveApi.updateFile(id, { tags });
+          s.file!.tags = tags;
+          await refresh(s);
+        });
+        tagging = added;
+        return added;
       },
     });
     s.settings.then((settings) => {

@@ -32,6 +32,10 @@ const FIELDS: Record<string, string> = {
 const MONEY = new Set(['total', 'tax', 'discount', 'amount']);
 const REASONS: Record<string, string> = {
   total_mismatch: 'Tổng các dòng không khớp tổng tiền',
+  missing_lines: 'Không đọc được dòng hàng nào',
+  foreign_currency: 'Số tiền là ngoại tệ, không quy đổi ra đồng',
+  unclear_date: 'Có ngày không hợp lệ hoặc không rõ',
+  unclear_amount: 'Có số tiền không rõ',
   missing_total: 'Không thấy tổng tiền',
   empty_cell: 'Bảng có ô trống, có thể máy đọc sót chữ số',
   value_not_in_source: 'Có giá trị không thấy trong tài liệu',
@@ -55,10 +59,20 @@ export type InsightsHost = {
 };
 
 function shown(name: string, field: FieldValue): string {
-  const text = typeof field.value === 'number' ? formatNumber(field.value) + (MONEY.has(name) ? ' đ' : '') : field.value;
+  const badge = (tone: string, label: string) => ` <span class="ds-badge ds-badge--${tone} ds-badge--pill">${label}</span>`;
+  let text = '–';
+  if (typeof field.value === 'number') text = formatNumber(field.value) + (MONEY.has(name) ? ' đ' : '');
+  else if (field.value !== null) text = field.value;
+  else if (field.raw) {
+    // No value: what was read, as it was written, never with "đ".
+    text = field.currency ? `${Number.isFinite(Number(field.raw)) ? formatNumber(Number(field.raw)) : field.raw} ${field.currency}` : field.raw;
+  }
   const page = field.page === null ? '' : ` <span class="ds-fg-secondary">· trang ${field.page}</span>`;
-  const missing = field.in_source ? '' : ' <span class="ds-badge ds-badge--red ds-badge--pill">không thấy trong tài liệu</span>';
-  return `${esc(text)}${page}${missing}`;
+  let note = '';
+  if (field.value === null && field.raw && !field.currency) note = badge('red', 'không rõ');
+  else if (!field.in_source) note = badge('red', 'không thấy trong tài liệu');
+  else if (field.verified === false) note = badge('red', 'chưa đối chiếu được');
+  return `${esc(text)}${page}${note}`;
 }
 
 function record(data: Insights, host: InsightsHost): string {
@@ -80,6 +94,9 @@ function record(data: Insights, host: InsightsHost): string {
     parts.push(`<table class="ds-text-callout fp-lines"><thead><tr><th scope="col">Dòng hàng</th><th scope="col">SL</th><th scope="col">Thành tiền</th></tr></thead><tbody>${lines.join('')}</tbody></table>`);
   }
   if (data.summary) {
+    if (data.summary_unverified) {
+      parts.push('<span class="ds-text-callout fp-danger">Tóm tắt có số liệu chưa xác minh</span>');
+    }
     parts.push(`<p class="ds-text-body fp-summary">${esc(data.summary)}</p>
       ${data.summary_partial ? '<span class="ds-text-callout ds-fg-secondary">Tài liệu dài: tóm tắt chỉ gồm phần đầu.</span>' : ''}`);
   }
@@ -126,7 +143,10 @@ export function createInsights(host: InsightsHost) {
       return `<p class="ds-text-callout fp-danger" role="alert">Không tải được phân tích: ${esc(state.message)}</p>`;
     }
     const data = state.insights;
-    const content = data ? record(data, host) : '';
+    const stale = state.outdated
+      ? '<p class="ds-text-callout fp-danger" role="status">Kết quả cũ: tệp đã được xử lý lại sau lần phân tích này.</p>'
+      : '';
+    const content = data ? stale + record(data, host) : '';
     if (running()) return `<p class="ds-text-callout ds-fg-secondary" role="status">Đang phân tích…</p>${content}`;
     if (state.job?.status === 'failed') {
       const reason = String(state.job.error ?? '').replace(/^\w+(Error|Exception|Conflict): /, '') || 'lỗi không xác định';

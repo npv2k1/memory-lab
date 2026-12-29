@@ -193,7 +193,7 @@ async function load({ silent = false } = {}) {
   let next: Data;
   try {
     const [listing, spaces, settings] = await Promise.all([
-      driveApi.listing({ ...place, ...range, q: query, recursive: Boolean(query) || largest }),
+      driveApi.listing({ ...place, ...range, q: query, recursive: Boolean(query) || ranged() || largest }),
       driveApi.spaces(),
       data?.settings ?? driveApi.settings(),
     ]);
@@ -372,7 +372,7 @@ function shownFiles(): DriveFile[] {
 }
 
 function shownFolders(): Folder[] {
-  if (status || largest) return [];
+  if (status || largest || ranged()) return []; // a folder has no dates or amounts of its own
   const wanted = fold(query);
   const current = data!.listing.folder?.id;
   const folders = query
@@ -388,7 +388,7 @@ function filesHtml(files: DriveFile[]): string {
     : `<span class="ds-text-callout ds-fg-secondary">${hint()}</span>`;
   return `<section class="ml-drive__section" aria-labelledby="drive-files-label">
     <div class="ml-drive__section-head"><h2 class="ml-section-label" id="drive-files-label">${label}</h2>${note}</div>
-    ${view === 'grid' ? gridHtml(files) : tableHtml(files, largest ? { key: 'size', desc: true } : sort, Boolean(query) || largest)}
+    ${view === 'grid' ? gridHtml(files) : tableHtml(files, largest ? { key: 'size', desc: true } : sort, Boolean(query) || ranged() || largest)}
   </section>`;
 }
 
