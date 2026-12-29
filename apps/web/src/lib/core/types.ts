@@ -111,6 +111,18 @@ export type DriveSettings = {
   my_role: Role;
 };
 
+export type SpeechOptions = {
+  options: { locale: string; service: 'transcribe' | 'swift_ml' }[];
+  default: string | null;
+  note: string | null;
+};
+export type VideoState = {
+  available: boolean;
+  applicable: boolean;
+  video: { duration_ms: number; key_frame_ms: number; highlights: { start_ms: number; duration_ms: number }[]; note: string | null } | null;
+  job: Job | null;
+};
+
 export type TargetType = 'files' | 'folders' | 'spaces';
 export type Sharing = {
   target: { type: TargetType; id: string; name: string; file_count: number };
@@ -253,7 +265,12 @@ export const driveApi = {
   activity: (fileId: string) => apiFetch<Activity[]>(`/drive/files/${id(fileId)}/activity`),
   citations: (fileId: string) => apiFetch<Citation[]>(`/drive/files/${id(fileId)}/citations`),
   extract: (fileId: string) => apiFetch<ExtractResult>(`/drive/files/${id(fileId)}/extract`, { method: 'POST' }),
-  transcribe: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe`, { method: 'POST' }),
+  transcribeOptions: (fileId: string) => apiFetch<SpeechOptions>(`/drive/files/${id(fileId)}/transcribe`),
+  // `locale` "" is the TRANSCRIBE_* service; left out, the server's set language applies.
+  transcribe: (fileId: string, locale?: string) =>
+    apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe${locale === undefined ? '' : `?locale=${encodeURIComponent(locale)}`}`, { method: 'POST' }),
+  videoInfo: (fileId: string, version: string) => apiFetch<VideoState>(`/drive/files/${id(fileId)}/video${query({ version })}`),
+  analyzeVideo: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/video`, { method: 'POST' }),
   insights: (fileId: string, version?: string) => apiFetch<InsightState>(`/drive/files/${id(fileId)}/insights${query({ version })}`),
   analyze: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/insights`, { method: 'POST' }),
 

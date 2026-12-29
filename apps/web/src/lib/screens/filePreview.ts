@@ -11,6 +11,7 @@ import { createInsights } from '../preview/insights';
 import { createTranslation } from '../preview/translation';
 import { createPanel, type Tab } from '../preview/panel';
 import { createPhoto } from '../preview/photo';
+import { createSpeech } from '../preview/speech';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
 import { fileTile } from '../ui/fileTile';
@@ -132,6 +133,7 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     const isCurrent = () => s.version === s.file!.version;
     const canEdit = () => s.file!.my_access === 'edit' && myRole !== 'viewer';
     s.actions = [createExpense({ fileId: id, isCurrent }), createTranslation({ fileId: id, isCurrent, canEdit })];
+    if (file.kind === 'document') s.actions.push(createSpeech({ fileId: id, version: () => s.version }));
     s.extras.className = 'fp-extras';
     s.extras.append(s.insights.el, ...s.actions.map((part) => part.el));
     if (file.kind === 'image') {
@@ -161,6 +163,7 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
           s.meta = parts;
           drawSubtitle(s);
         },
+        changed: () => void refresh(s),
       },
       preview,
       s.settings,

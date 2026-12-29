@@ -417,10 +417,10 @@ def _keep(store: FileStore, doc: Document, key: str, content: bytes, cache_max: 
     with store.lock(doc.id):
         store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
         store.write(key, content)
-    _trim(store.path("drive/derived"), cache_max)
+    trim_cache(store.path("drive/derived"), cache_max)
 
 
-def _trim(directory: Path, cache_max: int) -> None:
+def trim_cache(directory: Path, cache_max: int) -> None:
     files = []
     for path in directory.iterdir():
         try:

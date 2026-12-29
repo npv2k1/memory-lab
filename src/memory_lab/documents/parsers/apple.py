@@ -156,6 +156,10 @@ class AppleParser:
             artifact={"parser": "apple", "pages": [record for _, record in pages]},
         )
 
+    def read_image(self, content: bytes, mime_type: str) -> Page:
+        """One picture on its own, such as a frame of a video."""
+        return self._read_image(content, mime_type, 1)
+
     # --- PDF ---
 
     def _read_pdf(self, path: Path) -> list[Page]:

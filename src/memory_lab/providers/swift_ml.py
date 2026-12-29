@@ -23,6 +23,7 @@ from memory_lab.observability import action_log
 
 MAX_MEDIA_BYTES = 100 * 1024 * 1024
 TRANSLATE_BATCH = 100
+MEDIA_TOO_LARGE = "Tệp quá lớn: swift-ml chỉ nhận âm thanh và video tối đa 100 MB"
 
 _MEDIA_TYPES = {
     "audio/flac", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-caf", "audio/x-m4a", "video/mp4",
@@ -52,12 +53,14 @@ class SwiftMLClient:
         timeout: float = 60.0,
         languages: str = "vi-VT,en-US",
         max_parallel: int = 4,
+        media_timeout: float = 600.0,
         transport: httpx.BaseTransport | None = None,
     ):
         if max_parallel < 1:  # a semaphore of 0 would block every request for good
             raise ValueError("max_parallel phải từ 1 trở lên")
         self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
+        self.media_timeout = media_timeout  # transcription, video analysis and speech take far longer
         self.languages = languages
         self.max_parallel = max_parallel
         self._transport = transport
@@ -72,6 +75,7 @@ class SwiftMLClient:
             timeout=settings.swift_ml_timeout_s,
             languages=settings.swift_ml_languages,
             max_parallel=settings.swift_ml_max_parallel,
+            media_timeout=settings.swift_ml_media_timeout_s,
         )
 
     @property
@@ -222,7 +226,7 @@ class SwiftMLClient:
         payload = json.dumps(body).encode()
         response = self._send(
             "synthesize", "POST", "/v1/speech/synthesize", content=payload, size=len(payload),
-            content_type="application/json",
+            content_type="application/json", timeout=self.media_timeout,
         )
         return self._binary(response, "audio/")[0]
 
@@ -238,13 +242,14 @@ class SwiftMLClient:
         content: Any = None,
         size: int = 0,
         content_type: str = "",
+        timeout: float | None = None,
     ) -> httpx.Response:
         if not self.configured:
             raise SwiftMLError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
         headers = {"Content-Type": content_type} if content_type else {}
         with self._slot, action_log.span("provider", f"swift_ml_{action}", path=path, bytes=size) as span:
             try:
-                with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                with httpx.Client(timeout=timeout or self.timeout, transport=self._transport) as client:
                     response = client.request(
                         method, f"{self.base_url}{path}", params=params, content=content, headers=headers,
                     )
@@ -293,12 +298,13 @@ class SwiftMLClient:
     def _media(self, action: str, endpoint: str, path: Path, mime_type: str, params: dict[str, Any]) -> dict:
         size = path.stat().st_size
         if size > MAX_MEDIA_BYTES:
-            raise SwiftMLError("Tệp quá lớn: swift-ml chỉ nhận âm thanh và video tối đa 100 MB")
+            raise SwiftMLError(MEDIA_TOO_LARGE)
         mime = "audio/wav" if mime_type == "audio/x-wav" else mime_type
         with path.open("rb") as handle:
             response = self._send(
                 action, "POST", endpoint, params=params, content=handle, size=size,
                 content_type=mime if mime in _MEDIA_TYPES else "application/octet-stream",
+                timeout=self.media_timeout,
             )
         return _data(response)
 

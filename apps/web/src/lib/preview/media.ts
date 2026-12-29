@@ -1,18 +1,32 @@
-/** Video and audio players, with the "Chép lời" box. */
+/** Video and audio players, with the "Chép lời" box and, for a video, its key frame and highlights. */
 import { ApiError, apiFetch, authHeaders } from '../core/api';
 import { esc } from '../core/dom';
 import { links } from '../core/router';
 import { refreshSummary } from '../core/store';
-import { driveApi, type DriveSettings, type Job } from '../core/types';
+import { driveApi, type DriveSettings, type Job, type SpeechOptions, type VideoState } from '../core/types';
 import { icon } from '../ui/icons';
 import { skeleton } from '../ui/states';
 import { download, mediaSource } from './fallback';
-import type { Host, Viewer } from './types';
+import type { Chunk, Host, Viewer } from './types';
 
 const WAVE_LIMIT = 20 * 1024 * 1024; // decoding holds the whole recording in memory
 const BARS = 64;
 const RATES = [1, 1.25, 1.5, 2, 0.75];
 const POLL_MS = 1500;
+
+/** The reason of a failed job, without the name of the exception. */
+const reasonOf = (job: Job) => String(job.error ?? '').replace(/^\w+(Error|Exception|Conflict): /, '') || 'lỗi không xác định';
+
+function serviceLabel({ locale, service }: SpeechOptions['options'][number]): string {
+  if (service === 'transcribe') return 'Tiếng Việt và ngôn ngữ khác · dịch vụ chép lời';
+  let name = locale;
+  try {
+    name = new Intl.DisplayNames(['vi'], { type: 'language' }).of(locale) ?? locale;
+  } catch {
+    // An identifier the browser does not know is shown as it is.
+  }
+  return `${name} (${locale}) · Apple swift-ml`;
+}
 
 export function clock(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '--:--';
@@ -99,25 +113,49 @@ function wavePlayer(box: HTMLElement, audio: HTMLAudioElement, levels: number[])
 function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSettings>): () => void {
   let stopped = false;
   let timer = 0;
+  let choice: SpeechOptions | null = null; // only when swift-ml adds languages to choose from
+  let picked: string | undefined; // undefined: the server decides, as without swift-ml
+
+  const chooser = () =>
+    choice
+      ? `<label class="fp-transcribe__choice ds-text-callout">Chép lời bằng
+          <select class="ds-input" data-locale>${picked === undefined ? '<option value="-" selected disabled>Chọn ngôn ngữ…</option>' : ''}${choice.options
+            .map((o) => `<option value="${esc(o.locale)}"${o.locale === picked ? ' selected' : ''}>${esc(serviceLabel(o))}</option>`)
+            .join('')}</select></label>`
+      : '';
 
   function paint(text: string, { button = '', disabled = false, progress = -1, link = '', alert = false } = {}) {
+    const pick = button && !disabled ? chooser() : '';
     box.innerHTML = `<div class="fp-transcribe__text ds-text-callout ${alert ? 'fp-danger' : 'ds-fg-secondary'}" role="${alert ? 'alert' : 'status'}">${esc(text)}
         ${progress >= 0 ? `<progress max="100" value="${progress}" aria-label="Tiến độ chép lời">${progress}%</progress>` : ''}
         ${link ? `<a href="${esc(link)}">Mở bản chép lời</a>` : ''}</div>
-      ${button ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" ${disabled ? 'disabled' : ''}>${esc(button)}</button>` : ''}`;
-    box.querySelector('button')?.addEventListener('click', start);
+      ${pick}
+      ${button ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-start ${disabled || (pick && picked === undefined) ? 'disabled' : ''}>${esc(button)}</button>` : ''}`;
+    box.querySelector('[data-start]')?.addEventListener('click', start);
+    box.querySelector<HTMLSelectElement>('[data-locale]')?.addEventListener('change', (ev) => {
+      picked = (ev.target as HTMLSelectElement).value;
+      box.querySelector<HTMLButtonElement>('[data-start]')!.disabled = false;
+    });
   }
-  const offer = () => paint('Chưa tìm theo nội dung được. Chép lời sẽ đưa bản ghi này vào tìm kiếm.', { button: 'Chép lời' });
+  const offer = () =>
+    paint(
+      [
+        host.file.search.state === 'searchable' ? 'Chép lời sẽ đưa cả lời nói vào tìm kiếm.' : 'Chưa tìm theo nội dung được. Chép lời sẽ đưa bản ghi này vào tìm kiếm.',
+        choice?.note ? `Chưa hỏi được ngôn ngữ của swift-ml: ${choice.note}` : '',
+      ].join(' ').trim(),
+      { button: 'Chép lời' },
+    );
 
   function follow(job: Job) {
     const progress = Number(job.progress) || 0;
     if (job.status === 'completed') {
       const id = (job.result as { document_id?: string } | null)?.document_id;
-      paint('Đã chép lời.', { link: id ? links.preview(id) : '' });
+      // With a choice of languages the recording can be done again in another one.
+      paint('Đã chép lời.', { link: id ? links.preview(id) : '', button: choice && choice.options.length > 1 ? 'Chép lại' : '' });
       refreshSummary();
       return;
     }
-    if (job.status === 'failed') return paint(`Chép lời thất bại: ${job.error || 'lỗi không xác định'}`, { button: 'Thử lại', alert: true });
+    if (job.status === 'failed') return paint(`Chép lời thất bại: ${reasonOf(job)}`, { button: 'Thử lại', alert: true });
     paint(job.status === 'queued' ? 'Đang chờ chép lời…' : `Đang chép lời… ${progress}%`, { progress });
     timer = window.setTimeout(async () => {
       try {
@@ -134,7 +172,7 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
   async function start() {
     paint('Đang gửi yêu cầu…', { button: 'Chép lời', disabled: true });
     try {
-      const job = await driveApi.transcribe(host.file.id);
+      const job = await driveApi.transcribe(host.file.id, picked);
       if (!stopped) follow(job);
     } catch (err) {
       if (stopped) return;
@@ -143,16 +181,25 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
     }
   }
 
+  const unavailable = (text: string) => paint(text, { button: 'Chép lời', disabled: true });
+
   settings.then(
-    ({ transcription }) => {
+    async ({ transcription, swift_ml }) => {
       if (stopped) return;
-      if (!transcription) {
-        paint('Chưa bật chép lời trên máy chủ: quản trị viên cần đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL.', { button: 'Chép lời', disabled: true });
-      } else if (host.file.my_access !== 'edit') {
-        paint('Bạn chỉ có quyền xem nên không chép lời được tệp này.', { button: 'Chép lời', disabled: true });
-      } else if (host.version !== host.file.version) {
-        paint('Chỉ chép lời được phiên bản mới nhất.', { button: 'Chép lời', disabled: true });
-      } else offer();
+      const off = 'Chưa bật chép lời trên máy chủ: quản trị viên cần đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL.';
+      if (!transcription && !swift_ml) return unavailable(off);
+      if (host.file.my_access !== 'edit') return unavailable('Bạn chỉ có quyền xem nên không chép lời được tệp này.');
+      if (host.version !== host.file.version) return unavailable('Chỉ chép lời được phiên bản mới nhất.');
+      if (swift_ml) {
+        const found = await driveApi.transcribeOptions(host.file.id).catch(() => null); // an older server
+        if (stopped) return;
+        if (found) {
+          if (!found.options.length) return unavailable(found.note ? `Không hỏi được ngôn ngữ của swift-ml: ${found.note}` : off);
+          choice = found;
+          picked = found.default ?? undefined;
+        } else if (!transcription) return unavailable(off);
+      }
+      offer();
     },
     (err) => !stopped && paint(`Không đọc được cài đặt chép lời: ${err.message}`, { alert: true }),
   );
@@ -160,6 +207,106 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
   return () => {
     stopped = true;
     window.clearTimeout(timer);
+  };
+}
+
+/** The key frame and highlights of a video (UC17), as times that start playback there. */
+function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement) {
+  let stopped = false;
+  let timer = 0;
+  let found: VideoState | null = null;
+  let wanted: string | null = null; // the chunk of a search hit, until the key frame time is known
+  let shown: string | null = null;
+  let following = ''; // the job being waited for
+
+  const seek = (ms: number) => {
+    const apply = () => {
+      player.currentTime = ms / 1000;
+    };
+    if (player.readyState > 0) apply();
+    else player.addEventListener('loadedmetadata', apply, { once: true });
+  };
+  const jump = () => {
+    if (!wanted || !found?.video) return;
+    shown = wanted;
+    wanted = null;
+    seek(found.video.key_frame_ms);
+  };
+  const time = (ms: number, label: string) =>
+    `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-seek="${ms}">${esc(label)}</button>`;
+
+  function draw() {
+    const video = found?.video;
+    const job = found?.job;
+    const parts: string[] = [];
+    if (video) {
+      const times = [time(video.key_frame_ms, `Khung hình ${clock(video.key_frame_ms / 1000)}`)].concat(
+        video.highlights.map((h) => time(h.start_ms, `Nổi bật ${clock(h.start_ms / 1000)}–${clock((h.start_ms + h.duration_ms) / 1000)}`)),
+      );
+      parts.push(`<div class="fp-video__times" role="group" aria-label="Mốc thời gian trong video">${times.join('')}</div>`);
+      if (video.note) parts.push(`<p class="ds-text-callout fp-danger" role="status">${esc(video.note)}</p>`);
+    }
+    if (job?.status === 'queued' || job?.status === 'running') {
+      parts.push('<p class="ds-text-callout ds-fg-secondary" role="status">Đang đọc khung hình của video…</p>');
+    } else {
+      if (job?.status === 'failed') parts.push(`<p class="ds-text-callout fp-danger" role="alert">Không đọc được video: ${esc(reasonOf(job))}</p>`);
+      const wantsRead = !video || video.note || job?.status === 'failed' || host.file.search.state === 'storage_only';
+      if (wantsRead && found?.available && host.file.my_access === 'edit' && host.version === host.file.version) {
+        parts.push(`<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-read>${job ? 'Thử đọc lại video' : 'Đọc khung hình để tìm kiếm'}</button>`);
+      }
+    }
+    box.innerHTML = parts.join('');
+  }
+
+  async function load() {
+    window.clearTimeout(timer);
+    // An older server has no such endpoint: show nothing.
+    const next = await driveApi.videoInfo(host.file.id, host.version).catch(() => null);
+    if (stopped) return;
+    found = next?.applicable ? next : null;
+    draw();
+    jump();
+    const job = found?.job;
+    if (job?.status === 'queued' || job?.status === 'running') {
+      following = job.id;
+      timer = window.setTimeout(load, POLL_MS);
+    } else if (following && job?.id === following) {
+      following = '';
+      if (job.status === 'completed') host.changed?.(); // the file became searchable
+    }
+  }
+
+  box.addEventListener('click', async (ev) => {
+    const target = (ev.target as Element).closest<HTMLButtonElement>('button');
+    if (!target) return;
+    if (target.dataset.seek !== undefined) {
+      seek(Number(target.dataset.seek));
+      void player.play().catch(() => {});
+      return;
+    }
+    target.disabled = true;
+    try {
+      following = (await driveApi.analyzeVideo(host.file.id)).id;
+    } catch (err) {
+      if (!stopped) box.insertAdjacentHTML('beforeend', `<p class="ds-text-callout fp-danger" role="alert">${esc((err as Error).message)}</p>`);
+      target.disabled = false;
+      return;
+    }
+    if (!stopped) await load();
+  });
+  void load();
+
+  return {
+    /** A search hit: every chunk of a video comes from its key frame. */
+    select(chunk: Chunk | null, asked: boolean) {
+      if (!chunk || (!asked && chunk.id === shown)) return;
+      wanted = chunk.id;
+      jump();
+    },
+    stop() {
+      stopped = true;
+      window.clearTimeout(timer);
+    },
   };
 }
 
@@ -175,11 +322,13 @@ export function mediaViewer(host: Host, kind: 'video' | 'audio', settings: Promi
   host.stage.innerHTML = `<div class="fp-scroll fp-media fp-media--${kind}">
     <div class="fp-media__player">${skeleton(1)}</div>
     <p class="fp-note fp-media__error" role="alert" hidden></p>
+    ${kind === 'video' ? '<div class="fp-video"></div>' : ''}
     <div class="fp-transcribe"></div>
   </div>`;
   const box = host.stage.querySelector<HTMLElement>('.fp-media__player')!;
   const error = host.stage.querySelector<HTMLElement>('.fp-media__error')!;
   const stopTranscribe = transcribeBox(host.stage.querySelector<HTMLElement>('.fp-transcribe')!, host, settings);
+  const times = player instanceof HTMLVideoElement ? videoBox(host.stage.querySelector<HTMLElement>('.fp-video')!, host, player) : null;
 
   const fail = (reason: string) => {
     if (dead) return;
@@ -215,8 +364,10 @@ export function mediaViewer(host: Host, kind: 'video' | 'audio', settings: Promi
   );
 
   return {
+    select: (chunk, asked = false) => times?.select(chunk, asked),
     destroy() {
       dead = true;
+      times?.stop();
       stopTranscribe();
       player.pause();
       player.removeAttribute('src');

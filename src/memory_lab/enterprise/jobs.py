@@ -11,17 +11,20 @@ from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
 from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, automatic, insight_job
 from memory_lab.drive.photos import JOB_TYPE as PHOTO_JOB, analyze_photo, is_photo, photo_job
-from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
+from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB
+from memory_lab.drive.transcribe import AppleTranscriber, TranscriptionClient, save_transcript
 from memory_lab.drive.translate import JOB_TYPE as TRANSLATE_JOB, is_translation, save_translation
+from memory_lab.drive.video import JOB_TYPE as VIDEO_JOB, analyze_video, is_video, video_job
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantContextRegistry, TenantServices
+from memory_lab.providers import swift_ml
 from memory_lab.storage.filesystem.mime import is_indexable
 
 logger = logging.getLogger(__name__)
 REDIS_QUEUE_KEY = "mlab:jobs:queue"
-REDIS_BACKGROUND_KEY = "mlab:jobs:background"  # photo jobs: read only when the other list is empty
+REDIS_BACKGROUND_KEY = "mlab:jobs:background"  # photo and video jobs: read when the other list is empty
 SCHEDULE_INTERVAL_S = 600  # how often a worker looks for periodic work that is due
 
 
@@ -55,7 +58,7 @@ class JobQueue:
 
     def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         job = self.store.create_job(tenant_id, job_type, payload)
-        self.wake(job["id"], background=job_type == PHOTO_JOB)
+        self.wake(job["id"], background=job_type in (PHOTO_JOB, VIDEO_JOB))
         return job
 
     def watch(self, registry: TenantContextRegistry) -> None:
@@ -84,6 +87,20 @@ class JobQueue:
             doc = pipeline.store.document(identity, version)
             if is_photo(doc):
                 photo_job(registry.get(pipeline.tenant_id), self, doc, again=False)
+
+    def video_by_itself(self, registry: TenantContextRegistry, services: TenantServices, doc: Document) -> None:
+        """Queue the reading of an uploaded video (SWIFT_ML_VIDEO), unless indexing is off where it is.
+        Never fails the upload."""
+        settings = registry.settings
+        if not (settings.swift_ml_video and services.pipeline.reads_images and is_video(doc)):
+            return
+        try:
+            view = services.drive.view()
+            fits = services.store.raw_info(doc)[0] <= swift_ml.MAX_MEDIA_BYTES
+            if fits and doc.status != "trashed" and view.index_enabled(doc.bank_id, view.folder_of(doc)):
+                video_job(services, self, doc, again=False)
+        except Exception:
+            logger.warning("video_not_queued", extra={"document_id": doc.id}, exc_info=True)
 
     def wake(self, job_id: str, *, background: bool = False) -> None:
         """Tell workers waiting on Redis; without it they find the job on their next poll."""
@@ -164,6 +181,12 @@ class JobQueue:
                 return self.store.update_job(
                     job_id, status="completed", progress=100, result=payload, worker_id=wid
                 ) or job
+            if job["job_type"] == VIDEO_JOB:
+                payload = job["payload"]
+                analyze_video(tenant_services, registry.settings, payload["document_id"], payload["version"])
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=payload, worker_id=wid
+                ) or job
             raise ValueError(f"Unsupported job_type: {job['job_type']}")
         except Exception as exc:
             logger.exception("worker_job_failed", extra={"job_id": job_id, "tenant_id": job["tenant_id"]})
@@ -176,8 +199,11 @@ class JobQueue:
             ) or job
 
     def _transcribe(self, job: dict[str, Any], services: TenantServices, settings: Settings) -> dict[str, Any]:
-        client = TranscriptionClient.from_settings(settings)
         payload = job["payload"]
+        if locale := payload.get("locale"):
+            client = AppleTranscriber(services.pipeline.swift_ml, locale)
+        else:
+            client = TranscriptionClient.from_settings(settings)
         doc = save_transcript(services, client, payload["document_id"], payload["version"])
         return self._process_new(job["tenant_id"], services, settings, doc)
 
