@@ -163,7 +163,7 @@ class JobQueue:
                 ) or job
             if job["job_type"] == ANALYZE_JOB:
                 payload = job["payload"]
-                analyze(tenant_services, payload["document_id"], payload["version"])
+                analyze(tenant_services, self, payload["document_id"], payload["version"])
                 done = self.store.update_job(
                     job_id, status="completed", progress=100, result=payload, worker_id=wid
                 ) or job

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 JOB_TYPE = "transcribe"
 TRANSCRIPT_TAG = "chép lời"
+TRANSCRIPT_TITLE = "Bản chép lời - "  # what the app heads a transcript with
 STALE_AFTER = timedelta(hours=1)  # far above the request timeout: the worker of such a job has died
 NOT_CONFIGURED = "Chưa cấu hình chép lời: đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL"
 PARAGRAPH_GAP_MS = 2000  # a pause this long starts a new paragraph
@@ -233,6 +234,15 @@ def transcripts_of(store: FileStore, identity: str) -> list[str]:
     return [_transcript_of(identity, version) for version in sorted(versions)]
 
 
+def transcript_record(store: FileStore, identity: str) -> dict[str, Any] | None:
+    """The job record of the recording ``identity`` is the transcript of; None when it is not one."""
+    for path in store.path("drive/transcripts").glob("*.json"):
+        source, _, version = path.stem.rpartition("-")
+        if _transcript_of(source, version) == identity:
+            return store.get(f"drive/transcripts/{path.name}")
+    return None
+
+
 def locked_transcripts(store: FileStore, identity: str) -> list[str]:
     """The transcripts that exist or have a job record: those a caller has to hold locks for."""
     records = store.path("drive/transcripts").glob(f"{escape(identity)}-*.json")
@@ -287,7 +297,7 @@ def save_transcript(
     with services.store.lock(identity):
         # The provider takes minutes: the recording may have been moved, shared differently or trashed.
         source = services.drive.resolve_file(identity, version)
-        title = f"Bản chép lời - {Path(source.filename).stem}"
+        title = f"{TRANSCRIPT_TITLE}{Path(source.filename).stem}"
         output = transcript_id(source)
         existing = services.store.versions(output)
         doc = services.ingestion.ingest(

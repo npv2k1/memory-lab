@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 JOB_TYPE = "translate"
 TRANSLATION_TAG = "bản dịch"  # a label for people; the record says what is a translation
 TARGET = "vi"
+HEADER_START = "Bản dịch máy (Apple Translation) của tệp "  # the first line of a translation
 STALE_AFTER = timedelta(hours=1)
 MAX_CHARS = 200_000  # of one document
 MAX_UNIT_CHARS = 1500  # longer paragraphs are sent sentence by sentence
@@ -343,7 +344,7 @@ def save_translation(services: TenantServices, identity: str, version: str, lang
         stored = store.versions(identity)
         number = [doc.version for doc in stored].index(version) + 1
         header = (
-            f"> Bản dịch máy (Apple Translation) của tệp “{source.filename}”, phiên bản {number} "
+            f"> {HEADER_START}“{source.filename}”, phiên bản {number} "
             f"({version[:12]}), từ {name}. Có thể sai: hãy đối chiếu bản gốc."
         )
         output = output_id(identity)

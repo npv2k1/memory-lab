@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document
 from memory_lab.documents.parsers.apple import LABELS_PREFIX, NOTHING_FOUND
+from memory_lab.drive.generated import language_sample, transcript_language
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.photos import trim_cache
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
@@ -23,6 +24,7 @@ from memory_lab.storage.filesystem.mime import file_kind
 from memory_lab.storage.filesystem.store import FileStore, digest
 
 if TYPE_CHECKING:
+    from memory_lab.enterprise.jobs import JobQueue
     from memory_lab.enterprise.tenant_registry import TenantServices
 
 PIECE_CHARS = 1500  # well under the 5000 the server takes, so that the first piece starts soon
@@ -134,18 +136,17 @@ def pick_voice(voices: list[dict], language: str | None) -> dict | None:
     return max(found, key=rank, default=None)
 
 
-def _text_of(services: TenantServices, doc: Document) -> str:
-    """"" for what is not an indexed text document."""
+def _blocks_of(services: TenantServices, doc: Document) -> list[dict]:
+    """Empty for what is not an indexed text document."""
     if file_kind(doc.filename, doc.mime_type) != "document":
-        return ""
+        return []
     completed = services.drive.view().runs.get((doc.id, doc.version), (None, None))[1]
     if not completed:
-        return ""
+        return []
     try:
-        blocks = services.store.get(f"runs/{completed['pipeline_run_id']}/normalized.json")["blocks"]
+        return services.store.get(f"runs/{completed['pipeline_run_id']}/normalized.json")["blocks"]
     except FileNotFoundError:
-        return ""
-    return speakable(blocks)
+        return []
 
 
 def _voice_key(doc: Document) -> str:
@@ -153,11 +154,13 @@ def _voice_key(doc: Document) -> str:
 
 
 def _spoken_by(
-    services: TenantServices, doc: Document, client: SwiftMLClient, text: str
+    services: TenantServices, doc: Document, client: SwiftMLClient, sample: str, known: str | None
 ) -> tuple[str, dict] | None:
-    """(language, voice). Asking sends the start of the text to swift-ml, so the answer is kept."""
+    """(language, voice). Without a ``known`` language the start of ``sample`` is sent to swift-ml to detect
+    it, so the answer is kept."""
     store = services.store
-    start = text[:DETECT_CHARS]
+    start = sample[:DETECT_CHARS]
+    asked = digest(f"{known}\0{start}".encode() if known else start.encode())
     now = datetime.now(UTC)
     try:
         kept = store.get(_voice_key(doc))
@@ -171,14 +174,14 @@ def _spoken_by(
             store.put(_voice_key(doc), record)
 
     if kept:
-        fresh = kept.get("text") == digest(start.encode()) and (
+        fresh = kept.get("text") == asked and (
             now - datetime.fromisoformat(kept["at"]) < VOICE_MAX_AGE
         )
         failed = kept.get("failed_at")
         if fresh or (failed and now - datetime.fromisoformat(failed) < RETRY_AFTER):
             return old
     try:
-        language = client.detect_language(start)
+        language = known or client.detect_language(start)
         voice = pick_voice(client.voices(language), language) if language else None
     except SwiftMLError:
         if not kept:
@@ -188,23 +191,28 @@ def _spoken_by(
     if not voice:
         store.path(_voice_key(doc)).unlink(missing_ok=True)
         return None
-    keep({"language": language, "voice": voice, "text": digest(start.encode()), "at": now.isoformat()})
+    keep({"language": language, "voice": voice, "text": asked, "at": now.isoformat()})
     return language, voice
 
 
-def reading(services: TenantServices, doc: Document) -> tuple[str, dict, list[str]] | None:
+def reading(services: TenantServices, queue: JobQueue, doc: Document) -> tuple[str, dict, list[str]] | None:
     """(language, voice, pieces) of a document that can be listened to."""
     client: SwiftMLClient | None = services.pipeline.swift_ml
-    if client is None or not client.configured or not (text := _text_of(services, doc)):
+    if client is None or not client.configured:
         return None
-    if not (spoken_by := _spoken_by(services, doc, client, text)):
+    blocks = _blocks_of(services, doc)
+    if not (text := speakable(blocks)):
+        return None
+    sample = speakable(language_sample(services.store, doc.id, blocks)) or text
+    spoken_by = _spoken_by(services, doc, client, sample, transcript_language(services, queue, doc))
+    if not spoken_by:
         return None
     return *spoken_by, split_speech(text)
 
 
-def audio(services: TenantServices, doc: Document, number: int, cache_max: int) -> bytes:
+def audio(services: TenantServices, queue: JobQueue, doc: Document, number: int, cache_max: int) -> bytes:
     """One piece as WAV, made on the first request. The caller has checked that ``doc`` may be seen."""
-    found = reading(services, doc)
+    found = reading(services, queue, doc)
     if not found:
         raise Conflict("Không đọc được tệp này thành tiếng")
     language, voice, pieces = found

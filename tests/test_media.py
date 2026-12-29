@@ -10,10 +10,11 @@ from datetime import timedelta
 import httpx
 import pytest
 from PIL import Image
-from test_insights import CONFIG, NOBODY, FakeLLM, add, build, ok, reprocess, work
+from test_insights import CONFIG, NOBODY, FakeLLM, add, analyze, build, ok, read, reprocess, work
 
 from memory_lab.core.config import Settings
-from memory_lab.drive import speech, video
+from memory_lab.drive import generated, speech, translate, video
+from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.drive.transcribe import TranscriptionClient, timed_text
 from memory_lab.observability import action_log
 from memory_lab.providers import swift_ml
@@ -535,7 +536,7 @@ def test_the_kept_voice_is_asked_again_when_stale_and_still_used_while_the_mac_i
         if stale == "old":
             monkeypatch.setattr(speech, "VOICE_MAX_AGE", timedelta(0))
         else:
-            monkeypatch.setattr(speech, "_text_of", lambda services, doc: f"{len(asked)} Lịch giao hàng.")
+            monkeypatch.setattr(speech, "_blocks_of", lambda services, doc: [{"type": "text", "text": "Lịch giao hàng."}])
 
     asked: list[str] = []
 
@@ -792,3 +793,92 @@ def test_only_a_short_tail_of_the_decoder_output_is_logged_without_paths(fake_cv
     [message] = [r.getMessage() for r in caplog.records if r.name == video.__name__]
     assert message.endswith("Invalid data END") and len(message) < 700
     assert "v.mp4" not in message and "secret" not in message and "/" not in message
+
+
+# --- the language of files the app wrote ---
+
+ENGLISH = "[00:00] The delivery moves to Thursday.\n\n[00:02] Please count the notebooks."
+
+
+def detections(app) -> list[str]:
+    """The texts sent for language detection from now on."""
+    sent: list[str] = []
+    real = app.pipeline.swift_ml._transport.handler
+
+    def watching(request):
+        if request.url.path == "/v1/text/detect-language":
+            sent.append(json.loads(request.content)["text"])
+        return real(request)
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(watching)
+    return sent
+
+
+def transcribed(app, **params) -> dict:
+    recording = upload(app, "standup.wav", WAV)
+    ok(transcribe(app, recording, **params), 202)
+    [job] = jobs_of(work(app), "transcribe")
+    assert job["status"] == "completed", job
+    return detail(app, job["result"]["document_id"])
+
+
+def test_the_title_and_times_of_a_transcript_do_not_decide_its_language(tmp_path, monkeypatch):
+    monkeypatch.setattr(TranscriptionClient, "transcribe", lambda self, path, **kw: ENGLISH)
+    app = media_app(tmp_path, **STT)
+    app.fake.language = "en"
+    doc = transcribed(app)
+    sent = detections(app)
+    assert speech_info(app, doc)["language"] == "en"
+    ok(analyze(app, doc), 202)
+    work(app)
+    assert len(sent) == 2
+    for words in sent:
+        assert "Thursday" in words and "chép lời" not in words and "00:0" not in words
+
+
+def test_the_locale_a_transcript_was_made_in_is_used_instead_of_detection(tmp_path):
+    app = media_app(tmp_path)
+    app.fake.language = "vi"
+    doc = transcribed(app, locale="en-GB")
+    sent = detections(app)
+    assert speech_info(app, doc)["language"] == "en" and speech_info(app, doc)["voice"]["language"].startswith("en")
+    ok(analyze(app, doc), 202)
+    work(app)
+    assert read(app, doc)["insights"]["language"] == "en" and sent == []
+
+
+def test_a_locale_that_did_not_make_the_transcript_is_not_used(tmp_path, monkeypatch):
+    monkeypatch.setattr(TranscriptionClient, "transcribe", lambda self, path, **kw: ENGLISH)
+    app = media_app(tmp_path, **STT)
+    app.fake.language = "vi"
+    doc = transcribed(app)
+    app.fake.failure = _refused(422, "language_not_installed")
+    recording = next(f for f in ok(app.get("/drive", headers=app.owner))["files"] if f["filename"] == "standup.wav")
+    ok(transcribe(app, recording, locale="en-GB"), 202)
+    [job] = jobs_of(work(app), "transcribe")
+    assert job["status"] == "failed"
+    app.fake.failure = None
+    sent = detections(app)
+    assert speech_info(app, doc)["language"] == "vi" and len(sent) == 1
+
+
+def test_a_file_a_user_named_like_a_transcript_is_read_whole(tmp_path):
+    app = media_app(tmp_path)
+    app.fake.language = "en"
+    doc = add(app, "Bản chép lời - họp.md", b"# B\xe1\xba\xa3n ch\xc3\xa9p l\xe1\xbb\x9di - x\n\n[00:00] Hello team.")
+    work(app)
+    sent = detections(app)
+    speech_info(app, doc)
+    assert sent and "chép lời" in sent[0]
+
+
+def test_the_header_of_a_translation_is_left_out_of_the_sample(tmp_path):
+    store = FileStore(tmp_path)
+    blocks = [
+        {"type": "quote", "text": "> Bản dịch máy (Apple Translation) của tệp “a.md”, phiên bản 1 (abc), từ tiếng Anh."},
+        {"type": "text", "text": "Nội dung đã dịch."},
+    ]
+    assert generated.language_sample(store, translate.output_id("src"), blocks) == blocks  # no record yet
+    store.put(translate.record_key("src"), {"jobs": {}, "versions": {}})
+    assert generated.language_sample(store, translate.output_id("src"), blocks) == blocks[1:]
+    assert generated.language_sample(store, "another", blocks) == blocks
