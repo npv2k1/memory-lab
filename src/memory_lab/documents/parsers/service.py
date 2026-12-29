@@ -1,13 +1,23 @@
 from memory_lab.core.contracts import DocumentParser
 from memory_lab.core.models import Document, ParsedDocument
 from memory_lab.documents.parsers.adapters import DoclingParser, TextParser
+from memory_lab.documents.parsers.apple import AppleParser
+from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.storage.filesystem.store import FileStore
 
 
 class ParsingService:
-    def __init__(self, store: FileStore, parsers: dict[str, DocumentParser] | None = None):
+    def __init__(
+        self,
+        store: FileStore,
+        parsers: dict[str, DocumentParser] | None = None,
+        *,
+        swift_ml: SwiftMLClient | None = None,
+    ):
         self.store = store
-        self.parsers = parsers if parsers is not None else {"text": TextParser(), "docling": DoclingParser()}
+        self.parsers = parsers if parsers is not None else {
+            "text": TextParser(), "docling": DoclingParser(), "apple": AppleParser(swift_ml or SwiftMLClient("")),
+        }
 
     def version(self, name: str) -> str:
         return self.parsers[name].version

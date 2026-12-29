@@ -24,8 +24,10 @@ import {
 
 const VIEW_KEY = 'mlab_drive_view';
 const POLL_MS = 2000;
-const HINT = 'Tài liệu và mã nguồn đi tiếp vào Chỉ mục; các tệp khác chỉ lưu trữ, vẫn xem trước và tải về được.';
-const SUBTITLE = 'Drive của nhóm, nhận mọi loại tệp. Tài liệu và mã nguồn được đưa vào chỉ mục để hỏi có trích dẫn.';
+/** What the server indexes, to start a sentence. */
+const indexedKinds = () => (data?.settings.swift_ml ? 'Tài liệu, ảnh' : 'Tài liệu');
+const hint = () => `${indexedKinds()} và mã nguồn đi tiếp vào Chỉ mục; các tệp khác chỉ lưu trữ, vẫn xem trước và tải về được.`;
+const subtitle = () => `Drive của nhóm, nhận mọi loại tệp. ${indexedKinds()} và mã nguồn được đưa vào chỉ mục để hỏi có trích dẫn.`;
 const phone = window.matchMedia('(max-width: 719.98px)');
 
 type View = 'list' | 'grid';
@@ -321,7 +323,7 @@ function render() {
   title.title = folder ? folder.name : '';
   $('drive-subtitle').textContent = folder
     ? `${formatNumber(folder.file_count)} tệp, kể cả thư mục con${folder.shared_with ? ` · chia sẻ với ${formatNumber(folder.shared_with)} người` : ''}`
-    : SUBTITLE;
+    : subtitle();
 
   const writable = canWrite();
   for (const id of ['drive-upload', 'drive-new-folder']) {
@@ -333,7 +335,7 @@ function render() {
   $('drive-source').hidden = false;
   sourceSwitch.set((folder ?? space).index_enabled);
   (sourceSwitch.el as HTMLButtonElement).disabled = !writable;
-  $('drive-source').title = `Tài liệu và mã nguồn trong ${folder ? 'thư mục' : 'không gian'} này được dùng cho tìm kiếm và trả lời`;
+  $('drive-source').title = `${indexedKinds()} và mã nguồn trong ${folder ? 'thư mục' : 'không gian'} này được dùng cho tìm kiếm và trả lời`;
   const current = SORTS.find((item) => item.key === sort.key)!;
   write('drive-sort', `Sắp xếp: ${esc(current.label)} ${icon('chevronDown', { size: 10 })}`);
 
@@ -376,7 +378,7 @@ function filesHtml(files: DriveFile[]): string {
   const label = largest ? 'Tệp lớn nhất' : `Tệp · ${formatNumber(files.length)}`;
   const note = largest
     ? '<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-largest-close data-fk="largest-close">Đóng danh sách tệp lớn nhất</button>'
-    : `<span class="ds-text-callout ds-fg-secondary">${HINT}</span>`;
+    : `<span class="ds-text-callout ds-fg-secondary">${hint()}</span>`;
   return `<section class="ml-drive__section" aria-labelledby="drive-files-label">
     <div class="ml-drive__section-head"><h2 class="ml-section-label" id="drive-files-label">${label}</h2>${note}</div>
     ${view === 'grid' ? gridHtml(files) : tableHtml(files, largest ? { key: 'size', desc: true } : sort, Boolean(query) || largest)}

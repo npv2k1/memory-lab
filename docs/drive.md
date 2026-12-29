@@ -10,7 +10,7 @@ Một tệp trong Drive chính là một `Document` đã có: cùng định danh
 |---|---|
 | Không gian | Một memory bank (`bank_id`). Thư mục và tệp luôn thuộc đúng một không gian. |
 | Thư mục | `Folder`, lồng nhau qua `parent_id`. `folder_id = null` là gốc không gian. |
-| Tệp tìm được | Loại đọc được (PDF, DOCX, Markdown, text, HTML, mã nguồn) và không quá `MAX_INDEX_BYTES`. |
+| Tệp tìm được | Loại đọc được (PDF, DOCX, Markdown, text, HTML, mã nguồn; thêm ảnh và PDF scan khi đặt `SWIFT_ML_BASE_URL`) và không quá `MAX_INDEX_BYTES`. |
 | Chỉ lưu trữ | Mọi tệp khác: có phiên bản, chia sẻ, xem trước, nhưng không vào tìm kiếm. |
 | Phiên bản hiện tại | Phiên bản active mới nhất theo `Document.current_since`. Số phiên bản đếm từ 1, cũ đến mới. |
 
@@ -44,7 +44,7 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | Lời gọi | Vai trò | Kết quả |
 |---|---|---|
 | `GET /drive/summary?bank_id=` | viewer | `Summary` (bỏ `bank_id` = mọi không gian) |
-| `GET /drive/settings` | viewer | `{transcription: bool, max_upload_bytes, max_index_bytes, backend: "local"\|"s3", auth_enabled: bool, me: Person, my_role}` |
+| `GET /drive/settings` | viewer | `{transcription: bool, swift_ml: bool, max_upload_bytes, max_index_bytes, backend: "local"\|"s3", auth_enabled: bool, me: Person, my_role}` |
 | `GET /drive/spaces` | viewer | `Space[]`; luôn có `default` |
 | `PATCH /drive/spaces/{bank_id}` | editor | body `{index_enabled}` → `Space` |
 | `GET /drive?bank_id=&folder_id=&recursive=&q=&kind=` | viewer | `Listing`. `q` lọc tên tệp không phân biệt hoa thường và dấu |
@@ -141,3 +141,45 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 | `MAX_UPLOAD_BYTES` | 512 MB | Tệp lớn nhất được lưu |
 | `MAX_INDEX_BYTES` | 50 MB | Tệp lớn hơn chỉ lưu trữ |
 | `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY` | trống | API chép lời kiểu OpenAI (`POST /audio/transcriptions`); trống thì nút “Chép lời” tắt |
+| `SWIFT_ML_BASE_URL` | trống | Địa chỉ dịch vụ swift-ml (Apple Vision) chạy trên máy Mac; trống thì tắt |
+| `SWIFT_ML_TIMEOUT_S` | `60` | Thời gian chờ mỗi request, tính bằng giây |
+| `SWIFT_ML_LANGUAGES` | `vi-VT,en-US` | Ngôn ngữ nhận dạng chữ; đổi thì lần xử lý sau tạo run mới |
+| `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
+
+## Ảnh, bản scan và mã QR (swift-ml)
+
+Chỉ có khi đặt `SWIFT_ML_BASE_URL`; để trống thì mọi thứ như khi không có tính năng này.
+
+### Tệp nào tìm được thêm
+
+- Ảnh PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF (xét theo nội dung tệp), không quá `MAX_INDEX_BYTES`. SVG, ICO, PSD vẫn chỉ lưu trữ.
+- Ảnh được đọc chữ, bảng, danh sách và mã QR/mã vạch. Ảnh không có chữ và mã thì lấy nhãn nhận diện vật thể.
+- TIFF nhiều trang được đọc từng trang theo thứ tự, mỗi trang có số trang riêng (swift-ml chỉ đọc trang đầu của một tệp nên từng trang được gửi riêng). Thư mục TIFF được đánh dấu là bản thu nhỏ (`NewSubfileType`) không tính là trang, trừ khi tệp chỉ có bản thu nhỏ.
+- PDF scan: trang cần OCR là trang gần như không có lớp chữ (dưới 20 ký tự) nhưng có ảnh, hoặc có dưới 200 ký tự (dấu chữ ký, chân trang của máy quét) trong khi một ảnh phủ ít nhất 70% diện tích trang. Khi trình đọc là `auto` và có ít nhất một trang như vậy, cả tệp dùng trình đọc `apple`; trang còn lại vẫn lấy từ lớp chữ. PDF khác, PDF mã hoá hoặc hỏng vẫn dùng Docling.
+- Có thể chọn trình đọc `apple` trong Cài đặt hoặc “Xử lý lại với tuỳ chọn”. `apple` chỉ đọc ảnh và PDF, và không dùng được với cách chia đoạn `hybrid` (cách chia `auto` thành `fixed`).
+- Khi `apple` là mặc định (đã lưu trong Cài đặt hoặc từ `.env`) thay vì được chọn cho lần xử lý đó, nó được hiểu là `auto` nếu swift-ml đang tắt, tệp không phải ảnh hay PDF, hoặc cách chia được chọn là `hybrid`: DOCX, Markdown, trang web và bản chép lời vẫn xử lý như thường. Chọn rõ `apple` cho một tệp mà nó không đọc được thì vẫn báo lỗi.
+- Trình đọc `auto` cùng cách chia `hybrid` nghĩa là Docling, kể cả với ảnh và PDF scan (giống tệp văn bản).
+
+### Kết quả đọc
+
+- Mỗi đoạn đọc bằng Vision có số trang và `bbox` `{l, t, r, b, coord_origin: "TOPLEFT"}` theo trang như khi hiển thị (đã xoay): đơn vị điểm PDF với PDF, pixel với ảnh. `parsed.json` ghi `width`, `height` của từng trang cùng đơn vị, để tô sáng thì chia cho hai số này. Trang PDF đọc từ lớp chữ không có `bbox`.
+- `parsed.json` còn có dữ liệu nhận ra trên trang (ngày, tiền, điện thoại, email, địa chỉ…), mã QR/mã vạch và nhãn ảnh.
+
+### Khi máy Mac tắt
+
+Lần xử lý ảnh hoặc PDF scan bị đánh dấu lỗi kèm thông báo; xử lý lại khi máy Mac đã bật. Không tự chuyển sang Docling. Một trang PDF hoặc TIFF lỗi thì cả run lỗi và thông báo ghi số trang. Gọi xử lý đồng bộ qua API trả về 502 kèm thông báo đó. Khi tắt tính năng, ảnh bị lỗi không có nút “Thử lại” (không có gì đọc được nó). Tệp đã lập chỉ mục vẫn tìm được, các loại tệp khác xử lý như thường.
+
+### Giới hạn
+
+- Trình duyệt không hiển thị HEIC và TIFF nên không có xem trước, và do đó không khoanh được đoạn trên ảnh; chữ vẫn tìm được.
+- Chỉ một trang scan là cả tệp PDF dùng trình đọc `apple`: các trang còn lại lấy từ lớp chữ, không qua Docling (không có bố cục, bảng của Docling).
+- Ảnh (hoặc trang TIFF) vượt giới hạn điểm ảnh của Pillow (khoảng 89 triệu) bị từ chối.
+- TIFF hơn 500 trang bị từ chối trước khi gửi trang nào; hãy tách tệp.
+- Mật khẩu, khoá in thành chữ trên ảnh không được che; chỉ nội dung mã mới được che.
+
+### Riêng tư
+
+- Ảnh và trang PDF scan được gửi tới máy chạy swift-ml để nhận dạng; chỉ đặt địa chỉ của máy bạn tin cậy, trên mạng nội bộ.
+- Mã QR không bao giờ được mở hay tải. Nội dung bắt đầu bằng `otpauth://` hoặc `otpauth-migration://` được lưu là `<scheme>[đã che]` (ví dụ `otpauth://[đã che]`); trong mã `WIFI:`, mật khẩu (`P:`) và khoá (`K:`) được lưu là `[đã che]`, kể cả phần đứng sau mà không phải một trường `WIFI` đã biết (mã viết sai thì che dư còn hơn để lộ).
+- Chỉ nội dung mã được che. Mật khẩu in thành chữ trên ảnh vẫn được đọc và tìm được, và tệp gốc vẫn còn nguyên mã QR với người được xem tệp.
+- Nội dung đọc ra đi theo quyền, thùng rác và tenant của tệp. Nhật ký hành động không ghi nội dung tài liệu, chữ đọc được hay nội dung mã QR.

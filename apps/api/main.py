@@ -54,10 +54,12 @@ from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
 from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
+from memory_lab.observability.action_log import describe_error
 from memory_lab.memory.service import MemoryBankNotFound, MemoryService, validate_bank_id
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
+from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.mime import is_inline
 from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded, forget_usage, reuse_usage
@@ -137,6 +139,7 @@ def create_app(
             store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}",
             rerank=build_rerank_pipeline(settings),
             tenant_id=settings.default_tenant_id,
+            swift_ml=SwiftMLClient.from_settings(settings),
         )
 
     graph = build_graph_store(settings, store, settings.default_tenant_id)
@@ -257,7 +260,7 @@ def create_app(
         try:
             response = await call_next(request)
         except Exception as exc:
-            _log_request(request, 500, started, None, error=f"{type(exc).__name__}: {exc}")
+            _log_request(request, 500, started, None, error=describe_error(exc))
             raise
         _log_request(request, response.status_code, started, None)
         elapsed = time.perf_counter() - started
@@ -336,6 +339,10 @@ def create_app(
     @app.exception_handler(ValueError)
     async def invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(SwiftMLError)
+    async def swift_ml_failed(_request, exc):
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.exception_handler(QuotaExceeded)
     async def quota_exceeded(_request, exc):

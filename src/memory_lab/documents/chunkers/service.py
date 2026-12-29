@@ -10,15 +10,22 @@ from memory_lab.storage.filesystem.store import FileStore
 TEXT_PARSER_SUFFIXES = {".txt", ".md", *CODE_LANGUAGES}
 
 
-def resolve_auto(config: PipelineConfig, filename: str) -> PipelineConfig:
-    """Replace ``auto`` with the parser and chunker for this file type."""
+def resolve_auto(config: PipelineConfig, filename: str, *, apple: bool = False) -> PipelineConfig:
+    """Replace ``auto`` with the parser and chunker for this file type.
+
+    ``apple`` says that the file is an image or a scanned PDF and swift-ml can read it.
+    """
     suffix = Path(filename).suffix.lower()
     parser = config.parser
-    if parser == "auto":
+    if parser == "auto" and apple:
+        parser = "apple"
+    elif parser == "auto":
         parser = "text" if suffix in TEXT_PARSER_SUFFIXES and config.chunker != "hybrid" else "docling"
     chunker = config.chunker
     if chunker == "auto":
-        if suffix in CODE_LANGUAGES:
+        if parser == "apple":
+            chunker = "fixed"
+        elif suffix in CODE_LANGUAGES:
             chunker = "code"
         elif suffix in {".md", ".html"}:
             chunker = "heading"

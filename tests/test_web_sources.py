@@ -297,6 +297,19 @@ def test_one_page_becomes_a_searchable_document(app):
     assert hits[0]["chunk"]["source_uri"] == "https://example.com/docs"
 
 
+def test_pages_are_processed_when_apple_is_the_default_parser(tmp_path):
+    pytest.importorskip("trafilatura")
+    pipeline = DocumentPipeline(
+        FileStore(tmp_path), FakeEmbedding(), QdrantIndex(QdrantClient(":memory:"), "docs"), "fake"
+    )
+    app = TestClient(create_app(Settings(_env_file=None, data_dir=tmp_path, default_parser="apple"), pipeline))
+    app.queue, app.registry = app.app.state.job_queue, app.app.state.registry
+    use(app, Site({"https://example.com/": html("Install garage")}))
+    _source_id, job = crawl(app)
+    assert job["status"] == "completed", job["error"]
+    assert (job["result"]["added"], job["result"]["failed"]) == (1, 0)
+
+
 def test_depth_and_max_pages(app):
     pages = {
         "https://example.com/": html("Home", links=["/a", "/b", "https://other.com/x"]),

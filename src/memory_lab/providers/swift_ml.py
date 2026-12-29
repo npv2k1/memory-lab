@@ -1,0 +1,330 @@
+"""HTTP client for swift-ml, a server wrapping Apple's Vision, Foundation Models, Translation and Speech.
+
+Every request stays on that server: LLM calls always ask for the ``on_device`` provider. action_log
+spans record only the path, sizes, status and duration, and errors never quote a response body,
+because both directions carry document content.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import struct
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from memory_lab.core.config import Settings
+from memory_lab.documents.images import prepare_image
+from memory_lab.observability import action_log
+
+MAX_MEDIA_BYTES = 100 * 1024 * 1024
+TRANSLATE_BATCH = 100
+
+_MEDIA_TYPES = {
+    "audio/flac", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-caf", "audio/x-m4a", "video/mp4",
+    "video/quicktime",
+}
+_FILE_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/heic": "heic", "image/tiff": "tiff"}
+_ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+_slots: dict[str, threading.BoundedSemaphore] = {}
+_slots_lock = threading.Lock()
+
+
+class SwiftMLError(RuntimeError):
+    """Raised when swift-ml is not configured, unreachable, or returns an unusable response."""
+
+    safe_to_log = True  # status and error code only, never the server's text
+
+
+class SwiftMLClient:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 60.0,
+        languages: str = "vi-VT,en-US",
+        max_parallel: int = 4,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        if max_parallel < 1:  # a semaphore of 0 would block every request for good
+            raise ValueError("max_parallel phải từ 1 trở lên")
+        self.base_url = base_url.strip().rstrip("/")
+        self.timeout = timeout
+        self.languages = languages
+        self.max_parallel = max_parallel
+        self._transport = transport
+        # Shared by every client of this server, so that several clients do not multiply the limit.
+        with _slots_lock:
+            self._slot = _slots.setdefault(self.base_url, threading.BoundedSemaphore(max_parallel))
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> SwiftMLClient:
+        return cls(
+            settings.swift_ml_base_url,
+            timeout=settings.swift_ml_timeout_s,
+            languages=settings.swift_ml_languages,
+            max_parallel=settings.swift_ml_max_parallel,
+        )
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url)
+
+    # --- images ---
+
+    def documents(self, image: bytes, mime_type: str) -> dict:
+        params = {"languages": self.languages} if self.languages else {}
+        return self._vision("documents", image, mime_type, params)
+
+    def barcodes(self, image: bytes, mime_type: str) -> dict:
+        return self._vision("barcodes", image, mime_type)
+
+    def classify(self, image: bytes, mime_type: str, *, limit: int = 5, min_confidence: float = 0.1) -> dict:
+        return self._vision("classify", image, mime_type, {"limit": limit, "minConfidence": min_confidence})
+
+    def aesthetics(self, image: bytes, mime_type: str) -> dict:
+        return self._vision("aesthetics", image, mime_type)
+
+    def horizon(self, image: bytes, mime_type: str) -> dict:
+        return self._vision("horizon", image, mime_type)
+
+    def lens_smudge(self, image: bytes, mime_type: str) -> dict:
+        return self._vision("lens-smudge", image, mime_type)
+
+    def saliency(self, image: bytes, mime_type: str, *, kind: str = "attention") -> dict:
+        return self._vision("saliency", image, mime_type, {"kind": kind})
+
+    def faces(self, image: bytes, mime_type: str) -> dict:
+        return self._vision("faces", image, mime_type, {"quality": "true"})
+
+    def featureprint(self, image: bytes, mime_type: str) -> list[float]:
+        result = self._vision("featureprint", image, mime_type)
+        try:
+            raw = base64.b64decode(result["vector"], validate=True)
+            if not raw:
+                raise ValueError
+            return list(struct.unpack(f"<{len(raw) // 4}f", raw))
+        except (KeyError, TypeError, ValueError, struct.error) as exc:
+            raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ") from exc
+
+    def document_scan(self, image: bytes, mime_type: str) -> tuple[bytes, str]:
+        return self._image_result("document-scan", image, mime_type, "jpeg")
+
+    def foreground(self, image: bytes, mime_type: str) -> tuple[bytes, str]:
+        return self._image_result("foreground", image, mime_type, "png")
+
+    def cluster_faces(self, images: list[tuple[str, bytes, str]]) -> dict:
+        items = []
+        for identity, content, mime_type in images:
+            content, mime_type = prepare_image(content, mime_type)
+            items.append({
+                "id": identity,
+                "data": base64.b64encode(content).decode("ascii"),
+                "fileExtension": _FILE_EXTENSIONS[mime_type],
+            })
+        return self._json("cluster_faces", "/v1/media/faces/cluster", body={"images": items})
+
+    # --- text ---
+
+    def generate(self, prompt: str, *, instructions: str = "", max_tokens: int | None = None) -> str:
+        body: dict[str, Any] = {"prompt": prompt, "provider": "on_device"}
+        if instructions:
+            body["instructions"] = instructions
+        if max_tokens is not None:
+            body["maxTokens"] = max_tokens
+        data = self._json("generate", "/v1/llm/generate", body=body)
+        return self._field(data, "text", str)
+
+    def structured(self, prompt: str, schema: dict, *, instructions: str = "") -> dict:
+        body: dict[str, Any] = {"prompt": prompt, "schema": schema, "provider": "on_device"}
+        if instructions:
+            body["instructions"] = instructions
+        data = self._json("structured", "/v1/llm/structured", body=body)
+        try:
+            value = json.loads(self._field(data, "json", str))
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            raise SwiftMLError("swift-ml trả về JSON có cấu trúc không hợp lệ")
+        return value
+
+    def token_count(self, prompt: str, instructions: str = "") -> dict:
+        body = {"prompt": prompt}
+        if instructions:
+            body["instructions"] = instructions
+        return self._json("token_count", "/v1/llm/token-count", body=body)
+
+    def detect_language(self, text: str) -> str | None:
+        return self._json("detect_language", "/v1/text/detect-language", body={"text": text}).get("language")
+
+    def translate(self, texts: list[str], target: str, source: str | None = None) -> list[str]:
+        translated: list[str] = []
+        for start in range(0, len(texts), TRANSLATE_BATCH):
+            batch = texts[start:start + TRANSLATE_BATCH]
+            body: dict[str, Any] = {"texts": batch, "target": target}
+            if source:
+                body["source"] = source
+            data = self._json("translate", "/v1/translation/translate", body=body)
+            try:
+                results = [unit["targetText"] for unit in data["translations"]]
+            except (KeyError, TypeError) as exc:
+                raise SwiftMLError("swift-ml trả về bản dịch không đúng định dạng") from exc
+            if not all(isinstance(result, str) for result in results):
+                raise SwiftMLError("swift-ml trả về bản dịch không đúng định dạng")
+            if len(results) != len(batch):
+                raise SwiftMLError("swift-ml trả về thiếu bản dịch")
+            translated.extend(results)
+        return translated
+
+    # --- media ---
+
+    def speech_locales(self) -> list[dict]:
+        data = self._json("speech_locales", "/v1/speech/locales", method="GET")
+        return self._field(data, "locales", list)
+
+    def voices(self, language: str | None = None) -> list[dict]:
+        params = {"language": language} if language else {}
+        data = self._json("voices", "/v1/speech/voices", method="GET", params=params)
+        return self._field(data, "voices", list)
+
+    def transcribe(self, path: Path, mime_type: str, locale: str) -> dict:
+        return self._media("transcribe", "/v1/speech/transcribe", path, mime_type, {"locale": locale})
+
+    def analyze_video(self, path: Path, mime_type: str) -> dict:
+        return self._media("analyze_video", "/v1/media/video/analyze", path, mime_type, {})
+
+    def synthesize(self, text: str, *, language: str | None = None, voice: str | None = None) -> bytes:
+        body = {"text": text, "format": "wav"}
+        if language:
+            body["language"] = language
+        if voice:
+            body["voice"] = voice
+        payload = json.dumps(body).encode()
+        response = self._send(
+            "synthesize", "POST", "/v1/speech/synthesize", content=payload, size=len(payload),
+            content_type="application/json",
+        )
+        return self._binary(response, "audio/")[0]
+
+    # --- transport ---
+
+    def _send(
+        self,
+        action: str,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        content: Any = None,
+        size: int = 0,
+        content_type: str = "",
+    ) -> httpx.Response:
+        if not self.configured:
+            raise SwiftMLError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+        headers = {"Content-Type": content_type} if content_type else {}
+        with self._slot, action_log.span("provider", f"swift_ml_{action}", path=path, bytes=size) as span:
+            try:
+                with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                    response = client.request(
+                        method, f"{self.base_url}{path}", params=params, content=content, headers=headers,
+                    )
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                raise SwiftMLError(f"Không gọi được swift-ml: {type(exc).__name__}") from exc
+            span["http_status"] = response.status_code
+            span["response_bytes"] = len(response.content)
+            if response.is_error:
+                raise _refusal(response)
+            return response
+
+    def _json(
+        self,
+        action: str,
+        path: str,
+        *,
+        method: str = "POST",
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict:
+        payload = None if body is None else json.dumps(body).encode()
+        response = self._send(
+            action, method, path, params=params, content=payload, size=len(payload or b""),
+            content_type="application/json" if payload else "",
+        )
+        return _data(response)
+
+    def _vision(self, name: str, image: bytes, mime_type: str, params: dict[str, Any] | None = None) -> dict:
+        content, content_type = prepare_image(image, mime_type)
+        response = self._send(
+            name.replace("-", "_"), "POST", f"/v1/vision/{name}", params=params, content=content,
+            size=len(content), content_type=content_type,
+        )
+        return _data(response)
+
+    def _image_result(self, name: str, image: bytes, mime_type: str, output: str) -> tuple[bytes, str]:
+        content, content_type = prepare_image(image, mime_type)
+        response = self._send(
+            name.replace("-", "_"), "POST", f"/v1/vision/{name}", params={"format": output}, content=content,
+            size=len(content), content_type=content_type,
+        )
+        return self._binary(response, "image/")
+
+    def _media(self, action: str, endpoint: str, path: Path, mime_type: str, params: dict[str, Any]) -> dict:
+        size = path.stat().st_size
+        if size > MAX_MEDIA_BYTES:
+            raise SwiftMLError("Tệp quá lớn: swift-ml chỉ nhận âm thanh và video tối đa 100 MB")
+        mime = "audio/wav" if mime_type == "audio/x-wav" else mime_type
+        with path.open("rb") as handle:
+            response = self._send(
+                action, "POST", endpoint, params=params, content=handle, size=size,
+                content_type=mime if mime in _MEDIA_TYPES else "application/octet-stream",
+            )
+        return _data(response)
+
+    @staticmethod
+    def _binary(response: httpx.Response, family: str) -> tuple[bytes, str]:
+        mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not mime.startswith(family) or not response.content:
+            raise SwiftMLError("swift-ml không trả về tệp kết quả hợp lệ")
+        return response.content, mime
+
+    @staticmethod
+    def _field(data: dict, name: str, kind: type) -> Any:
+        value = data.get(name)
+        if not isinstance(value, kind):
+            raise SwiftMLError(f"swift-ml trả về data thiếu trường {name}")
+        return value
+
+
+def _data(response: httpx.Response) -> dict:
+    """The ``data`` of a successful envelope."""
+    try:
+        envelope = response.json()
+    except ValueError as exc:
+        raise SwiftMLError("swift-ml trả về dữ liệu không phải JSON") from exc
+    if not isinstance(envelope, dict):
+        raise SwiftMLError("swift-ml trả về JSON không đúng định dạng")
+    if envelope.get("success") is False:
+        raise _refusal(response)
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        raise SwiftMLError("swift-ml trả về phản hồi thiếu data")
+    return data
+
+
+def _refusal(response: httpx.Response) -> SwiftMLError:
+    """Status and ``error.code`` only: the message and body may quote the document."""
+    try:
+        code = response.json()["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        code = None
+    text = f"swift-ml trả về HTTP {response.status_code}"
+    if isinstance(code, str) and _ERROR_CODE.fullmatch(code):
+        text += f" ({code})"
+    if response.status_code == 413:
+        text += ": tệp quá lớn đối với dịch vụ"
+    return SwiftMLError(text)

@@ -109,6 +109,7 @@ function showFeatureSettings(data: any) {
   savedFeatures = data.settings;
   overridden = data.overridden.length > 0;
   featureFields().forEach((el) => writeFeatureField(el, data.settings[el.dataset.feature!]));
+  labelAppleParser();
   $('feat-summary').textContent = overridden
     ? `Đã lưu lúc ${formatDateTime(data.updated_at)}, ghi đè mặc định trong .env của máy chủ.`
     : 'Đang dùng mặc định trong .env của máy chủ. Thay đổi ở đây ghi đè mặc định đó.';
@@ -232,11 +233,37 @@ function applyRole() {
   updateSaveBar();
 }
 
+/** The Apple parser can be picked only when the server has it. */
+function allowAppleParser(on: boolean) {
+  appleOption().disabled = !on;
+  labelAppleParser();
+}
+
+const appleOption = () => $select('feat-parser').querySelector<HTMLOptionElement>('option[value="apple"]')!;
+
+/** A saved choice stays visible, with the reason it cannot run. */
+function labelAppleParser() {
+  const option = appleOption();
+  const name = option.textContent!.replace(' (chưa cấu hình)', '');
+  option.textContent = option.disabled && savedFeatures?.parser === 'apple' ? `${name} (chưa cấu hình)` : name;
+}
+
+/** The Apple parser does not do Docling's structural chunking: the field just changed wins. */
+function matchParserAndChunker(changed: EventTarget | null) {
+  const parser = $select('feat-parser');
+  const chunker = $select('feat-chunker');
+  if (parser.value !== 'apple' || chunker.value !== 'hybrid') return;
+  if (changed === parser) chunker.value = 'auto';
+  else if (changed === chunker) parser.value = 'docling';
+}
+
 function renderDriveLimits(s: DriveSettings) {
+  allowAppleParser(Boolean(s.swift_ml));
   const rows: [string, string][] = [
     ['Tải lên tối đa mỗi tệp', formatBytes(s.max_upload_bytes)],
     ['Lập chỉ mục tối đa mỗi tệp', formatBytes(s.max_index_bytes)],
     ['Chép lời âm thanh và video', s.transcription ? 'Đã bật' : 'Chưa cấu hình (TRANSCRIBE_BASE_URL, TRANSCRIBE_MODEL)'],
+    ['Đọc ảnh, bản scan và mã QR', s.swift_ml ? 'Đã bật' : 'Chưa cấu hình (SWIFT_ML_BASE_URL)'],
     ['Đăng nhập', s.auth_enabled ? 'Bắt buộc' : 'Không bật'],
     ['Bạn', `${s.me.name} · ${ROLES[s.my_role] ?? s.my_role}`],
   ];
@@ -396,6 +423,7 @@ function forget() {
   savedFeatures = null;
   overridden = false;
   applyRole();
+  allowAppleParser(false);
   $('emb-settings-form').hidden = true;
   $('emb-test-result').textContent = '';
   $('emb-active-summary').textContent = '';
@@ -445,7 +473,8 @@ function initFeatureForm() {
     });
   });
   form.addEventListener('input', updateSaveBar);
-  form.addEventListener('change', () => {
+  form.addEventListener('change', (ev) => {
+    matchParserAndChunker(ev.target);
     updateFeatureKeyWarning();
     updateSaveBar();
   });

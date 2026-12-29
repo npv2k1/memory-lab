@@ -43,11 +43,10 @@ class JobQueue:
         version: str,
         config: PipelineConfig,
     ) -> dict[str, Any]:
-        return self.enqueue(
-            tenant_id,
-            "document_process",
-            {"document_id": document_id, "version": version, "config": config.model_dump()},
-        )
+        payload = {"document_id": document_id, "version": version, "config": config.model_dump()}
+        if config.parser_from_defaults:
+            payload["parser_from_defaults"] = True
+        return self.enqueue(tenant_id, "document_process", payload)
 
     def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         job = self.store.create_job(tenant_id, job_type, payload)
@@ -82,6 +81,7 @@ class JobQueue:
             if job["job_type"] == "document_process":
                 payload = job["payload"]
                 config = PipelineConfig.model_validate(payload["config"])
+                config.parser_from_defaults = payload.get("parser_from_defaults", False)
                 manifest = tenant_services.pipeline.process(
                     payload["document_id"], payload["version"], config
                 )
@@ -119,7 +119,7 @@ class JobQueue:
         payload = job["payload"]
         doc = save_transcript(services, client, payload["document_id"], payload["version"])
         result = {"document_id": doc.id, "version": doc.version}
-        if is_indexable(doc, settings.max_index_bytes):
+        if is_indexable(doc, settings.max_index_bytes, images=services.pipeline.reads_images):
             config = FeatureSettingsService(settings).current(services.store).pipeline_config()
             process = self.enqueue_document_process(
                 tenant_id=job["tenant_id"], document_id=doc.id, version=doc.version, config=config

@@ -264,7 +264,8 @@ class DriveService:
             "search": self._search_state(view, doc, place),
             # A client processes what says True, so nothing is where indexing is turned off.
             "auto_index": (
-                is_indexable(doc, self.pipeline.max_index_bytes) and view.index_enabled(doc.bank_id, place)
+                is_indexable(doc, self.pipeline.max_index_bytes, images=self.pipeline.reads_images)
+                and view.index_enabled(doc.bank_id, place)
             ),
             "my_access": view.level(doc),
             "shared": doc.access is not None,
@@ -281,7 +282,8 @@ class DriveService:
         elif status == "failed":
             state, run = "failed", latest
         else:
-            state = "not_indexed" if is_indexable(doc, self.pipeline.max_index_bytes) else "storage_only"
+            readable = is_indexable(doc, self.pipeline.max_index_bytes, images=self.pipeline.reads_images)
+            state = "not_indexed" if readable else "storage_only"
             run = None
         shown = run or {}
         counts = completed or {}

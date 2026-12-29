@@ -1,5 +1,19 @@
+import re
+
 import httpx
 from memory_lab.observability import action_log
+
+_ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    """A short code or type of the provider's error. The rest of the body may quote the input."""
+    try:
+        error = response.json()["error"]
+        code = error.get("code") or error.get("type")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else None
 
 
 class OpenAIEmbeddings:
@@ -15,13 +29,13 @@ class OpenAIEmbeddings:
             for offset in range(0, len(texts), 32):
                 batch = texts[offset:offset + 32]
                 with action_log.span(
-                    "embedding", "embed", base_url=self.base_url, model=self.model, batch_size=len(batch),
-                    batch_offset=offset, total_texts=len(texts), chars=sum(len(t) for t in batch), sample=batch[0][:120],
+                    "embedding", "embed", quiet=True, base_url=self.base_url, model=self.model, batch_size=len(batch),
+                    batch_offset=offset, total_texts=len(texts), chars=sum(len(t) for t in batch),
                 ) as span:
                     response = client.post(f"{self.base_url}/embeddings", json={"model": self.model, "input": batch})
                     span["http_status"] = response.status_code
                     if response.is_error:
-                        span["response_body"] = response.text[:500]
+                        span["error_code"] = _error_code(response)
                     response.raise_for_status()
                     items = sorted(response.json()["data"], key=lambda row: row["index"])
                     if [item["index"] for item in items] != list(range(len(batch))):

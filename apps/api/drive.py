@@ -44,6 +44,7 @@ def register(
         ctx, svc = resolve(request, "viewer")
         return {
             "transcription": bool(settings.transcribe_base_url and settings.transcribe_model),
+            "swift_ml": svc.pipeline.reads_images,
             "max_upload_bytes": settings.max_upload_bytes,
             "max_index_bytes": settings.max_index_bytes,
             "backend": "s3" if svc.store.blobs else "local",

@@ -16,7 +16,7 @@ import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 import { openWebSheet } from '../ui/webSheet';
 import { initSources, loadSources, renderSpaces, resetSources, stopSources } from './indexSources';
-import { dismissUpload, initUploads, openUploadSheet, uploadFiles, uploads } from './indexUpload';
+import { dismissUpload, initUploads, openUploadSheet, setImageUploads, uploadFiles, uploads } from './indexUpload';
 
 type LiveManifest = RunManifest & { stage_details?: { chunk?: { chunk_count?: number } } };
 
@@ -54,6 +54,7 @@ let stateFilter: '' | SearchState = '';
 let sourceFilter: '' | 'upload' | 'web' = '';
 let selecting = false;
 let limit = PAGE;
+let images = false; // the server reads images and scans
 const selected = new Set<string>();
 
 // ---------- Data ----------
@@ -69,6 +70,8 @@ async function load(): Promise<void> {
     if (mine !== seq) return;
     spaces = shown;
     canWrite = settings.my_role !== 'viewer';
+    images = Boolean(settings.swift_ml);
+    setImageUploads(images);
     editableBanks = canWrite ? all.filter((s) => s.my_access === 'edit').map((s) => s.bank_id) : [];
     files = listings.flatMap((l) => l.files).filter((f) => f.search.state !== 'storage_only');
     loadError = null;
@@ -76,7 +79,7 @@ async function load(): Promise<void> {
       if (f.search.state === 'processing' && f.search.run_id) trackRun(f.search.run_id, f.id, f.version);
     }
     for (const id of selected) if (!files.some((f) => f.id === id)) selected.delete(id);
-    renderSpaces(spaces, canWrite);
+    renderSpaces(spaces, canWrite, images);
   } catch (err) {
     if (mine !== seq) return;
     loadError = err;
@@ -90,6 +93,8 @@ function forget(): void {
   files = null;
   spaces = [];
   editableBanks = [];
+  images = false;
+  setImageUploads(false);
   selecting = false;
   selected.clear();
   resetSources();
@@ -200,7 +205,7 @@ function renderList(): void {
   if (!files.length) {
     rows.innerHTML = stale + emptyState({
       title: 'Chưa có tệp nào trong chỉ mục',
-      description: 'Tải tài liệu hoặc mã nguồn lên, hoặc thêm một trang web để bắt đầu xây dựng kho tri thức.',
+      description: `Tải ${images ? 'tài liệu, ảnh' : 'tài liệu'} hoặc mã nguồn lên, hoặc thêm một trang web để bắt đầu xây dựng kho tri thức.`,
       iconName: 'list',
     });
   } else if (!rest.length) {
@@ -324,7 +329,8 @@ function row(f: DriveFile): string {
   const name = esc(f.filename);
   const id = esc(f.id);
   const state = f.search.state;
-  const action = !editable ? '' : state === 'failed' ? 'Thử lại' : state === 'not_indexed' && f.auto_index ? 'Xử lý' : '';
+  const retry = state === 'failed' && (images || f.kind !== 'image'); // no reader for images while swift-ml is off
+  const action = !editable ? '' : retry ? 'Thử lại' : state === 'not_indexed' && f.auto_index ? 'Xử lý' : '';
   const check = !selecting
     ? ''
     : `<input type="checkbox" class="ds-checkbox" data-select="${id}" data-key="select:${id}" aria-label="Chọn ${name}" ${selected.has(f.id) ? 'checked' : ''} ${editable ? '' : 'disabled'} />`;
@@ -374,7 +380,7 @@ async function reprocess(targets: DriveFile[], withOptions: boolean): Promise<vo
   if (!targets.length) return;
   let config: ProcessConfig | object = {};
   if (withOptions) {
-    const chosen = await askReprocessOptions(targets.length === 1 ? targets[0].filename : `${targets.length} tệp`);
+    const chosen = await askReprocessOptions(targets);
     if (!chosen) return;
     config = chosen;
   }

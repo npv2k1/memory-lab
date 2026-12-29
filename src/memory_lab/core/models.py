@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Any, Literal
-from pydantic import BaseModel, Field, computed_field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
 
 
 def utc_iso(moment: datetime) -> str:
@@ -139,7 +139,7 @@ class Chunk(BaseModel):
         return f"{url}#page={self.page_start}" if self.page_start else url
 
 
-ParserName = Literal["auto", "docling", "text"]
+ParserName = Literal["auto", "docling", "text", "apple"]
 ChunkerName = Literal["auto", "fixed", "hybrid", "heading", "code"]
 
 
@@ -176,6 +176,17 @@ class PipelineConfig(BaseModel):
     enrich: bool = True
     contextual_header: bool = False
     graph_extraction: "GraphExtraction" = "rule"
+    _parser_from_defaults: bool = PrivateAttr(default=False)
+
+    @property
+    def parser_from_defaults(self) -> bool:
+        """``parser`` was not asked for: it is the saved or environment default, so a file it cannot read
+        gets ``auto``. Not a field: it is no part of a run or of the API. A queued job stores it apart."""
+        return self._parser_from_defaults
+
+    @parser_from_defaults.setter
+    def parser_from_defaults(self, value: bool) -> None:
+        self._parser_from_defaults = value
 
     @model_validator(mode="after")
     def _fill_sizes(self) -> "PipelineConfig":

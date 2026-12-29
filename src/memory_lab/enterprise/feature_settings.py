@@ -64,7 +64,7 @@ class FeatureSettings(BaseModel):
     def _consistent(self) -> FeatureSettings:
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
-        if self.chunker == "hybrid" and self.parser == "text":
+        if self.chunker == "hybrid" and self.parser in ("text", "apple"):
             raise ValueError("Hybrid chunking requires the docling or auto parser")
         return self
 
@@ -90,7 +90,11 @@ class FeatureSettings(BaseModel):
         """Fields set in the request win; the rest come from these settings."""
         defaults = {name: getattr(self, name) for name in PipelineConfig.model_fields}
         requested = request.model_dump(exclude_unset=True) if request else {}
-        return PipelineConfig(**{**defaults, **requested, **resolve_sizes(requested, defaults)})
+        config = PipelineConfig(**{**defaults, **requested, **resolve_sizes(requested, defaults)})
+        config.parser_from_defaults = (
+            request.parser_from_defaults if request and "parser" in requested else self.parser == "apple"
+        )
+        return config
 
 
 def _messages(exc: ValidationError) -> str:

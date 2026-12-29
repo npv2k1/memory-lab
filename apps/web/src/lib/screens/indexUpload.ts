@@ -14,14 +14,22 @@ export const uploads: Upload[] = [];
 let count = 0;
 let sheet: Dialog | null = null;
 let changed: (reload: boolean) => void = () => {};
+let images = false; // the server reads images and scans
+let pickable = ''; // the file picker's own list, without images
 
 export function initUploads(onChange: (reload: boolean) => void): void {
   changed = onChange;
   const input = $input('doc-file-input');
+  pickable = input.accept;
   input.addEventListener('change', () => {
     if (input.files?.length) uploadFiles(Array.from(input.files));
     input.value = '';
   });
+}
+
+export function setImageUploads(on: boolean): void {
+  images = on;
+  $input('doc-file-input').accept = on ? `${pickable},.png,.jpg,.jpeg,.heic,.tif,.tiff,.webp,.gif,.bmp,.avif` : pickable;
 }
 
 export function openUploadSheet(bank: string, banks: string[]): void {
@@ -31,7 +39,7 @@ export function openUploadSheet(bank: string, banks: string[]): void {
     <button type="button" id="doc-dropzone" class="ds-upload__zone">
       ${icon('upload', { size: 24 })}
       <span class="ds-text-body-em">Kéo thả tệp vào đây, hoặc bấm để chọn</span>
-      <span class="ds-text-callout ds-fg-secondary">PDF, DOCX, Markdown, TXT, HTML và mã nguồn được lập chỉ mục ngay sau khi tải lên.</span>
+      <span class="ds-text-callout ds-fg-secondary">${images ? 'PDF, DOCX, Markdown, TXT, HTML, mã nguồn và ảnh' : 'PDF, DOCX, Markdown, TXT, HTML và mã nguồn'} được lập chỉ mục ngay sau khi tải lên.</span>
     </button>
     <div class="idx-web__pair">
       <div class="ds-field">

@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # Defaults for GET/PUT /settings/features; values saved there override these per tenant.
     default_search_mode: Literal["dense", "sparse", "hybrid", "graph"] = "hybrid"  # documents in /knowledge/search
-    default_parser: Literal["auto", "docling", "text"] = "auto"
+    default_parser: Literal["auto", "docling", "text", "apple"] = "auto"
     default_chunker: Literal["auto", "fixed", "hybrid", "heading", "code"] = "auto"
     default_size_unit: Literal["chars", "tokens"] = "tokens"  # "chars" when only the two sizes below are set
     default_chunk_size: int = 512
@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     transcribe_base_url: str = ""
     transcribe_model: str = ""
     transcribe_api_key: str = ""
+    # Apple Vision, on-device LLM, translation and speech over HTTP (swift-ml); off without a URL.
+    swift_ml_base_url: str = ""
+    swift_ml_timeout_s: float = 60.0
+    swift_ml_languages: str = "vi-VT,en-US"  # recognition languages for document reading
+    swift_ml_max_parallel: int = Field(default=4, ge=1, le=16)  # requests at once per process
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"

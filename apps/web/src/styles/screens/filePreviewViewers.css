@@ -104,7 +104,8 @@
 .fp-image__scroll:active { cursor: grabbing; }
 .fp-image__canvas { position: relative; flex: 0 0 auto; margin: auto; }
 .fp-image__canvas > .ds-stack { width: 240px; }
-.fp-image__canvas img { position: absolute; left: 50%; top: 50%; max-width: none; user-select: none; }
+.fp-image__canvas img, .fp-image__marks { position: absolute; left: 50%; top: 50%; max-width: none; user-select: none; }
+.fp-image__marks { pointer-events: none; }
 .fp-zoombar {
   position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; align-items: center;
   border: var(--keyline-border-style); border-radius: var(--radius-pill); padding: 2px; white-space: nowrap;

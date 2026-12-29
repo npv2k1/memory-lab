@@ -22,6 +22,7 @@ from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
+from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.store import build_graph_store
@@ -47,7 +48,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     extractors = GraphExtractors(settings)
     pipeline = DocumentPipeline(
         store, embedding, index, emb_id, rerank=rerank, tenant_id=settings.default_tenant_id, graph=graph,
-        graph_extractors=extractors,
+        graph_extractors=extractors, swift_ml=SwiftMLClient.from_settings(settings),
     )
     memory = MemoryService(
         store, embedding, index, emb_id, graph=graph, default_strategy=settings.default_memory_strategy,  # type: ignore[arg-type]

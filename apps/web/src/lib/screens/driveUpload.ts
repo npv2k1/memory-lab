@@ -134,7 +134,7 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
   function renderHead() {
     const targets = new Set(items.map((item) => item.target));
     const where = targets.size === 1 ? ` vào ${[...targets][0]}` : '';
-    const verb = unfinished().length ? 'Tải lên' : 'Đã xử lý';
+    const verb = unfinished().length ? 'Tải lên' : 'Kết thúc tải lên';
     mount().querySelector('[role="status"]')!.textContent = `${verb} ${items.length} tệp${where}`;
   }
 
@@ -148,7 +148,8 @@ export function createUploader({ maxBytes, changed }: { maxBytes: () => number; 
     const states: Record<Status, string> = {
       waiting: muted('Đang chờ') + cancelButton,
       uploading: `<span class="ds-text-callout ds-fg-secondary" data-bytes></span>${cancelButton}`,
-      done: item.note ? muted('Xong') : '<span class="ds-badge ds-badge--green ds-badge--pill">Xong</span>',
+      // Processing goes on in the background and is not followed here, so only the upload is claimed.
+      done: item.note ? muted('Đã tải lên') : '<span class="ds-badge ds-badge--green ds-badge--pill">Đã tải lên</span>',
       exists: '<span class="ds-badge ds-badge--neutral ds-badge--pill">Đã có</span>',
       error: `<span class="ds-badge ds-badge--red ds-badge--pill">Lỗi</span>${item.refused ? '' : retryButton}`,
       cancelled: muted('Đã huỷ') + retryButton,
