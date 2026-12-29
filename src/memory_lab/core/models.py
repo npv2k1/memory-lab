@@ -139,7 +139,7 @@ class Chunk(BaseModel):
         return f"{url}#page={self.page_start}" if self.page_start else url
 
 
-ParserName = Literal["auto", "docling", "text"]
+ParserName = Literal["auto", "docling", "text", "apple"]
 ChunkerName = Literal["auto", "fixed", "hybrid", "heading", "code"]
 
 

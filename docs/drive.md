@@ -155,7 +155,13 @@ Chỉ có khi đặt `SWIFT_ML_BASE_URL`; để trống thì mọi thứ như kh
 - Ảnh PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF (xét theo nội dung tệp), không quá `MAX_INDEX_BYTES`. SVG, ICO, PSD vẫn chỉ lưu trữ.
 - Ảnh được đọc chữ, bảng, danh sách và mã QR/mã vạch. Ảnh không có chữ và mã thì lấy nhãn nhận diện vật thể.
 - PDF scan: khi trình đọc là `auto` và có ít nhất một trang gần như không có lớp chữ (dưới 20 ký tự) nhưng có ảnh, cả tệp dùng trình đọc `apple`; trang có chữ vẫn lấy từ lớp chữ. PDF khác, PDF mã hoá hoặc hỏng vẫn dùng Docling.
-- Có thể chọn trình đọc `apple` trong Cài đặt hoặc “Xử lý lại với tuỳ chọn”. `apple` không dùng được với cách chia đoạn `hybrid`; chọn `auto` thì chia `fixed`.
+- Có thể chọn trình đọc `apple` trong Cài đặt hoặc “Xử lý lại với tuỳ chọn”. `apple` chỉ đọc ảnh và PDF: nếu đặt làm mặc định thì xử lý loại tệp khác sẽ báo lỗi. `apple` không dùng được với cách chia đoạn `hybrid`; cách chia `auto` thành `fixed`.
+- Trình đọc `auto` cùng cách chia `hybrid` nghĩa là Docling, kể cả với ảnh và PDF scan (giống tệp văn bản).
+
+### Kết quả đọc
+
+- Mỗi đoạn đọc bằng Vision có số trang và `bbox` `{l, t, r, b, coord_origin: "TOPLEFT"}` theo trang như khi hiển thị (đã xoay): đơn vị điểm PDF với PDF, pixel với ảnh. `parsed.json` ghi `width`, `height` của từng trang cùng đơn vị, để tô sáng thì chia cho hai số này. Trang PDF đọc từ lớp chữ không có `bbox`.
+- `parsed.json` còn có dữ liệu nhận ra trên trang (ngày, tiền, điện thoại, email, địa chỉ…), mã QR/mã vạch và nhãn ảnh.
 
 ### Khi máy Mac tắt
 
@@ -164,6 +170,6 @@ Lần xử lý ảnh hoặc PDF scan bị đánh dấu lỗi kèm thông báo; x
 ### Riêng tư
 
 - Ảnh và trang PDF scan được gửi tới máy chạy swift-ml để nhận dạng; chỉ đặt địa chỉ của máy bạn tin cậy, trên mạng nội bộ.
-- Mã QR không bao giờ được mở hay tải. Nội dung bắt đầu bằng `otpauth://` hoặc `otpauth-migration://` được lưu là `<scheme>[đã che]`; trong mã `WIFI:`, mật khẩu (`P:`) được lưu là `[đã che]`.
+- Mã QR không bao giờ được mở hay tải. Nội dung bắt đầu bằng `otpauth://` hoặc `otpauth-migration://` được lưu là `<scheme>[đã che]` (ví dụ `otpauth://[đã che]`); trong mã `WIFI:`, mật khẩu (`P:`) được lưu là `[đã che]`.
 - Chỉ nội dung mã được che. Mật khẩu in thành chữ trên ảnh vẫn được đọc và tìm được, và tệp gốc vẫn còn nguyên mã QR với người được xem tệp.
 - Nội dung đọc ra đi theo quyền, thùng rác và tenant của tệp. Nhật ký hành động không ghi nội dung tài liệu, chữ đọc được hay nội dung mã QR.

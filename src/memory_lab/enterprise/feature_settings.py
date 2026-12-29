@@ -64,7 +64,7 @@ class FeatureSettings(BaseModel):
     def _consistent(self) -> FeatureSettings:
         if self.overlap >= self.chunk_size:
             raise ValueError("overlap must be smaller than chunk_size")
-        if self.chunker == "hybrid" and self.parser == "text":
+        if self.chunker == "hybrid" and self.parser in ("text", "apple"):
             raise ValueError("Hybrid chunking requires the docling or auto parser")
         return self
 

@@ -20,6 +20,10 @@ TEXT_MIME = {
 }
 # What the pipeline can read; every other file is only stored.
 INDEXABLE_SUFFIXES = {".pdf", ".docx", ".md", ".txt", ".html", *CODE_LANGUAGES}
+# Images the Apple parser reads, when swift-ml is configured.
+READABLE_IMAGES = {
+    "image/png", "image/jpeg", "image/heic", "image/tiff", "image/webp", "image/gif", "image/bmp", "image/avif",
+}
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 OCTET_STREAM = "application/octet-stream"
 MAX_FILENAME = 255
@@ -162,10 +166,17 @@ def file_kind(filename: str, mime_type: str) -> Kind:
     return "document" if media == "text" or mime_type == "application/pdf" else "other"
 
 
-def is_indexable(document: Document, max_index_bytes: int) -> bool:
-    """Whether the pipeline can read this file; the others are only stored."""
+def is_indexable(document: Document, max_index_bytes: int, *, images: bool = False) -> bool:
+    """Whether the pipeline can read this file; the others are only stored.
+
+    ``images`` says that swift-ml is configured, so images can be read too.
+    """
     suffix = extension_of(document.filename).lower()
-    if suffix not in INDEXABLE_SUFFIXES or (document.size_bytes or 0) > max_index_bytes:
+    if (document.size_bytes or 0) > max_index_bytes:
+        return False
+    if images and document.mime_type in READABLE_IMAGES:
+        return True
+    if suffix not in INDEXABLE_SUFFIXES:
         return False
     # PDF and DOCX are judged by their parser; the others must be text.
     return suffix in (".pdf", ".docx") or document.mime_type != OCTET_STREAM

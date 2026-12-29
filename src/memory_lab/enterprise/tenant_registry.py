@@ -102,7 +102,7 @@ class TenantContextRegistry:
             extractors = GraphExtractors(self.settings)
             pipeline = DocumentPipeline(
                 store, emb, tenant_index, emb_id, rerank=rerank, tenant_id=safe_id, graph=graph,
-                graph_extractors=extractors,
+                graph_extractors=extractors, swift_ml=self.default_services.pipeline.swift_ml,
             )
             pipeline.trash_days = self.settings.document_trash_days
             pipeline.max_index_bytes = self.settings.max_index_bytes

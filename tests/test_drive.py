@@ -529,7 +529,8 @@ def test_spaces_summary_and_settings(app):
 
     settings = app.get("/drive/settings").json()
     assert settings == {
-        "transcription": False, "max_upload_bytes": 512 * 1024 * 1024, "max_index_bytes": 50 * 1024 * 1024,
+        "transcription": False, "swift_ml": False,
+        "max_upload_bytes": 512 * 1024 * 1024, "max_index_bytes": 50 * 1024 * 1024,
         "backend": "local", "auth_enabled": False, "my_role": "admin",
         "me": {"principal": "local-dev", "name": "Bạn", "role": "admin"},
     }

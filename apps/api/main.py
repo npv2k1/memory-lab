@@ -58,6 +58,7 @@ from memory_lab.memory.service import MemoryBankNotFound, MemoryService, validat
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
+from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.mime import is_inline
 from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded, forget_usage, reuse_usage
@@ -137,6 +138,7 @@ def create_app(
             store, embedding, index, f"{settings.embedding_base_url}:{settings.embedding_model}",
             rerank=build_rerank_pipeline(settings),
             tenant_id=settings.default_tenant_id,
+            swift_ml=SwiftMLClient.from_settings(settings),
         )
 
     graph = build_graph_store(settings, store, settings.default_tenant_id)

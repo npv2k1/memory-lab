@@ -119,7 +119,7 @@ class JobQueue:
         payload = job["payload"]
         doc = save_transcript(services, client, payload["document_id"], payload["version"])
         result = {"document_id": doc.id, "version": doc.version}
-        if is_indexable(doc, settings.max_index_bytes):
+        if is_indexable(doc, settings.max_index_bytes, images=services.pipeline.reads_images):
             config = FeatureSettingsService(settings).current(services.store).pipeline_config()
             process = self.enqueue_document_process(
                 tenant_id=job["tenant_id"], document_id=doc.id, version=doc.version, config=config

@@ -32,12 +32,14 @@ from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.enrichment.service import EnrichmentService
 from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
+from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
+from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
 from memory_lab.retrieval.sparse import BM25Index
-from memory_lab.storage.filesystem.mime import is_indexable
+from memory_lab.storage.filesystem.mime import READABLE_IMAGES, extension_of, is_indexable
 from memory_lab.storage.filesystem.store import FileStore, digest
 from memory_lab.storage.graph.store import FileGraphStore
 
@@ -94,13 +96,16 @@ class DocumentPipeline:
         tenant_id: str = "default",
         graph: DocumentGraph | None = None,
         graph_extractors: GraphExtractors | None = None,
+        swift_ml: SwiftMLClient | None = None,
     ):
         self.tenant_id = tenant_id
         self.store, self.embedding, self.index = store, embedding, index
         self.rerank = rerank or RerankPipeline()
         self.embedding_identity = embedding_identity
         self.namespace = digest(embedding_identity.encode())[:16]
-        self.parsing = parsing or ParsingService(store)
+        self.swift_ml = swift_ml
+        self.parsing = parsing or ParsingService(store, swift_ml=swift_ml)
+        self._scans: dict[str, bool] = {}  # content hash -> whether the PDF has scanned pages
         self.normalization = normalization or NormalizationService(store)
         self.chunking = chunking or ChunkingService(store)
         self.enrichment = enrichment or EnrichmentService(store)
@@ -123,7 +128,11 @@ class DocumentPipeline:
             raise ValueError("overlap must be smaller than chunk_size")
         doc = self.store.document(identity, document_version)
         self._require_indexable(doc)
-        config = resolve_auto(config, doc.filename)
+        config = resolve_auto(config, doc.filename, apple=self._needs_apple(doc, config))
+        if config.parser == "apple" and not self.reads_images:
+            raise ValueError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+        if config.chunker == "hybrid" and config.parser == "apple":
+            raise ValueError("Trình đọc apple không dùng được với cách chia đoạn hybrid: chọn fixed hoặc tự chọn")
         if config.chunker == "hybrid" and config.parser != "docling":
             raise ValueError("Hybrid chunking requires Docling")
         parser_version = self.parsing.version(config.parser)
@@ -141,6 +150,23 @@ class DocumentPipeline:
         run_id = digest(json.dumps([identity, doc.version, hashed], sort_keys=True).encode())
         return doc, config, spec, run_id
 
+    @property
+    def reads_images(self) -> bool:
+        """Whether swift-ml is configured, so images and scanned PDFs can be read."""
+        return self.swift_ml is not None and self.swift_ml.configured
+
+    def _needs_apple(self, doc: Document, config: PipelineConfig) -> bool:
+        """Whether ``auto`` means the Apple parser. Asking for hybrid chunking means Docling."""
+        if not self.reads_images or config.parser != "auto" or config.chunker == "hybrid":
+            return False
+        if doc.mime_type in READABLE_IMAGES:
+            return True
+        if extension_of(doc.filename).lower() != ".pdf":
+            return False
+        if doc.content_hash not in self._scans:  # the content of a version never changes
+            self._scans[doc.content_hash] = is_scanned_pdf(self.store.raw_path(doc))
+        return self._scans[doc.content_hash]
+
     def require_active(self, identity: str, version: str) -> Document:
         """What processing needs: an indexable document outside the trash that the caller may change."""
         access.current(self.store).require_file(identity, edit=True)
@@ -151,9 +177,10 @@ class DocumentPipeline:
         return doc
 
     def _require_indexable(self, doc: Document) -> None:
-        if not is_indexable(doc, self.max_index_bytes):
+        if not is_indexable(doc, self.max_index_bytes, images=self.reads_images):
+            images = "ảnh, " if self.reads_images else ""
             raise ValueError(
-                f"“{doc.filename}” chỉ lưu trữ: chỉ đọc được PDF, DOCX, Markdown, text, HTML và mã nguồn "
+                f"“{doc.filename}” chỉ lưu trữ: chỉ đọc được PDF, DOCX, {images}Markdown, text, HTML và mã nguồn "
                 f"không quá {self.max_index_bytes // (1024 * 1024)} MB (MAX_INDEX_BYTES)."
             )
 

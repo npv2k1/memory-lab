@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     # Defaults for GET/PUT /settings/features; values saved there override these per tenant.
     default_search_mode: Literal["dense", "sparse", "hybrid", "graph"] = "hybrid"  # documents in /knowledge/search
-    default_parser: Literal["auto", "docling", "text"] = "auto"
+    default_parser: Literal["auto", "docling", "text", "apple"] = "auto"
     default_chunker: Literal["auto", "fixed", "hybrid", "heading", "code"] = "auto"
     default_size_unit: Literal["chars", "tokens"] = "tokens"  # "chars" when only the two sizes below are set
     default_chunk_size: int = 512
