@@ -27,8 +27,9 @@ MAX_CODES = 20
 MAX_PAYLOAD_CHARS = 500
 MAX_LABELS = 20
 MAX_LABEL_CHARS = 60  # of an image label or the kind of a code
-# Filters of a search are applied to this many of the best matching passages.
-FILTER_POOL = 200
+MAX_FILTERED_DOCUMENTS = 1000  # files a filtered search is restricted to, newest first
+CAPPED = f"Only the {MAX_FILTERED_DOCUMENTS} newest files that match the filters were searched."
+OTHER_VERSIONS = "Passages of versions that do not match took places; more matches may exist."
 FILTERS = ("date_from", "date_to", "amount_min", "amount_max", "language")
 _LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z]{2,4})?")
 _FIELD_KEYS = ("value", "raw", "currency", "in_source", "page", "verified")
@@ -94,8 +95,11 @@ class DocumentContent:
 
     # --- document_get ---
 
-    def of_document(self, identity: str, version: str, run: dict[str, Any], bank: str | None) -> dict[str, Any]:
-        """The new keys of ``document_get``, each left out when there is nothing to say."""
+    def of_document(
+        self, identity: str, version: str, run: dict[str, Any], bank: str | None, *, first_page: bool
+    ) -> dict[str, Any]:
+        """The new keys of ``document_get``, each left out when there is nothing to say. Only the first page
+        repeats what was read from the file."""
         doc = self.store.document(identity, version)
         record = insights.read_record(self.store, identity, version)
         analysed = record if record and record.get("analyzed_at") else None
@@ -119,9 +123,13 @@ class DocumentContent:
 
         if analysed:
             added["analysis"] = {
-                **{key: analysed.get(key) for key in ("doc_type", "language", "currency", "needs_review")},
-                "outdated": insights.outdated(self.services, doc, analysed),
+                "doc_type": analysed.get("doc_type"),
+                **{key: analysed[key] for key in ("language", "currency", "needs_review") if analysed.get(key)},
+                "outdated": self._outdated(doc, run, analysed),
             }
+        if not first_page:
+            analysed = None
+        if analysed:
             if fields := analysed.get("fields"):
                 found["fields"] = {name: field(value, "fields") for name, value in fields.items()}
             if items := analysed.get("items"):
@@ -135,7 +143,8 @@ class DocumentContent:
                     "unverified": bool(analysed.get("summary_unverified")),
                     "partial": bool(analysed.get("summary_partial")),
                 }
-        if run.get("status") == "completed":
+        parser = (run.get("config") or {}).get("parser")
+        if first_page and run.get("status") == "completed" and parser == "apple":
             pages = self._pages(str(run.get("pipeline_run_id")))
             codes = [
                 {
@@ -162,6 +171,15 @@ class DocumentContent:
             added["related"] = related
         return added
 
+    def _outdated(self, doc: Document, run: dict[str, Any], record: dict[str, Any]) -> bool:
+        """``insights.outdated`` without a Drive view. ``run``, the newest of any state, usually settles it."""
+        config = run.get("config") or {}
+        ours = config.get("embedding_namespace") in (None, self.pipeline.namespace)
+        if ours and run.get("status") == "completed" and run.get("pipeline_run_id") == record.get("run_id"):
+            return False
+        completed = self.pipeline.latest_runs().runs.get((doc.id, doc.version))
+        return completed is not None and completed != record.get("run_id")
+
     def _related(self, doc: Document, bank: str | None) -> dict[str, Any]:
         related: dict[str, Any] = {}
         if copy := self._current(translate.output_id(doc.id), bank):
@@ -173,6 +191,29 @@ class DocumentContent:
         return related
 
     # --- document_search ---
+
+    def matching(
+        self, filters: dict[str, Any], *, bank: str | None, versions: str, document_id: str | None
+    ) -> tuple[list[str], bool]:
+        """(the files the caller may open that match the filters, newest first; whether the list was cut).
+        Hidden files are left out before anything is counted."""
+        latest = self.pipeline.latest_runs()
+        pairs = latest.runs if versions == "all" else latest.versions.items()
+        excluded = access.current(self.store).excluded
+        found: dict[str, str] = {}  # id -> when it was made
+        for identity, version in pairs:
+            if identity in excluded or identity in found or document_id not in (None, identity):
+                continue
+            if not insights.matches(self.store, identity, version, **filters):
+                continue
+            try:
+                doc = self.store.document(identity, version)
+            except FileNotFoundError:
+                continue
+            if not bank or doc.bank_id == bank:
+                found[identity] = doc.created_at or ""
+        newest = sorted(found, key=lambda identity: (found[identity], identity), reverse=True)
+        return newest[:MAX_FILTERED_DOCUMENTS], len(newest) > MAX_FILTERED_DOCUMENTS
 
     def matches(self, chunk: Chunk, filters: dict[str, Any]) -> bool:
         """As the listing filters files."""
@@ -200,7 +241,7 @@ class DocumentContent:
     # --- image_similar ---
 
     def similar(self, identity: str, bank: str | None, limit: int) -> dict[str, Any]:
-        """``photos.similar`` as the API gives it, narrowed to ``bank`` when one is asked for."""
+        """``photos.similar`` as the API gives it, of the files of ``bank`` when one is asked for."""
         doc = self._current(identity, bank)
         if doc is None:
             raise FileNotFoundError(f"Document not found: {identity}")
@@ -210,7 +251,7 @@ class DocumentContent:
             return _not_compared("not_an_image")
         if not photos.comparable(doc):
             return _not_compared("heic_not_supported")
-        found = photos.similar(self.services, doc)
+        found = photos.similar(self.services, doc, bank_id=bank)
         if not found["ready"]:
             return _not_compared("not_compared")
         items = [
@@ -222,7 +263,6 @@ class DocumentContent:
                 "hints": item["hints"],
             }
             for item in found["items"]
-            if not bank or self._current(item["id"], bank)
         ]
         return {"ready": True, "suggested_keep": found["best"], "items": items[:limit], "note": SIMILAR_NOTE}
 

@@ -1033,7 +1033,7 @@ class DocumentPipeline:
         query: str,
         limit: int,
         *,
-        document_id: str | None = None,
+        document_id: str | list[str] | None = None,
         version: str | None = None,
         pipeline_run_id: str | None = None,
         mode: SearchMode = "dense",
@@ -1043,7 +1043,7 @@ class DocumentPipeline:
         filters: dict[str, str] | None = None,
         versions: VersionScope = "latest",
     ) -> list[Evidence]:
-        """``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language.
+        """A list of ``document_id`` searches any of them; it must not be empty. ``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language.
 
         ``versions`` is ignored when ``version`` or ``pipeline_run_id`` already names one.
         """

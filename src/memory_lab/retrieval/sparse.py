@@ -54,9 +54,12 @@ class BM25Scorer:
         return scored[:limit]
 
 
-def _matches(payload: dict, field: str, value: str) -> bool:
-    """Same rules as the Qdrant filter: lists match any item; chunks without a bank are in ``default``."""
+def _matches(payload: dict, field: str, value: str | list[str]) -> bool:
+    """Same rules as the Qdrant filter: a list matches any of its values, on either side; chunks without a
+    bank are in ``default``."""
     actual = payload.get(field, "default" if field == "bank_id" else None)
+    if isinstance(value, list):
+        return any(one in value for one in actual) if isinstance(actual, list) else actual in value
     return value in actual if isinstance(actual, list) else actual == value
 
 

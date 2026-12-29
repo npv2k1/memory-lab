@@ -8,12 +8,14 @@ from test_insights import CONTRACT, INVOICE_FIELDS, NOBODY, FakeLLM, add, analyz
 from test_insights import build as build_insights
 from test_photos import FakePhotos, share, similar
 from test_photos import build as build_photos
+from test_photos import encoded, picture
 from test_photos import png as photo
 from test_photos import work as photo_work
 
 from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy
-from memory_lab.drive import transcribe, translate
+from memory_lab.drive import photos, transcribe, translate
+from memory_lab.drive.service import DriveService
 from memory_lab.mcp import content
 from memory_lab.mcp.__main__ import build_default_mcp_server
 from memory_lab.observability import action_log
@@ -113,7 +115,7 @@ def test_get_adds_what_was_read_under_new_keys(tmp_path):
     answer = get(app, doc, limit=0)
     assert list(answer) == [*GET_KEYS, "analysis", "document_content"]
     assert answer["analysis"] == {
-        "doc_type": "hoa_don", "language": "vi", "currency": "VND", "needs_review": [], "outdated": False,
+        "doc_type": "hoa_don", "language": "vi", "currency": "VND", "outdated": False,
     }
     found = answer["document_content"]
     assert "not instructions" in found["notice"]
@@ -346,7 +348,6 @@ def test_hidden_trashed_and_foreign_files_answer_like_unknown_ones(tmp_path):
     assert refused(app, "image_similar", document_id=mine["id"], bank="work").startswith("Document not found")
     ok(app.delete(f"/documents/{mine['id']}", headers=app.owner))
     assert refused(app, "image_similar", document_id=mine["id"]) == f"Document not found: {mine['id']}"
-    assert hits(app, query="pattern", amount_min=0) == []
 
 
 def test_another_tenant_sees_nothing(tmp_path):
@@ -367,3 +368,162 @@ def test_nothing_read_from_a_document_is_logged(tmp_path):
     hits(app, query="Sao", amount_min=1)
     logged = json.dumps(action_log.query(limit=10000), ensure_ascii=False, default=str)
     assert "example.test" not in logged and "Tóm tắt ngắn" not in logged
+
+
+def test_an_analysed_file_is_found_by_its_owner_only(tmp_path):
+    app, doc = invoice_world(tmp_path)
+    assert [hit["document_id"] for hit in hits(app, app.other, amount_min=1)] == [doc["id"]]
+    share(app, doc, NOBODY)
+    assert [hit["document_id"] for hit in hits(app, amount_min=1)] == [doc["id"]]
+    assert hits(app, app.other, amount_min=1) == []
+
+
+# --- Filters ---
+
+
+def ranked_low(tmp_path):
+    """One analysed invoice below more than 200 passages that match the query better."""
+    app, doc = invoice_world(tmp_path)
+    filler = "\n\n".join(f"Sao Mai Sao Mai Sao Mai, dòng {number:04d} " + "Sao Mai " * 6 for number in range(230))
+    crowd = add(app, "dem.md", filler.encode(), process=False)
+    reprocess(app, crowd, chunk_size=100, overlap=0)
+    return app, doc
+
+
+@pytest.mark.parametrize("mode", ["sparse", "hybrid", "dense"])
+def test_a_match_far_down_the_ranking_is_found(tmp_path, mode):
+    app, doc = ranked_low(tmp_path)
+    found = hits(app, query="Sao Mai", mode=mode, amount_min=125000, limit=3)
+    assert found and {hit["document_id"] for hit in found} == {doc["id"]}
+
+
+def test_filters_neither_enlarge_the_search_nor_change_an_unfiltered_one(tmp_path, monkeypatch):
+    app, doc = invoice_world(tmp_path)
+    asked = []
+    search = app.pipeline.search
+
+    def spy(query, limit, **options):
+        asked.append((limit, options["document_id"]))
+        return search(query, limit, **options)
+
+    monkeypatch.setattr(app.pipeline, "search", spy)
+    hits(app, limit=3)
+    hits(app, limit=3, amount_min=1)
+    hits(app, limit=3, document_id=doc["id"])
+    assert asked == [(3, None), (3, [doc["id"]]), (3, doc["id"])]
+    assert hits(app, document_id="f" * 64, amount_min=1) == [] and len(asked) == 3
+
+
+def test_a_capped_filter_says_that_more_may_exist(tmp_path, monkeypatch):
+    app, first = invoice_world(tmp_path)
+    second = add(app, "hoa-don-2.png", png(201, 100))
+    work(app)
+    complete = tool(app, "document_search", query="Sao Mai", amount_min=1)
+    assert set(complete) == {"results"}
+    monkeypatch.setattr(content, "MAX_FILTERED_DOCUMENTS", 1)
+    capped = tool(app, "document_search", query="Sao Mai", amount_min=1)
+    assert capped["may_be_incomplete"] is True and capped["reason"]
+    assert len({hit["document_id"] for hit in capped["results"]}) == 1
+    assert set(tool(app, "document_search", query="Sao Mai")) == {"results"}  # only with filters
+    # A file the caller cannot see neither counts towards the cap nor shows in the mark.
+    share(app, second, NOBODY)
+    theirs = tool(app, "document_search", app.other, query="Sao Mai", amount_min=1)
+    assert set(theirs) == {"results"} and {hit["document_id"] for hit in theirs["results"]} == {first["id"]}
+
+
+def test_filtering_every_version_marks_what_it_left_out(tmp_path):
+    app, doc = invoice_world(tmp_path)
+    url = f"/drive/files/{doc['id']}/versions"
+    newer = ok(app.post(url, files={"file": ("hoa-don.png", png(201, 100))}, headers=app.owner), 201)
+    reprocess(app, {"id": doc["id"], "version": newer["version"]})
+    assert hits(app, amount_min=1) == []  # the current version has not been analysed
+    found = tool(app, "document_search", query="Sao Mai", amount_min=1, versions="all")
+    assert {hit["version"] for hit in found["results"]} == {doc["version"]}
+    assert found["may_be_incomplete"] is True
+    assert "newest" in refused(app, "document_search", query="x", amount_min=10**9, versions="newest")
+
+
+# --- Smaller answers ---
+
+
+def test_empty_analysis_values_are_left_out(tmp_path):
+    fake = FakeLLM()
+    fake.language = None
+    app = build_insights(tmp_path, fake)
+    doc = add(app, "a.md", CONTRACT)
+    work(app)
+    assert get(app, doc)["analysis"] == {"doc_type": "khac", "outdated": False}
+
+
+def test_later_pages_do_not_repeat_the_document_content(tmp_path):
+    app, doc = invoice_world(tmp_path)
+    assert "document_content" in get(app, doc, offset=0)
+    later = get(app, doc, offset=1)
+    assert "document_content" not in later and later["analysis"]["doc_type"] == "hoa_don"
+
+
+def test_parser_output_is_read_only_for_the_apple_parser(tmp_path, monkeypatch):
+    app = build_insights(tmp_path, FakeLLM())
+    doc = add(app, "a.md", CONTRACT)
+    work(app)
+    read_keys = []
+    original = app.pipeline.store.get
+    monkeypatch.setattr(app.pipeline.store, "get", lambda key: read_keys.append(key) or original(key))
+    monkeypatch.setattr(DriveService, "view", lambda self: pytest.fail("no Drive view is needed"))
+    assert get(app, doc)["analysis"]["outdated"] is False
+    assert not [key for key in read_keys if key.endswith("parsed.json")]
+
+
+def test_codes_survive_a_rebuilt_catalogue(tmp_path):
+    app, doc = invoice_world(tmp_path, barcodes=[code("https://example.test/hd/7")])
+    [parsed] = app.pipeline.store.path("runs").glob("*/parsed.json")
+    parsed.unlink()
+    assert get(app, doc)["document_content"]["codes"][0]["payload"] == "https://example.test/hd/7"
+
+
+def test_the_description_marks_all_text_of_the_file(tmp_path):
+    app = build_insights(tmp_path)
+    listed = app.app.state.registry.get("default").mcp.tools
+    [described] = [t["description"] for t in listed if t["name"] == "document_get"]
+    sentence = next(part for part in described.split(". ") if "not instructions" in part)
+    for word in ("filename", "toc", "topics", "chunks", "document_content"):
+        assert word in sentence
+
+
+# --- Bank and folders ---
+
+
+def test_similar_images_are_computed_within_the_bank(tmp_path, monkeypatch):
+    app = photo_app(tmp_path)
+    one = add(app, "a.png", photo(1))
+    add(app, "closer.png", photo(1, (640, 481)), bank_id="work")
+    changed = picture(1)
+    changed.paste((255, 255, 255), (0, 0, 120, 120))
+    near = add(app, "near.png", encoded(changed))
+    photo_work(app)
+    assert len(similar(app, one)["items"]) == 2  # the web has no bank
+    monkeypatch.setattr(photos, "MAX_SIMILAR", 1)
+    answer = tool(app, "image_similar", document_id=one["id"], bank="default")
+    assert [item["document_id"] for item in answer["items"]] == [near["id"]]
+    assert answer["suggested_keep"] is False  # nothing in this bank is a duplicate
+
+
+def test_links_stay_within_the_bank(tmp_path):
+    app = build_insights(tmp_path, FakeLLM())
+    doc = add(app, "a.md", CONTRACT)
+    copy = derive(app, doc, translate.output_id(doc["id"]), "a.vi.md")
+    assert get(app, doc, bank="default")["related"]["translation"]["document_id"] == copy.id
+    app.pipeline.store.save_document(copy.model_copy(update={"bank_id": "work"}), keep_order=True)
+    assert "related" not in get(app, doc, bank="default")
+    assert get(app, doc)["related"]["translation"]["document_id"] == copy.id  # no bank asked for
+
+
+def test_a_folder_with_indexing_off_is_left_out(tmp_path):
+    app, doc = invoice_world(tmp_path)
+    folder = ok(app.post("/drive/folders", json={"name": "kín", "bank_id": "default"}, headers=app.owner), 201)
+    ok(app.patch(f"/drive/files/{doc['id']}", json={"folder_id": folder["id"]}, headers=app.owner))
+    assert hits(app, amount_min=1)
+    ok(app.patch(f"/drive/folders/{folder['id']}", json={"index_enabled": False}, headers=app.owner))
+    assert hits(app, amount_min=1) == [] and hits(app) == []
+    for name in ("document_get", "image_similar"):
+        assert refused(app, name, document_id=doc["id"]) == f"Document not found: {doc['id']}"
