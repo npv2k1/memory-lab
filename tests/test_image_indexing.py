@@ -205,3 +205,42 @@ def test_every_builder_of_a_pipeline_gets_the_same_client(tmp_path):
             "http://swift-ml.test", "ja-JP", 2, 7.0,
         )
         assert pipeline.parsing.version("apple").endswith("ja-JP")
+
+
+def test_chunk_detail_carries_the_boxes_of_an_apple_run(tmp_path):
+    fake = FakeSwiftML(documents=[
+        note("a", "paragraph", "Dòng đầu", at=(0.1, 0.1, 0.5, 0.1)),
+        note("b", "paragraph", "Dòng sau", at=(0.2, 0.5, 0.25, 0.2)),
+    ])
+    pipeline = make_pipeline(tmp_path, fake)
+    api = TestClient(create_app(Settings(_env_file=None, data_dir=tmp_path), pipeline))
+    image = add(pipeline, "a.png", png(200, 100))
+    scan = add(pipeline, "a.pdf", pdf(TYPED, SCAN))
+    for doc in (image, scan):
+        pipeline.process(doc.id, doc.version, AUTO)
+
+    def boxes(doc):
+        detail = api.get(f"/documents/{doc.id}/versions/{doc.version}/detail").json()
+        return [box for chunk in detail["chunks"] for box in chunk["boxes"]]
+
+    assert boxes(image) == [
+        {"page": 1, "l": 20.0, "t": 10.0, "r": 120.0, "b": 20.0, "width": 200, "height": 100},
+        {"page": 1, "l": 40.0, "t": 50.0, "r": 90.0, "b": 70.0, "width": 200, "height": 100},
+    ]
+    # The page with a text layer has no positions; the scanned one is measured in points.
+    assert [(box["page"], box["width"], box["height"]) for box in boxes(scan)] == [(2, 200, 300)] * 2
+
+
+def test_chunk_detail_ignores_boxes_of_other_parsers(tmp_path):
+    pipeline = make_pipeline(tmp_path)
+    api = TestClient(create_app(Settings(_env_file=None, data_dir=tmp_path), pipeline))
+    doc = add(pipeline, "a.txt", b"plain text")
+    manifest = pipeline.process(doc.id, doc.version, AUTO)
+    prefix = f"runs/{manifest['pipeline_run_id']}"
+    normalized = pipeline.store.get(f"{prefix}/normalized.json")
+    for block in normalized["blocks"]:
+        block["page"] = 1
+        block["bbox"] = {"l": 1, "t": 2, "r": 3, "b": 4, "coord_origin": "TOPLEFT"}
+    pipeline.store.put(f"{prefix}/normalized.json", normalized)
+    detail = api.get(f"/documents/{doc.id}/versions/{doc.version}/detail").json()
+    assert [chunk["boxes"] for chunk in detail["chunks"]] == [[]]

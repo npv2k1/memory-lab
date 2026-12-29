@@ -3,6 +3,7 @@ import type { PDFDocumentProxy, PDFPageProxy, RenderTask, TextLayer } from 'pdfj
 import { authHeaders, sourceHref } from '../core/api';
 import { esc } from '../core/dom';
 import { errorState, skeleton } from '../ui/states';
+import { fractions, placeBox } from './boxes';
 import { fold, sharedRuns } from './match';
 import type { Chunk, Host, Viewer } from './types';
 
@@ -179,7 +180,24 @@ export function pdfViewer(host: Host): Viewer {
   function mark(index: number) {
     const page = pages[index];
     page.el.querySelectorAll('.fp-mark').forEach((el) => el.remove());
-    if (!chunk || chunkPage < 0 || index < chunkPage || index > chunkPage + 1) return;
+    if (!chunk || chunkPage < 0) return;
+    const badge = `<span class="ds-badge ds-badge--blue fp-mark__badge">Đoạn ${chunk.index + 1}</span>`;
+    // Scanned pages have no text to match; the parser says where the chunk is.
+    const boxed = chunk.boxes?.filter((box) => box.page === index + 1) ?? [];
+    const found = page.size ? fractions(boxed, page.size) : [];
+    if (found.length) {
+      found.forEach((box, i) => {
+        const el = document.createElement('div');
+        el.className = 'fp-mark';
+        el.setAttribute('role', 'img');
+        el.setAttribute('aria-label', `Vị trí đoạn ${chunk!.index + 1} trên trang ${index + 1}`);
+        placeBox(el, box);
+        if (i === 0 && index === chunkPage) el.innerHTML = badge;
+        page.el.append(el);
+      });
+      return;
+    }
+    if (index < chunkPage || index > chunkPage + 1) return;
     const { width, height } = page.el.getBoundingClientRect();
     blocks(chunkRects(page, fold(chunk.text).text)).forEach((box, i) => {
       const el = document.createElement('div');
@@ -188,7 +206,7 @@ export function pdfViewer(host: Host): Viewer {
       el.style.top = `${((box.top - 5) / height) * 100}%`;
       el.style.width = `${((box.right - box.left + 16) / width) * 100}%`;
       el.style.height = `${((box.bottom - box.top + 10) / height) * 100}%`;
-      if (i === 0 && index === chunkPage) el.innerHTML = `<span class="ds-badge ds-badge--blue fp-mark__badge">Đoạn ${chunk!.index + 1}</span>`;
+      if (i === 0 && index === chunkPage) el.innerHTML = badge;
       page.el.append(el);
     });
   }

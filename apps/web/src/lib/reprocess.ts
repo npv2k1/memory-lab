@@ -67,10 +67,15 @@ export async function askReprocessOptions(filename: string): Promise<ProcessConf
   form.innerHTML = FIELDS;
   const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
   for (const name of ['parser', 'chunker', 'size_unit', 'chunk_size', 'overlap']) field(name).value = String(saved[name]);
-  form.querySelector<HTMLOptionElement>('option[value="apple"]')!.disabled = !apple;
-  field('parser').addEventListener('change', () => {
+  const option = form.querySelector<HTMLOptionElement>('option[value="apple"]')!;
+  option.disabled = !apple;
+  // A saved choice stays visible, with the reason it cannot run.
+  if (!apple && saved.parser === 'apple') option.textContent += ' (chưa cấu hình)';
+  const noHybrid = () => {
     if (field('parser').value === 'apple' && field('chunker').value === 'hybrid') field('chunker').value = 'auto';
-  });
+  };
+  noHybrid(); // the server refuses the pair, which older saved settings may hold
+  field('parser').addEventListener('change', noHybrid);
   field('chunker').addEventListener('change', () => {
     if (field('chunker').value === 'hybrid') field('parser').value = 'docling';
   });

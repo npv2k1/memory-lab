@@ -164,11 +164,32 @@ class KnowledgeService:
                     "heading": " › ".join(b.heading_hierarchy) if b.heading_hierarchy else "",
                     "page": b.page,
                     "type": b.type,
+                    "bbox": b.bbox,
                 }
                 for b in norm.blocks
             }
         except Exception:
             return {}
+
+    def _block_boxes(self, run_id: str, block_meta: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Where each block sits on its page, for runs of the apple parser. Sizes share the box's unit."""
+        placed = {
+            bid: meta for bid, meta in block_meta.items() if (meta.get("bbox") or {}).get("coord_origin") == "TOPLEFT"
+        }
+        key = f"runs/{run_id}/parsed.json"
+        if not placed or not self.store.path(key).exists():
+            return {}
+        artifact = self.store.get(key)
+        if artifact.get("parser") != "apple":
+            return {}
+        sizes = {page["number"]: (page.get("width"), page.get("height")) for page in artifact.get("pages", [])}
+        boxes = {}
+        for bid, meta in placed.items():
+            width, height = sizes.get(meta["page"], (None, None))
+            if width and height:
+                edges = {edge: meta["bbox"][edge] for edge in "ltrb"}
+                boxes[bid] = {"page": meta["page"], **edges, "width": width, "height": height}
+        return boxes
 
     def storage_usage(self) -> dict[str, Any]:
         """Bytes, documents and searchable chunks, in total and by bank, type and source.
@@ -272,6 +293,7 @@ class KnowledgeService:
         if run and run.get("pipeline_run_id"):
             run_id = str(run["pipeline_run_id"])
             block_meta = self._block_meta_for_run(run_id)
+            block_boxes = self._block_boxes(run_id, block_meta)
 
             chunks_key = f"runs/{run_id}/chunks.json"
             raw_chunks = (
@@ -342,6 +364,7 @@ class KnowledgeService:
                         "heading": heading,
                         "page": page,
                         "block_ids": chunk.block_ids,
+                        "boxes": [block_boxes[bid] for bid in chunk.block_ids if bid in block_boxes],
                         "element_type": chunk.element_type,
                         "symbol": chunk.symbol,
                         "line_start": chunk.line_start,

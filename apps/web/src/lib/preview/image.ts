@@ -2,8 +2,9 @@
 import { formatNumber } from '../core/format';
 import { icon } from '../ui/icons';
 import { skeleton } from '../ui/states';
+import { fractions, placeBox } from './boxes';
 import { mediaSource, noPreview } from './fallback';
-import type { Host, Viewer } from './types';
+import type { Chunk, Host, Viewer } from './types';
 
 const ZOOMS = [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8];
 
@@ -11,6 +12,7 @@ export function imageViewer(host: Host): Viewer {
   let dead = false;
   let zoom: number | null = null; // null = fit
   let turns = 0;
+  let chunk: Chunk | null = null;
   let resize: ResizeObserver | null = null;
   const source = mediaSource(host);
 
@@ -31,6 +33,12 @@ export function imageViewer(host: Host): Viewer {
   const image = new Image();
   image.alt = host.file.filename;
   image.draggable = false;
+  const overlay = document.createElement('div');
+  overlay.className = 'fp-image__marks';
+  const told = document.createElement('p'); // the frames in words
+  told.className = 'ds-sr-only';
+  told.setAttribute('role', 'status');
+  host.stage.querySelector('.fp-image')!.append(told);
 
   const quarter = () => turns % 2 === 1;
   const fitScale = () => {
@@ -47,10 +55,32 @@ export function imageViewer(host: Host): Viewer {
     const height = image.naturalHeight * s;
     canvas.style.width = `${quarter() ? height : width}px`;
     canvas.style.height = `${quarter() ? width : height}px`;
-    image.style.width = `${width}px`;
-    image.style.height = `${height}px`;
-    image.style.transform = `translate(-50%, -50%) rotate(${turns * 90}deg)`;
+    // The overlay covers the image exactly, so its frames follow zoom and rotation.
+    for (const el of [image, overlay]) {
+      el.style.width = `${width}px`;
+      el.style.height = `${height}px`;
+      el.style.transform = `translate(-50%, -50%) rotate(${turns * 90}deg)`;
+    }
     label.textContent = zoom === null ? 'Vừa khung' : `${formatNumber(Math.round(s * 100))}%`;
+  }
+
+  /** Frame the selected chunk and bring the first frame into view. */
+  function mark() {
+    if (!image.naturalWidth) return; // applied once the image is loaded
+    const size = { width: image.naturalWidth, height: image.naturalHeight };
+    const frames = fractions(chunk?.boxes ?? [], size).map((box) => {
+      const el = document.createElement('div');
+      el.className = 'fp-mark';
+      placeBox(el, box);
+      return el;
+    });
+    overlay.replaceChildren(...frames);
+    told.textContent = frames.length ? `Đã khoanh đoạn ${chunk!.index + 1} trên ảnh: ${chunk!.text.slice(0, 200)}` : '';
+    if (!frames.length) return;
+    const view = scroller.getBoundingClientRect();
+    const at = frames[0].getBoundingClientRect();
+    scroller.scrollLeft += at.left + at.width / 2 - (view.left + view.width / 2);
+    scroller.scrollTop += at.top + at.height / 2 - (view.top + view.height / 2);
   }
 
   function setZoom(step: 1 | -1 | 0) {
@@ -90,9 +120,10 @@ export function imageViewer(host: Host): Viewer {
   };
   image.addEventListener('load', () => {
     if (dead) return;
-    canvas.replaceChildren(image);
+    canvas.replaceChildren(image, overlay);
     host.meta(['Ảnh', `${image.naturalWidth} × ${image.naturalHeight} px`]);
     layout();
+    mark();
     resize = new ResizeObserver(layout);
     resize.observe(scroller);
   });
@@ -100,6 +131,10 @@ export function imageViewer(host: Host): Viewer {
   source.url.then((url) => !dead && (image.src = url), failed);
 
   return {
+    select(next) {
+      chunk = next;
+      mark();
+    },
     zoom: setZoom,
     destroy() {
       dead = true;
