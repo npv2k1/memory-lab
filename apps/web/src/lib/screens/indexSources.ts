@@ -17,6 +17,7 @@ const POLL_MS = 3000;
 let sources: WebSourceRecord[] = [];
 let spaces: Space[] = [];
 let canWrite = true;
+let images = false; // the server reads images and scans
 let timer: number | undefined;
 let seq = 0;
 let changed: () => void = () => {};
@@ -39,7 +40,8 @@ export function initSources(onChange: () => void): void {
   $('web-sources-list').addEventListener('click', onClick);
 }
 
-export function renderSpaces(next: Space[], writable: boolean): void {
+export function renderSpaces(next: Space[], writable: boolean, readsImages: boolean): void {
+  images = readsImages;
   spaces = next;
   canWrite = writable;
   const wrap = $('idx-spaces');
@@ -54,7 +56,7 @@ function spaceRow(space: Space): HTMLElement {
   row.className = 'ml-row';
   row.dataset.space = space.bank_id;
   const sub = space.index_enabled
-    ? 'Tự lập chỉ mục tài liệu và mã nguồn khi tải lên'
+    ? `Tự lập chỉ mục ${images ? 'tài liệu, ảnh' : 'tài liệu'} và mã nguồn khi tải lên`
     : 'Đang tắt: tệp vẫn xem được nhưng không vào tìm kiếm và Tri thức';
   row.innerHTML = `
     <span class="ml-filetile ml-filetile--md idx-tile">${icon('folder', { size: 18 })}</span>

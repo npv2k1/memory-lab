@@ -132,7 +132,7 @@ export function renderOnboarding(catalog: Catalog): void {
     catalog.role === 'viewer'
       ? '<p class="ds-text-title-3 ds-fg-secondary">Tài khoản của bạn chỉ xem được. Hãy nhờ người có quyền sửa thêm tệp hoặc ký ức.</p>'
       : `<div class="ask-start__grid">
-          ${startCard(links.drive(), 'upload', 'Tải tệp lên', 'Mọi loại tệp. Tài liệu và mã nguồn được tự đưa vào chỉ mục.')}
+          ${startCard(links.drive(), 'upload', 'Tải tệp lên', `Mọi loại tệp. ${catalog.images ? 'Tài liệu, ảnh' : 'Tài liệu'} và mã nguồn được tự đưa vào chỉ mục.`)}
           ${startCard('', 'globe', 'Nạp từ trang web', 'Dán một địa chỉ, chọn độ sâu và lịch tự cập nhật.')}
           ${startCard(links.memory(), 'clock', 'Ghi một ký ức', 'Một câu ngắn về quyết định hay việc cần nhớ là đủ.')}
         </div>`;

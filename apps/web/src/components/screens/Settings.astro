@@ -3,7 +3,7 @@ import { icon } from '../../lib/ui/icons';
 
 const chevron = icon('chevronDown', { size: 14, className: 'ds-select-wrap__chevron' });
 
-type Choice = [value: string, label: string];
+type Choice = [value: string, label: string, disabled?: boolean];
 const selects: Record<string, { id: string; label: string; feature: string; choices: Choice[] }> = {
   reranker: {
     id: 'feat-reranker', label: 'Rerank kết quả Hybrid', feature: 'reranker',
@@ -27,7 +27,7 @@ const selects: Record<string, { id: string; label: string; feature: string; choi
   },
   parser: {
     id: 'feat-parser', label: 'Trình đọc tài liệu', feature: 'parser',
-    choices: [['auto', 'Tự chọn theo loại tệp'], ['docling', 'Docling'], ['text', 'Văn bản thuần']],
+    choices: [['auto', 'Tự chọn theo loại tệp'], ['docling', 'Docling'], ['apple', 'Apple Vision (ảnh, PDF scan, mã QR)', true], ['text', 'Văn bản thuần']],
   },
   chunker: {
     id: 'feat-chunker', label: 'Cách chia đoạn', feature: 'chunker',
@@ -133,7 +133,7 @@ const switches = [
               <div class="ml-row">
                 <label for={s.id} class="ds-text-body ml-set__label">{s.label}</label>
                 <div class="ds-select-wrap ml-set__control">
-                  <select id={s.id} class="ds-select" data-feature={s.feature}>{s.choices.map(([value, label]) => <option value={value}>{label}</option>)}</select>
+                  <select id={s.id} class="ds-select" data-feature={s.feature}>{s.choices.map(([value, label, disabled]) => <option value={value} disabled={disabled}>{label}</option>)}</select>
                   <Fragment set:html={chevron} />
                 </div>
               </div>

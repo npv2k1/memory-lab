@@ -207,7 +207,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const rows = chunks.map(
       (c) => `<button type="button" class="ml-row fp-chunk" data-chunk="${c.index}" aria-current="${c.index === selected}">${rowBody(c, c.index === selected)}</button>`,
     );
-    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể. Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.</p>
+    return `<p class="ds-text-callout ds-fg-secondary fp-text-p">Tệp này đã qua Chỉ mục: ${formatNumber(chunks.length)} đoạn, ${formatNumber(file.search.entity_count)} thực thể.${file.kind === 'image' ? '' : ` Bấm một đoạn để tô nó ${file.extension === 'pdf' ? 'trên trang' : 'trong tệp'}.`}</p>
       <div class="ml-group fp-flat">${rows.join('')}</div>${usedAsSource()}`;
   }
 

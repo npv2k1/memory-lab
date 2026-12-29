@@ -1,9 +1,9 @@
 import { sourceHref } from '../core/api';
 import { esc } from '../core/dom';
 
-/** PDF and text open in the browser; the server only lets HTML and other files be downloaded. */
-function isViewable(mime: string): boolean {
-  return mime === 'application/pdf' || (mime.startsWith('text/') && mime !== 'text/html');
+/** PDF, text and bitmap images open in the browser; the server only lets HTML and other files be downloaded. */
+export function isViewable(mime: string): boolean {
+  return mime === 'application/pdf' || (mime.startsWith('text/') && mime !== 'text/html') || /^image\/(png|jpeg|gif|webp|bmp|avif)$/.test(mime);
 }
 
 /** Links to read the original: the PDF at its page, the text file, or the web page it came from. */

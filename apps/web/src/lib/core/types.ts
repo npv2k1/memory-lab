@@ -100,6 +100,7 @@ export type Summary = {
 };
 export type DriveSettings = {
   transcription: boolean;
+  swift_ml: boolean; // images, scanned PDFs and QR codes can be read; older servers omit it
   max_upload_bytes: number;
   max_index_bytes: number;
   backend: 'local' | 's3';
