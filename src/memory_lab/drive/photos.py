@@ -242,8 +242,9 @@ def hints(record: dict[str, Any] | None) -> list[str]:
 # --- Similar images ---
 
 
-def similar(services: TenantServices, doc: Document) -> dict[str, Any]:
-    """Visible, current files that look like ``doc``, closest first. Nothing about other files leaves here."""
+def similar(services: TenantServices, doc: Document, *, bank_id: str | None = None) -> dict[str, Any]:
+    """Visible, current files that look like ``doc``, closest first. Nothing about other files leaves here.
+    With ``bank_id`` only the files of that bank count."""
     record = read_record(services.store, doc.id, doc.version)
     if not record or not record.get("vector"):
         return {"ready": False, "items": [], "best": False}
@@ -262,6 +263,8 @@ def similar(services: TenantServices, doc: Document) -> dict[str, Any]:
             if score < SIMILAR_SCORE or len(found) == MAX_SIMILAR:
                 break
             if identity == doc.id or identity in unsearchable or not versions:
+                continue
+            if bank_id and versions[-1].bank_id != bank_id:
                 continue
             if versions[-1].version == payload.get("version"):
                 found.append((score, versions[-1]))

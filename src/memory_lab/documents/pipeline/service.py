@@ -1044,7 +1044,7 @@ class DocumentPipeline:
         query: str,
         limit: int,
         *,
-        document_id: str | None = None,
+        document_id: str | list[str] | None = None,
         version: str | None = None,
         pipeline_run_id: str | None = None,
         mode: SearchMode = "dense",
@@ -1054,10 +1054,12 @@ class DocumentPipeline:
         filters: dict[str, str] | None = None,
         versions: VersionScope = "latest",
     ) -> list[Evidence]:
-        """``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language.
+        """A list of ``document_id`` searches any of them; an empty one finds nothing. ``filters`` match chunk metadata: bank_id, mime_type, tags, element_type, language.
 
         ``versions`` is ignored when ``version`` or ``pipeline_run_id`` already names one.
         """
+        if document_id == []:  # dropped as a filter below, it would search everything
+            return []
         with action_log.span(
             "search", f"documents.{mode}", query=query, limit=limit, document_id=document_id,
             version=version, pipeline_run_id=pipeline_run_id, dedupe=dedupe, versions=versions,

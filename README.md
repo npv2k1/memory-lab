@@ -211,7 +211,8 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 - `GET /memory/temporal` phân cấp thời gian `year → month → day → session`.
 - `GET /memory/graph?entity=...` snapshot đồ thị thực thể/quan hệ.
 - `POST /mcp` JSON-RPC 2.0 MCP endpoint (`initialize` với protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`, `tools/list`, `tools/call`). Tool ký ức: `memory_store`, `memory_search`, `memory_get`, `memory_delete`, `memory_bank_list`. Tool tài liệu (role `viewer`):
-  - `document_search` `{query, limit=8, mode=hybrid, bank, mime_type, tag, element_type, document_id, versions}` trả đoạn văn kèm tên file, tiêu đề, trang, điểm và `source_url` để trích dẫn.
+  - `document_search` `{query, limit=8, mode=hybrid, bank, mime_type, tag, element_type, document_id, versions}` trả đoạn văn kèm tên file, tiêu đề, trang, điểm và `source_url` để trích dẫn. Lọc thêm được theo `date_from`, `date_to`, `amount_min`, `amount_max`, `language`.
+  - `image_similar` `{document_id, limit, bank}` liệt kê ảnh giống; `document_get`, `document_search` kèm dữ liệu phân tích khi có ([chi tiết](docs/drive.md#mcp-cho-agent-uc19)).
   - `document_chunk` `{chunk_id}` trả một đoạn kèm đoạn trước và sau.
   - `document_list` `{bank, mime_type, tag, limit, offset}`; `document_get` `{document_id, version, limit, offset}` đọc mục lục, chủ đề và nội dung theo từng trang.
   - `document_ingest_url` `{url, max_depth, max_pages, refresh_interval_hours, bank, tags}` nạp trang web như `POST /sources/web` (role `editor`).
