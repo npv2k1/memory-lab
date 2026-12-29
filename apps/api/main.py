@@ -58,7 +58,7 @@ from memory_lab.memory.service import MemoryBankNotFound, MemoryService, validat
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
 from memory_lab.retrieval.rerank import build_rerank_pipeline
-from memory_lab.providers.swift_ml import SwiftMLClient
+from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.blob import BlobStoreError, build_blob_store
 from memory_lab.storage.filesystem.mime import is_inline
 from memory_lab.storage.filesystem.store import FileStore, QuotaExceeded, forget_usage, reuse_usage
@@ -338,6 +338,10 @@ def create_app(
     @app.exception_handler(ValueError)
     async def invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(SwiftMLError)
+    async def swift_ml_failed(_request, exc):
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.exception_handler(QuotaExceeded)
     async def quota_exceeded(_request, exc):

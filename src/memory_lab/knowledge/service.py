@@ -187,10 +187,11 @@ class KnowledgeService:
         placed = {
             bid: meta for bid, meta in block_meta.items() if (meta.get("bbox") or {}).get("coord_origin") == "TOPLEFT"
         }
-        key = f"runs/{run_id}/parsed.json"
+        # parsed_blocks.json holds the artifact too, and unlike parsed.json ``reindex-catalog`` restores it.
+        key = f"runs/{run_id}/parsed_blocks.json"
         if not placed or not self.store.path(key).exists():
             return {}
-        artifact = self.store.get(key)
+        artifact = self.store.get(key).get("artifact") or {}
         if artifact.get("parser") != "apple":
             return {}
         sizes = {page["number"]: (page.get("width"), page.get("height")) for page in artifact.get("pages", [])}

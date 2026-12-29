@@ -128,6 +128,8 @@ class DocumentPipeline:
             raise ValueError("overlap must be smaller than chunk_size")
         doc = self.store.document(identity, document_version)
         self._require_indexable(doc)
+        if config.parser_from_defaults:
+            config = self._fit_default_parser(doc, config)
         config = resolve_auto(config, doc.filename, apple=self._needs_apple(doc, config))
         if config.parser == "apple" and not self.reads_images:
             raise ValueError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
@@ -154,6 +156,12 @@ class DocumentPipeline:
     def reads_images(self) -> bool:
         """Whether swift-ml is configured, so images and scanned PDFs can be read."""
         return self.swift_ml is not None and self.swift_ml.configured
+
+    def _fit_default_parser(self, doc: Document, config: PipelineConfig) -> PipelineConfig:
+        """A default of ``apple`` means ``auto`` where that parser cannot do the work."""
+        readable = doc.mime_type in READABLE_IMAGES or extension_of(doc.filename).lower() == ".pdf"
+        keep = config.parser != "apple" or (self.reads_images and readable and config.chunker != "hybrid")
+        return config if keep else config.model_copy(update={"parser": "auto"})
 
     def _needs_apple(self, doc: Document, config: PipelineConfig) -> bool:
         """Whether ``auto`` means the Apple parser. Asking for hybrid chunking means Docling."""
