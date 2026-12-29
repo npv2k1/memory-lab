@@ -287,7 +287,7 @@ def test_what_certainly_was_not_written_can_be_tried_again(tmp_path, mode):
 
 
 def test_a_record_that_needs_review_wants_the_confirmed_amount(tmp_path):
-    app = world(tmp_path, fields={**INVOICE_FIELDS, "total": 130000})
+    app = world(tmp_path, fields={**INVOICE_FIELDS, "items": INVOICE_FIELDS["items"][:1]})
     found = draft(app)
     assert "total_mismatch" in found["needs_review"]
     assert confirm(app, amount=130000).status_code == 409
@@ -494,5 +494,6 @@ def test_an_amount_the_document_does_not_hold_is_not_proposed(tmp_path):
     """The model has read "125.000 đ" as 125: flagged, and not put into the draft."""
     app = world(tmp_path, fields={**INVOICE_FIELDS, "total": 125})
     found = draft(app)
-    assert found["values"]["amount"] is None and found["source"]["total"]["in_source"] is False
+    assert found["values"]["amount"] is None
+    assert found["source"]["total"] == {"value": None, "in_source": False, "page": None}
     assert "value_not_in_source" in found["needs_review"]

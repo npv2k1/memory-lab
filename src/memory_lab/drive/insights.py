@@ -401,7 +401,10 @@ class _Source:
         return {"value": None, "raw": raw, "in_source": False, "page": None}
 
     def _money(self, value: float, in_source: bool, page: int | None) -> dict[str, Any]:
-        """A whole number of đồng; an amount of another currency keeps its text and has no value."""
+        """A whole number of đồng; an amount of another currency keeps its text and has no value.
+
+        One the source does not hold is a misreading ("77.000" as 77): nothing of it is kept.
+        """
         number = abs(value)
         if number in self._dong:
             currency = None
@@ -409,6 +412,9 @@ class _Source:
             currency = self._foreign[number]
         else:
             currency = self._unmarked
+        if not in_source:
+            empty = {"value": None, "in_source": False, "page": None}
+            return empty if currency is None else {**empty, "currency": currency}
         if currency is not None:
             empty = {"value": None, "raw": str(value), "currency": currency}
             return {**empty, "in_source": in_source, "page": page}
@@ -535,7 +541,10 @@ def _review(
     if doc_type in ITEM_TYPES and not items:
         reasons.append("missing_lines")
     elif doc_type in ITEM_TYPES and "total" in fields and not foreign:
-        if not _sum_matches(fields, items, source.tax_included):
+        # An amount left out because the text does not hold it is reported as that, not as a wrong sum.
+        added = [fields["total"], *(item["amount"] for item in items if "amount" in item)]
+        unfound = any(not field["in_source"] and field["value"] is None for field in added)
+        if not unfound and not _sum_matches(fields, items, source.tax_included):
             reasons.append("total_mismatch")
     if foreign:
         reasons.append("foreign_currency")
@@ -646,9 +655,12 @@ def _filter_values(path: str, mtime_ns: int, size: int) -> tuple[tuple[str, ...]
     read again."""
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     quick = record.get("quick") or {}
+    # The total of the analysis too: it is what an expense draft proposes, also when written without a unit.
+    total = (record.get("fields") or {}).get("total") or {}
+    totals = (total["value"],) if total.get("in_source") and isinstance(total.get("value"), int) else ()
     return (
         tuple(entry["value"] for entry in quick.get("dates", []) if entry["value"]),
-        tuple(entry["value"] for entry in quick.get("money", []) if entry["value"] is not None),
+        (*(entry["value"] for entry in quick.get("money", []) if entry["value"] is not None), *totals),
         record.get("language"),
     )
 

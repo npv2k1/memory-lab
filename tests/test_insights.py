@@ -821,3 +821,38 @@ def test_parts_of_a_date_count_only_as_part_of_a_date(tmp_path, summary, unverif
     doc = add(app, "a.md", CONTRACT)
     work(app)
     assert read(app, doc)["insights"]["summary_unverified"] is unverified
+
+
+@pytest.mark.parametrize("doc_type", ["hoa_don", "bien_lai"])
+def test_an_amount_or_date_the_text_does_not_hold_has_no_value(tmp_path, doc_type):
+    """The model has read "77.000 đồng" as 77: nothing of it is kept that could pass for an amount."""
+    fields = {"total": 77, "tax": 5, "date": "2026-03-18", "items": [{"name": "Trà", "quantity": 1, "amount": 77}]}
+    app = build(tmp_path, FakeLLM(doc_type=doc_type, fields=fields))
+    doc = add(app, "a.md", "Hóa đơn ngày 17/03/2026. Trà. Tổng cộng: 77.000 đồng.".encode())
+    work(app)
+    record = read(app, doc)["insights"]
+    empty = {"value": None, "in_source": False, "page": None}
+    assert record["fields"]["total"] == empty and record["fields"].get("tax", empty) == empty
+    assert record["fields"]["date"] == {**empty, "raw": None}
+    if record["items"]:
+        assert record["items"][0]["amount"] == {**empty, "verified": False}
+    assert "value_not_in_source" in record["needs_review"]
+    assert listed(app, amount_min=77, amount_max=77) == []
+    assert listed(app, amount_min=77000, amount_max=77000) == ["a.md"]
+
+
+def test_a_foreign_amount_the_text_does_not_hold_keeps_only_its_currency(tmp_path):
+    app = build(tmp_path, FakeLLM(doc_type="hoa_don", fields={"total": 12, "items": []}))
+    doc = add(app, "a.md", "Invoice total: USD 1,200. Thank you for your business with us.".encode())
+    work(app)
+    record = read(app, doc)["insights"]
+    assert record["fields"]["total"] == {"value": None, "currency": "USD", "in_source": False, "page": None}
+    assert record["currency"] == "USD" and "foreign_currency" in record["needs_review"]
+
+
+def test_the_amount_filter_finds_the_total_the_draft_would_propose(tmp_path):
+    """A total written without a unit, in a table, is no "money" of the quick data."""
+    app = build(tmp_path, FakeLLM(doc_type="hoa_don", fields={"total": 125000, "items": []}))
+    add(app, "a.md", "Hóa đơn bán hàng tại cửa hàng.\n\n| Mục | Số |\n|---|---|\n| Cộng | 125000 |\n".encode())
+    work(app)
+    assert listed(app, amount_min=125000, amount_max=125000) == ["a.md"]

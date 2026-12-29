@@ -32,7 +32,7 @@ Quy tắc:
 - Chủ sở hữu tệp luôn có `edit` với tệp của mình. Vai trò `admin` luôn có `edit`. Vai trò `viewer` tối đa `view`.
 - Không có quyền xem: mọi API trả 404 như tệp không tồn tại, và tệp biến mất khỏi danh sách, tìm kiếm, đoạn trích, thực thể, đồ thị, chủ đề, atlas, run và công cụ MCP. Có `view` mà thử sửa: 403.
 - `index_enabled = false` (thư mục hoặc không gian): tệp vẫn xem được nhưng không xuất hiện trong tìm kiếm và Tri thức. `null` ở thư mục là thừa hưởng. Bật lại có hiệu lực ngay, không cần xử lý lại.
-- Bản chép lời đi theo quyền của bản ghi: đổi chia sẻ hoặc chuyển thư mục của bản ghi thì bản chép lời đổi theo, và bản dịch của bản chép lời đổi theo tiếp.
+- Bản chép lời đi theo quyền của bản ghi: đổi chia sẻ của bản ghi thì bản chép lời đổi theo, và bản dịch của bản chép lời đổi theo tiếp. Chuyển thư mục của bản ghi thì bản chép lời còn nằm cùng thư mục với nó đi theo; bản chép lời bạn đã chuyển đi nơi khác thì ở yên, bản dịch của nó cũng vậy.
 - Xoá thư mục có chia sẻ riêng: chính sách được chép sang từng tệp, nên tệp trong thùng rác hoặc được khôi phục không bị mở rộng quyền.
 - Người không phải admin chỉ thấy nhật ký hành động của chính mình.
 - `AUTH_MODE=disabled`: mọi người đều là admin, nên quyền được lưu nhưng chưa có tác dụng.
@@ -256,6 +256,7 @@ Trường theo loại:
 - Số viết cách bằng khoảng trắng: đứng sau một chữ không phải từ chỉ tiền (`SL 2 125 000 đ`) thì để trống. Khi có thể là số lượng kèm đơn giá (`SL: 2 125 000 đ`, ô bảng `10 125 000 đ`) cũng để trống, trừ khi ô khác của bảng quyết định được: dòng tổng cộng, hoặc cột số lượng đã có số. `125 000`, `10 000 000` chỉ có một cách đọc.
 - Số tiền của trường là ngoại tệ khi tài liệu viết đúng số đó với ngoại tệ, hoặc tài liệu gọi tên ngoại tệ (`USD`, `EUR`, `$`, `€`…, kể cả tách khỏi con số như `Đơn vị tính: USD`, `Total (USD)`) mà không số tiền nào ghi đồng. Nếu có cả hai, số không tự ghi đơn vị bị để trống (`currency: ""`, bản ghi `currency: null`) và cảnh báo `foreign_currency`. Mã tiền chỉ nhận khi là cả từ viết hoa; `SGD` chỉ nhận trong ngoặc hoặc sau “đơn vị tính”, “currency” (vì còn nghĩa “Sở Giao Dịch”). Không quy đổi, web không bao giờ ghi “đ” cho số đó.
 - `needs_review`: thiếu tổng tiền; không còn dòng hàng; tổng các dòng cộng thuế trừ giảm giá khác tổng tiền (tổng bằng đúng tổng các dòng dù có thuế chỉ được chấp nhận khi chữ ghi giá đã gồm thuế); ngoại tệ (khi đó không so tổng); bảng có ô trống dưới dòng tiêu đề (dịch vụ hay đọc sót số một chữ số); ngày hoặc số tiền không rõ; giá trị không thấy trong tài liệu; chỉ đọc được một phần.
+- Tổng tiền, thuế, giảm giá, số tiền dòng hàng hoặc ngày không thấy trong chữ của tài liệu thì để trống (không giữ số mô hình đọc), chỉ còn lý do `value_not_in_source`. Lọc theo số tiền tính cả tổng tiền đã đối chiếu của bản phân tích, đúng số mà bản nháp chi tiêu điền sẵn.
 - Dòng hàng bị bỏ khi tên bắt đầu bằng “tổng”, “cộng”, “thành tiền” (đúng dấu, cả từ), hoặc tên viết không dấu là đúng một nhãn dòng tổng (“Tong cong”, “Cong”, “Cong tien hang”, “Total”). “Công tơ”, “Công tắc”, “Cổng” là mặt hàng.
 - Thành tiền 0 của một dòng được giữ; 0 ở trường khác nghĩa là không có.
 - `partial`: câu trả lời thiếu khoá, dòng thiếu khoá, hoặc danh sách dòng dài sát giới hạn token. Danh sách nhãn sai dạng làm job thất bại (`SwiftMLError`).

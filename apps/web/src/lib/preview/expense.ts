@@ -42,7 +42,8 @@ const RESEND_WARNING = 'Sổ chỉ tự chặn giao dịch trùng trong vài ph�
 
 /** What the document itself says, under the input it fills. */
 function said(field: FieldValue | null): string {
-  if (!field) return 'Trong tài liệu: không thấy';
+  // An amount or date the text does not hold comes without any value.
+  if (!field || (field.value === null && !field.raw && !field.in_source)) return 'Trong tài liệu: không thấy';
   const value = field.value ?? field.raw ?? '–';
   const currency = field.currency ? ` ${field.currency}` : '';
   const page = field.page === null ? '' : ` · trang ${field.page}`;
