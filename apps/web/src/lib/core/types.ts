@@ -81,7 +81,8 @@ export type Listing = {
   files: DriveFile[];
   usage: { bytes: number; limit_bytes: number | null; trash_bytes: number; backend: 'local' | 's3' };
 };
-export type ListingQuery = { bank_id?: string; folder_id?: string; recursive?: boolean; q?: string; kind?: Kind };
+export type ListingRange = { date_from?: string; date_to?: string; amount_min?: number; amount_max?: number };
+export type ListingQuery = { bank_id?: string; folder_id?: string; recursive?: boolean; q?: string; kind?: Kind } & ListingRange;
 
 export type Summary = {
   files: number;
@@ -147,6 +148,23 @@ export type Diff = { from: string; to: string; rows: DiffRow[]; truncated: boole
 export type Citation = { query: string; chunk_id: string; chunk_index: number; heading: string | null; at: string };
 export type ExtractResult = { folder: Folder; files: number; skipped: { name: string; reason: string }[] };
 export type Job = { id: string; status: string; [key: string]: unknown };
+
+export type FieldValue = { value: string | number; in_source: boolean; page: number | null };
+export type QuickEntry = { text: string; value: string | number | null; page: number | null };
+export type Insights = {
+  schema: number;
+  version: string;
+  quick: Record<'dates' | 'money' | 'phones' | 'emails' | 'addresses', QuickEntry[]> | null;
+  doc_type: string | null;
+  fields: Record<string, FieldValue>;
+  items: Record<string, FieldValue>[];
+  needs_review: string[];
+  summary: string | null;
+  summary_partial: boolean;
+  suggested_tags: string[];
+  analyzed_at: string | null;
+};
+export type InsightState = { available: boolean; insights: Insights | null; job: Job | null };
 
 // ---------- Documents and runs (the API that was there before Drive) ----------
 export type RunManifest = {
@@ -226,6 +244,8 @@ export const driveApi = {
   citations: (fileId: string) => apiFetch<Citation[]>(`/drive/files/${id(fileId)}/citations`),
   extract: (fileId: string) => apiFetch<ExtractResult>(`/drive/files/${id(fileId)}/extract`, { method: 'POST' }),
   transcribe: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe`, { method: 'POST' }),
+  insights: (fileId: string, version?: string) => apiFetch<InsightState>(`/drive/files/${id(fileId)}/insights${query({ version })}`),
+  analyze: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/insights`, { method: 'POST' }),
 
   members: () => apiFetch<Person[]>('/drive/members'),
   sharing: (type: TargetType, targetId: string) => apiFetch<Sharing>(`/drive/${type}/${id(targetId)}/access`),

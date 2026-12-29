@@ -133,3 +133,12 @@ a.ds-chip:hover { text-decoration: none; }
 @media (prefers-reduced-motion: reduce) {
   .fp *, .fp *::before, .fp *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+/* Analysis of the file */
+.fp-insights[hidden] { display: none; }
+.fp-insights > .ds-btn { align-self: flex-start; }
+.fp-review ul { margin: 4px 0 0; padding-inline-start: 18px; }
+.fp-review { border-inline-start: 3px solid var(--systemOrange); padding-inline-start: 10px; }
+.fp-lines { width: 100%; border-collapse: collapse; text-align: start; }
+.fp-lines th, .fp-lines td { padding: 3px 8px 3px 0; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+.fp-summary { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }

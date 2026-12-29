@@ -6,6 +6,7 @@ import { driveApi, type DriveFileDetail, type DriveSettings, type FileVersion } 
 import * as actions from '../preview/actions';
 import { download } from '../preview/fallback';
 import { mountViewer } from '../preview';
+import { createInsights } from '../preview/insights';
 import { createPanel, type Tab } from '../preview/panel';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
@@ -27,6 +28,7 @@ type Session = {
   detail: DocDetail | Error | null;
   viewer: Viewer | null;
   panel: ReturnType<typeof createPanel> | null;
+  insights: ReturnType<typeof createInsights> | null;
   settings: Promise<DriveSettings>;
   meta: string[]; // the viewer's words under the file name
   siblings: { prev?: string; next?: string };
@@ -48,6 +50,7 @@ function dispose() {
   if (session.panel) lastTab = session.panel.tab;
   session.viewer?.destroy?.();
   session.panel?.destroy();
+  session.insights?.destroy();
   session = null;
 }
 
@@ -71,7 +74,7 @@ function reset() {
 async function load(id: string, wanted: string, doan: number | null, keepFocus = false) {
   dispose();
   const s: Session = (session = {
-    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, detail: null, viewer: null, panel: null,
+    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, detail: null, viewer: null, panel: null, insights: null,
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
   s.settings.catch(() => {}); // reported where it is used
@@ -94,6 +97,22 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     drawHeader(s);
     $('file-preview-body').replaceChildren();
     s.panel = createPanel($('file-preview-aside'), panelActions(s), doan === null ? lastTab : 'chunks');
+    let myRole = 'viewer'; // until the settings arrive
+    s.insights = createInsights({
+      fileId: id,
+      version: () => s.version,
+      isCurrent: () => s.version === s.file!.version,
+      canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
+      tags: () => s.file!.tags,
+      async addTag(tag) {
+        await driveApi.updateFile(id, { tags: [...s.file!.tags, tag] });
+        await refresh(s);
+      },
+    });
+    s.settings.then((settings) => {
+      myRole = settings.my_role;
+      if (alive(s)) s.insights?.reload();
+    }, () => {});
     s.viewer = mountViewer(
       {
         file,
@@ -229,6 +248,7 @@ function drawPanel(s: Session) {
     comparable: s.comparable,
     detail: s.file!.search.state === 'storage_only' ? { chunks: [], top_entities: [] } : s.detail,
     selected: s.doan,
+    insights: s.insights!.el,
   });
 }
 
@@ -292,6 +312,7 @@ async function refresh(s: Session) {
     s.file = file;
     drawHeader(s);
     drawPanel(s);
+    s.insights?.reload(); // processing queues an analysis, and tags decide what is still suggested
     watchProcessing(s);
     await loadDetail(s);
   } catch (err) {

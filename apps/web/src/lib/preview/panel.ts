@@ -16,6 +16,7 @@ export type PanelData = {
   comparable: boolean; // versions can be diffed
   detail: DocDetail | Error | null; // null: still loading
   selected: number | null; // chunk index
+  insights: HTMLElement; // draws and updates itself; the panel only places it
 };
 
 export type PanelActions = {
@@ -149,7 +150,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
       data!.file.search.chunk_count && !storageOnly()
         ? `<a class="ds-text-callout" href="${esc(links.doc(data!.file.id, { v: data!.version }))}">Xem trong Chỉ mục &amp; metadata</a>`
         : '';
-    return `${facts()}${indexed}
+    return `${facts()}${indexed}<div data-insights></div>
       ${chips ? `<div class="fp-section"><h3 class="ml-section-label">Thực thể trong tệp</h3><div class="ds-cluster fp-chips">${chips}</div></div>` : ''}
       ${versions()}`;
   }
@@ -258,6 +259,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     const listed = body.querySelector('[data-chunk]');
     body.innerHTML = tab === 'info' ? info() : tab === 'chunks' ? chunksTab() : activityTab();
     body.dataset.tab = tab;
+    body.querySelector('[data-insights]')?.replaceWith(data.insights);
     body.scrollTop = at;
     // A list that appears with a chunk already chosen (?doan=) starts at that chunk. Only the panel scrolls.
     const chosen = listed ? null : body.querySelector('[data-chunk][aria-current="true"]');
