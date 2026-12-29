@@ -209,7 +209,10 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
     }
     if (stopped) return;
     if (found) {
-      if (!found.options.length) return unavailable(found.note ? `Không hỏi được ngôn ngữ của swift-ml: ${found.note}` : off);
+      if (!found.options.length) {
+        // A short failure of the Mac must not leave the box without a way on.
+        return found.note ? paint(`Không hỏi được ngôn ngữ của swift-ml: ${found.note}`, { alert: true, retry: true }) : unavailable(off);
+      }
       choice = found;
       picked = found.default ?? undefined;
     } else if (!transcription) return unavailable(off);
