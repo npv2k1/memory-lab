@@ -199,6 +199,7 @@ class WebCrawler:
             )
             if self.store.versions(identity):  # it stays where it is
                 doc = store_page()
+                self.pipeline.follow_source(doc.id)  # a trashed page that changed leaves the trash
             else:
                 # A new page goes only where the one who added the source may write.
                 role = "admin" if source.created_by_admin else "editor"

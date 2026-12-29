@@ -348,7 +348,8 @@ def save_translation(services: TenantServices, identity: str, version: str, lang
         )
         output = output_id(identity)
         # An earlier translation is put where its source is, with its access, before it gets this content.
-        move_translation(store, identity, source.folder_id)
+        with store.lock(output):
+            move_translation(store, identity, source.folder_id)
         share_translation(store, identity, source.access)
         existing = store.versions(output)
         name = Path(source.filename)
@@ -390,10 +391,8 @@ def share_translation(store: FileStore, identity: str, policy: AccessPolicy | No
 def move_translation(store: FileStore, identity: str, folder_id: str | None) -> None:
     """A moved file takes its translation along, so that the folder gives both the same access.
 
-    The caller holds ``store.lock(identity)``.
+    The caller holds ``store.lock(identity)`` and the lock of the translation.
     """
-    output = output_id(identity)
-    with store.lock(output):
-        for doc in store.versions(output):
-            if doc.folder_id != folder_id:
-                store.save_document(doc.model_copy(update={"folder_id": folder_id}), keep_order=True)
+    for doc in store.versions(output_id(identity)):
+        if doc.folder_id != folder_id:
+            store.save_document(doc.model_copy(update={"folder_id": folder_id}), keep_order=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import cached_property, partial
 from typing import Any, BinaryIO
@@ -306,12 +307,7 @@ class DriveService:
     def update_file(self, identity: str, changes: dict[str, Any]) -> Document:
         """Rename, move or retag a file: every version, trashed ones included."""
         access.current(self.store).require_file(identity, edit=True)
-        # A move holds the space too, so the destination cannot be deleted or closed to the caller
-        # between the check and the write.
-        keys = [identity]
-        if "folder_id" in changes:
-            keys.append(f"drive_{self.resolve_file(identity).bank_id}")
-        with self.store.lock_all(keys):
+        with self._changing(identity, move="folder_id" in changes):
             current = self.resolve_file(identity)
             update: dict[str, Any] = {}
             if changes.get("filename") is not None:
@@ -339,9 +335,26 @@ class DriveService:
                 if changed != doc:
                     self.store.save_document(changed, keep_order=True)
             if "folder_id" in update:
-                derived.move_derived(self.store, identity, update["folder_id"])
+                derived.move_derived(self.store, identity, source, update["folder_id"], self.view().folder_of)
         self._record_changes(identity, current, update)
         return self.resolve_file(identity)
+
+    @contextmanager
+    def _changing(self, identity: str, *, move: bool):
+        """The locks to change a file. A move holds the space too, so the destination cannot be deleted
+        or closed to the caller between the check and the write, and everything made from the file, all
+        taken at once (see ``derived``)."""
+        if not move:
+            with self.store.lock(identity):
+                yield
+            return
+        space = f"drive_{self.resolve_file(identity).bank_id}"
+        while True:
+            made = derived.made_from(self.store, identity)
+            with self.store.lock_all([identity, space, *made]):
+                if made == derived.made_from(self.store, identity):  # else a version arrived meanwhile
+                    yield
+                    return
 
     def _require_leaving(self, bank_id: str, folder_id: str | None) -> None:
         """Moving something out changes that place too. A hidden one is refused without saying what it is."""

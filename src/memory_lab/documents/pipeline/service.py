@@ -708,6 +708,11 @@ class DocumentPipeline:
                 activity.record("restored", output)
         return False
 
+    def follow_source(self, identity: str) -> None:
+        """For a file that got a new version while it was in the trash: its translation comes back too."""
+        with self.store.lock_all(self._with_translations([identity])):
+            self._follow_source(identity)
+
     def trash_document(self, identity: str, version: str | None = None) -> dict:
         """Hide a document (or one version) from search and lists until it is restored or purged."""
         purge_after = utc_iso(datetime.now(UTC) + timedelta(days=self.trash_days))
@@ -918,6 +923,9 @@ class DocumentPipeline:
             self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
             # The local note that it was recorded; the transaction stays in the book.
             self.store.path(expense_key(doc.id, doc.version)).unlink(missing_ok=True)
+        # Translations first: stopped half way, the source is still there to be purged again.
+        copies = {output_id(identity) for identity in doomed}
+        documents.sort(key=lambda doc: doc.id not in copies)
         self.store.delete_versions(documents)
         for identity in whole:  # its notes on the translation, purged above
             self.store.path(translation_key(identity)).unlink(missing_ok=True)

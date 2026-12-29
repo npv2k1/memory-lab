@@ -1,6 +1,8 @@
 """The language of a file, and its translation into Vietnamese beside it (UC10)."""
 
 import json
+import threading
+import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -9,6 +11,10 @@ import pytest
 from apple_fixtures import png
 from test_insights import NOBODY, READ_ONLY, FakeLLM, add, analyze, build, listed, ok, read, reprocess, work
 
+from memory_lab.core.models import PipelineConfig
+from memory_lab.documents.web.crawler import GONE_AFTER, WebCrawler
+from memory_lab.documents.web.fetcher import FetchError, FetchResult
+from memory_lab.documents.web.sources import WebSource, WebSourceStore
 from memory_lab.drive import translate
 from memory_lab.drive.transcribe import save_transcript
 from memory_lab.observability import action_log
@@ -548,6 +554,134 @@ def test_sources_of_different_types_get_names_that_tell_them_apart(tmp_path):
         work(app)
         names.append(translated(app)["filename"])
     assert names == ["report.vi.md", "report.txt.vi.md"]
+
+
+def test_a_move_does_not_deadlock_with_a_running_translation(tmp_path):
+    """The job holds the transcript and needs the space; the move held the space and wanted the transcript."""
+    app, (source, transcript, translation) = recording(tmp_path)
+    ok(trash(app, translation, purge=True))  # so that the job writes a new file
+    place = folder(app, "Họp")
+    services = app.app.state.registry.default_services
+    ingest = services.ingestion.ingest
+    holding, moving = threading.Event(), threading.Event()
+
+    def meanwhile(*args, **kwargs):
+        holding.set()
+        assert moving.wait(10)
+        time.sleep(0.5)  # for the move to get as far as it can
+        return ingest(*args, **kwargs)
+
+    services.ingestion.ingest = meanwhile
+    failures = []
+
+    def run(work_):
+        try:
+            work_()
+        except BaseException as exc:  # shown below
+            failures.append(exc)
+
+    def move_recording():
+        moving.set()
+        services.drive.update_file(source["id"], {"folder_id": place})
+
+    threads = [
+        threading.Thread(target=run, args=(work_,), daemon=True)
+        for work_ in (
+            lambda: translate.save_translation(services, transcript["id"], transcript["version"], "en"),
+            move_recording,
+        )
+    ]
+    threads[0].start()
+    assert holding.wait(10)
+    threads[1].start()
+    for thread in threads:
+        thread.join(15)
+    assert not any(thread.is_alive() for thread in threads), "deadlock"
+    assert not failures, failures
+    made = app.pipeline.store.versions(translate.output_id(transcript["id"]))
+    assert [doc.folder_id for doc in made] == [place]
+
+
+def test_a_transcript_put_elsewhere_stays_there_when_the_recording_moves(tmp_path):
+    app, (source, transcript, translation) = recording(tmp_path)
+    mine, other = folder(app, "Của tôi"), folder(app, "Họp")
+    ok(move(app, transcript, mine))
+    assert folders_of(app, [transcript, translation]) == {mine}
+    ok(move(app, source, other))
+    assert folders_of(app, [source]) == {other} and folders_of(app, [transcript, translation]) == {mine}
+    # Back beside the recording, it goes along again.
+    ok(move(app, transcript, other))
+    ok(move(app, source, None))
+    assert folders_of(app, [source, transcript, translation]) == {None}
+
+
+def test_a_purge_stopped_half_way_can_be_repeated(tmp_path, monkeypatch):
+    app = world(tmp_path)
+    file = translated(app)
+    ok(trash(app, app.doc))
+    store = app.pipeline.store
+    delete = store.delete_versions
+
+    def stopping(documents):
+        delete(documents[:1])
+        raise RuntimeError("the process dies here")
+
+    monkeypatch.setattr(store, "delete_versions", stopping)
+    with pytest.raises(RuntimeError):
+        trash(app, app.doc, purge=True)
+    assert store.versions(file["id"]) == [] and store.versions(app.doc["id"])
+    monkeypatch.setattr(store, "delete_versions", delete)
+    ok(trash(app, app.doc, purge=True))
+    assert store.versions(app.doc["id"]) == []
+
+
+class Page:
+    """A fetcher of one page, which can be gone."""
+
+    def __init__(self):
+        self.text = "The warehouse opens at nine on Monday morning."
+        self.gone = False
+
+    def fetch(self, url, **_cache):
+        if self.gone:
+            raise FetchError("HTTP 404", 404)
+        return FetchResult(url=url, status=200, content=self.text.encode(), content_type="text/plain")
+
+
+@pytest.mark.parametrize("returns", ["the same", "changed"])
+def test_a_web_page_that_returns_brings_its_translation_back(tmp_path, returns):
+    app = build(tmp_path, FakeTranslator())
+    services = app.app.state.registry.default_services
+    WebSourceStore(app.pipeline.store).save(
+        WebSource(id="s1", root_url="https://example.com/a", created_by="local-dev")
+    )
+    page = Page()
+    crawler = WebCrawler(app.pipeline, page, PipelineConfig(parser="text", chunker="fixed"))
+    crawler.crawl("s1")
+    (source,) = WebSourceStore(app.pipeline.store).find("s1").pages.values()
+    made = translate.save_translation(services, source.document_id, source.version, "en")
+    page.gone = True
+    for _ in range(GONE_AFTER):
+        crawler.crawl("s1")
+    assert statuses(app, {"id": made.id}) == ["trashed"]
+    page.gone = False
+    if returns == "changed":
+        page.text = "The warehouse now opens at ten."
+    crawler.crawl("s1")
+    assert statuses(app, {"id": made.id}) == ["active"]
+    current = services.drive.versions(source.document_id)[-1]
+    assert translate.outdated(app.pipeline.store, source.document_id, current.version) is (returns == "changed")
+
+
+def test_a_new_version_uploaded_onto_a_trashed_file_brings_its_translation_back(tmp_path):
+    app = build(tmp_path, FakeTranslator())
+    identity = "0b7f1c3e-9a52-4c36-8d0a-2f4b6c1d9e11"
+    app.doc = add(app, "notes.md", ENGLISH, document_id=identity)
+    work(app)
+    file = translated(app)
+    ok(trash(app, app.doc))
+    add(app, "notes.md", ENGLISH + b"\nOne more line.\n", document_id=identity, process=False)
+    assert statuses(app, file) == ["active"]
 
 
 def test_without_swift_ml_there_is_no_translation(tmp_path):

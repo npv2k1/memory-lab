@@ -652,6 +652,8 @@ def create_app(
         )
         if doc.status == "trashed":  # the same file again takes it out of the trash
             doc = svc.drive.revive(doc, folder_id)
+        elif document_id:  # a new version of a trashed file takes it out too, its translation included
+            svc.pipeline.follow_source(doc.id)
         return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
