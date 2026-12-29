@@ -488,3 +488,11 @@ def test_the_warning_names_no_file_the_caller_may_not_see(tmp_path):
     response = confirm(app, app.other, confirmed_amount=125000)
     assert ok(response)["record"]["state"] == "recorded" and first["id"] not in response.text
     assert "similar" not in response.json()
+
+
+def test_an_amount_the_document_does_not_hold_is_not_proposed(tmp_path):
+    """The model has read "125.000 đ" as 125: flagged, and not put into the draft."""
+    app = world(tmp_path, fields={**INVOICE_FIELDS, "total": 125})
+    found = draft(app)
+    assert found["values"]["amount"] is None and found["source"]["total"]["in_source"] is False
+    assert "value_not_in_source" in found["needs_review"]

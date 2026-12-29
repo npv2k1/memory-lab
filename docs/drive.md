@@ -289,7 +289,7 @@ Cả bản cài đặt chỉ có một sổ, nên chỉ tenant mặc định đ�
 ### Quy tắc
 
 - Máy chủ kiểm lại mọi giá trị. Số tiền là số nguyên đồng (gửi đi theo đơn vị phần trăm của ezBookkeeping), chỉ tài khoản VND. Ngày ghi lúc 12:00 giờ Việt Nam (UTC+7). Người bán và ghi chú vào ô ghi chú, tối đa 255 ký tự.
-- `confirmed_amount` phải bằng `amount` khi bản ghi có `needs_review`, không có tổng tiền, hoặc loại tiền không phải VND. Ngoại tệ không được quy đổi và không điền sẵn.
+- `confirmed_amount` phải bằng `amount` khi bản ghi có `needs_review`, không có tổng tiền, hoặc loại tiền không phải VND. Ngoại tệ không được quy đổi và không điền sẵn. Số tiền không thấy trong chữ của tài liệu (mô hình đọc sai, ví dụ “77.000” thành 77) cũng không điền sẵn.
 - Máy chủ không tự gửi một phiên bản tệp hai lần: bản ghi `drive/expenses/{id}-{version}.json` được viết trước khi gọi và hoàn tất sau đó, nên bấm hai lần, hai tab, hai tiến trình hay khởi động lại không gửi lại. Đây không phải bảo đảm “nhiều nhất một giao dịch trong sổ”: khi người dùng chọn “Gửi lại” mà lần trước thật ra đã ghi, sổ có thể có hai giao dịch.
 - Gửi rồi mà không biết kết quả (quá giờ, đứt kết nối, tiến trình chết, lỗi 5xx): trạng thái “Chưa rõ đã ghi hay chưa”, không tự gửi lại. Người dùng mở sổ kiểm tra rồi chọn “Đã ghi” hoặc “Gửi lại”. Đã một lần không rõ kết quả thì mọi lần gửi sau không thành công (kể cả bị sổ từ chối) vẫn để trạng thái chưa rõ; chỉ một lần thành công hoặc nút “Đã ghi” mới kết thúc. Mỗi phiên bản gửi cùng một `clientSessionId`, nhưng ezBookkeeping chỉ nhớ nó trong bộ nhớ, mặc định 5 phút, nên “Gửi lại” sau đó có thể ghi trùng.
 - Phiên bản mới của tệp đã ghi: phải xác nhận vẫn muốn ghi thêm. 

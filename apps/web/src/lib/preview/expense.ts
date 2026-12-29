@@ -46,8 +46,8 @@ function said(field: FieldValue | null): string {
   const value = field.value ?? field.raw ?? '–';
   const currency = field.currency ? ` ${field.currency}` : '';
   const page = field.page === null ? '' : ` · trang ${field.page}`;
-  const unsure = field.in_source ? '' : ' · không thấy trong chữ của tài liệu';
-  return `Trong tài liệu: ${typeof value === 'number' ? formatNumber(value) : value}${currency}${page}${unsure}`;
+  const shown = `${typeof value === 'number' ? formatNumber(value) : value}${currency}`;
+  return field.in_source ? `Trong tài liệu: ${shown}${page}` : `Máy đọc là ${shown}, nhưng không thấy trong chữ của tài liệu`;
 }
 
 function options(list: Option[], chosen: string): string {

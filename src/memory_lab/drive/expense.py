@@ -181,14 +181,15 @@ def draft(
     total, day = fields.get("total"), fields.get("date")
     seller = fields.get("seller") or fields.get("payee")
     number = fields.get("invoice_number") or fields.get("receipt_number")
-    amount = total.get("value") if total else None
+    # A number the text does not hold may be a misreading ("77.000" as 77): the user types that one.
+    amount = total.get("value") if total and total.get("in_source") else None
     name = str(seller["value"]) if seller and seller.get("value") else ""
     note = " · ".join(str(part) for part in (number and number.get("value"), doc.filename) if part)
     return {
         "version": doc.version,
         "filename": doc.filename,
         "values": {
-            # Only a whole, positive đồng amount is proposed.
+            # Only a whole, positive đồng amount found in the text is proposed.
             "amount": amount if isinstance(amount, int) and 0 < amount <= MAX_AMOUNT else None,
             "date": (day and day.get("value")) or "",
             "seller": name[:100],
