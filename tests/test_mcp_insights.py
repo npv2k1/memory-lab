@@ -527,3 +527,26 @@ def test_a_folder_with_indexing_off_is_left_out(tmp_path):
     assert hits(app, amount_min=1) == [] and hits(app) == []
     for name in ("document_get", "image_similar"):
         assert refused(app, name, document_id=doc["id"]) == f"Document not found: {doc['id']}"
+
+
+# --- Follow-ups of the MCP review ---
+
+
+def test_an_empty_list_of_documents_searches_nothing(tmp_path):
+    app = build_insights(tmp_path)
+    add(app, "note.md", b"garage costs ten")
+    assert app.pipeline.search("garage", 5, mode="sparse")
+    assert app.pipeline.search("garage", 5, mode="sparse", document_id=[]) == []
+
+
+def test_an_empty_document_id_does_not_restrict_a_filtered_search(tmp_path):
+    app, doc = invoice_world(tmp_path)
+    assert {hit["document_id"] for hit in hits(app, amount_min=1, document_id="")} == {doc["id"]}
+
+
+def test_the_description_tells_what_is_only_on_the_first_page(tmp_path):
+    app = build_insights(tmp_path)
+    listed = app.app.state.registry.get("default").mcp.tools
+    [described] = [t["description"] for t in listed if t["name"] == "document_get"]
+    assert "only at offset 0 `document_content`" in described
+    assert "on every page `image_hints` and `related`" in described

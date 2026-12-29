@@ -58,9 +58,14 @@ def _matches(payload: dict, field: str, value: str | list[str]) -> bool:
     """Same rules as the Qdrant filter: a list matches any of its values, on either side; chunks without a
     bank are in ``default``."""
     actual = payload.get(field, "default" if field == "bank_id" else None)
-    if isinstance(value, list):
+    if isinstance(value, list | set):
         return any(one in value for one in actual) if isinstance(actual, list) else actual in value
     return value in actual if isinstance(actual, list) else actual == value
+
+
+def _as_sets(filters: dict | None) -> dict:
+    """Lists of accepted values as sets, made once per request: a filtered search can name many documents."""
+    return {field: set(value) if isinstance(value, list) else value for field, value in (filters or {}).items()}
 
 
 def _selected(payload: dict, filters: dict) -> bool:
@@ -110,6 +115,7 @@ class BM25Index:
         """The indexed chunks among ``chunk_ids`` that match ``filters``, in the given order."""
         entries = self._load(namespace)
         excluded = drive_access.current(self.store).excluded
+        filters = _as_sets(filters)
         found = (entries[chunk_id] for chunk_id in chunk_ids if chunk_id in entries)
         return [Chunk.model_validate(p) for p in found if _searchable(p, filters, excluded)]
 
@@ -121,6 +127,7 @@ class BM25Index:
             return []
 
         excluded = drive_access.current(self.store).excluded
+        filters = _as_sets(filters)
         filtered_chunks: dict[str, Chunk] = {}
         for chunk_id, payload in entries.items():
             if not _searchable(payload, filters, excluded):

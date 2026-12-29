@@ -197,6 +197,7 @@ class DocumentContent:
     ) -> tuple[list[str], bool]:
         """(the files the caller may open that match the filters, newest first; whether the list was cut).
         Hidden files are left out before anything is counted."""
+        document_id = document_id or None  # "" asks for no file in particular, as without a filter
         latest = self.pipeline.latest_runs()
         pairs = latest.runs if versions == "all" else latest.versions.items()
         excluded = access.current(self.store).excluded
