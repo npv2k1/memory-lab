@@ -139,6 +139,7 @@ export function createInsights(host: InsightsHost) {
   let timer = 0;
   let seq = 0;
   let analyzedAt: string | null | undefined; // undefined until the first answer
+  let pending: AbortController | null = null; // the request under way
 
   const running = () => !(state instanceof Error) && (state?.job?.status === 'queued' || state?.job?.status === 'running');
 
@@ -178,9 +179,11 @@ export function createInsights(host: InsightsHost) {
   async function load() {
     const request = ++seq;
     window.clearTimeout(timer);
+    pending?.abort();
+    pending = new AbortController();
     let next: InsightState | Error;
     try {
-      next = await driveApi.insights(host.fileId, host.version());
+      next = await driveApi.insights(host.fileId, host.version(), pending.signal);
     } catch (err) {
       next = err as Error;
     }
@@ -219,8 +222,7 @@ export function createInsights(host: InsightsHost) {
     }
   });
 
-  draw();
-  load();
+  draw(); // the screen loads it, once the settings are known
   return {
     el,
     /** The file changed: its tags, its processing or its version. */
@@ -228,6 +230,7 @@ export function createInsights(host: InsightsHost) {
     destroy() {
       dead = true;
       window.clearTimeout(timer);
+      pending?.abort();
     },
   };
 }

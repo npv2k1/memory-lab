@@ -25,6 +25,8 @@ export function createTranslation(host: TranslationHost) {
   let dead = false;
   let timer = 0;
   let seq = 0;
+  let drawn = ''; // the markup on the page
+  let pending: AbortController | null = null; // the request under way
 
   const running = () => state?.job?.status === 'queued' || state?.job?.status === 'running';
 
@@ -55,14 +57,22 @@ export function createTranslation(host: TranslationHost) {
   function draw() {
     const content = state?.available && host.isCurrent() ? body(state) : '';
     el.hidden = !content;
-    el.innerHTML = content ? `<h3 class="ml-section-label">Bản dịch</h3>${content}` : '';
+    const markup = content ? `<h3 class="ml-section-label">Bản dịch</h3>${content}` : '';
+    if (markup === drawn) return; // every poll redraws: the focus would be lost each time
+    const held = el.contains(document.activeElement);
+    el.innerHTML = drawn = markup;
+    if (!held) return;
+    el.tabIndex = -1;
+    (el.querySelector<HTMLElement>('button:not(:disabled), a') ?? el).focus({ preventScroll: true });
   }
 
   async function load() {
     const request = ++seq;
     window.clearTimeout(timer);
+    pending?.abort();
+    pending = new AbortController();
     // An older server has no such endpoint: show nothing.
-    const next = await apiFetch<State>(url).catch(() => null);
+    const next = await apiFetch<State>(url, { signal: pending.signal }).catch(() => null);
     if (dead || request !== seq) return;
     state = next;
     draw();
@@ -82,13 +92,13 @@ export function createTranslation(host: TranslationHost) {
     if (!dead) await load();
   });
 
-  load();
   return {
     el,
     reload: load,
     destroy() {
       dead = true;
       window.clearTimeout(timer);
+      pending?.abort();
     },
   };
 }

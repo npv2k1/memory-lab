@@ -118,6 +118,7 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
   let picked: string | undefined; // undefined: the server decides, as without swift-ml
   let offering = false; // the box says whether the file can be searched
   let indexed = false; // it became searchable while this preview was open
+  const gone = new AbortController(); // the preview moved on
 
   const chooser = () =>
     choice
@@ -200,7 +201,7 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
     paint('Đang hỏi dịch vụ chép lời…');
     let found: SpeechOptions | null = null;
     try {
-      found = await driveApi.transcribeOptions(host.file.id);
+      found = await driveApi.transcribeOptions(host.file.id, gone.signal);
     } catch (err) {
       if (stopped) return;
       const older = err instanceof ApiError && (err.status === 404 || err.status === 405);
@@ -237,6 +238,7 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
     stop() {
       stopped = true;
       window.clearTimeout(timer);
+      gone.abort();
     },
   };
 }
@@ -284,6 +286,7 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement, search
   };
   let drawn = ''; // the time buttons on screen
   let failures = 0;
+  const gone = new AbortController();
 
   function draw() {
     const video = found?.video;
@@ -318,7 +321,7 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement, search
     window.clearTimeout(timer);
     let next: VideoState;
     try {
-      next = await driveApi.videoInfo(host.file.id, host.version);
+      next = await driveApi.videoInfo(host.file.id, host.version, gone.signal);
     } catch (err) {
       if (stopped) return;
       // An older server has no such endpoint: show nothing.
@@ -386,6 +389,7 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement, search
     stop() {
       stopped = true;
       window.clearTimeout(timer);
+      gone.abort();
     },
   };
 }

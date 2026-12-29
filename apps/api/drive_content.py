@@ -279,7 +279,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         """Whether a document can be listened to, and in how many pieces (UC18)."""
         _ctx, svc = resolve(request, "viewer")
         doc, _detail = _lookup(svc, identity, version)
-        return speech.describe(speech.reading(svc, job_queue, doc))
+        return speech.describe(speech.reading(svc, job_queue, doc, interactive=True))
 
     @app.get("/drive/files/{identity}/speech/{number}")
     def speech_piece(request: Request, identity: str, number: int, version: str | None = Query(None)):

@@ -14,14 +14,13 @@ import re
 import subprocess
 import sys
 import threading
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.config import Settings
 from memory_lab.core.models import Block, Document, ParsedDocument
 from memory_lab.documents.parsers.apple import AppleParser
-from memory_lab.drive import frame_reader
+from memory_lab.drive import frame_reader, stale
 from memory_lab.providers.swift_ml import SwiftMLError
 from memory_lab.storage.filesystem.mime import file_kind
 from memory_lab.storage.filesystem.store import FileStore
@@ -35,7 +34,6 @@ logger = logging.getLogger(__name__)
 JOB_TYPE = "video"
 # What swift-ml reads. The type comes from the content, so a playlist named .mp4 never reaches the decoder.
 VIDEO_TYPES = {"video/mp4", "video/quicktime"}
-STALE_AFTER = timedelta(hours=1)
 MAX_HIGHLIGHTS = 50
 _BOXES = {b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"}  # how an MP4 or MOV file may start
 FRAME_TIMEOUT_S = 60
@@ -184,10 +182,7 @@ def video_job(
                 return None
             job = queue.store.get_job(record["job_id"], tenant_id=services.tenant_id)
         if job:
-            stale = job["status"] == "running" and (
-                datetime.fromisoformat(job["updated_at"]) <= datetime.now(UTC) - STALE_AFTER
-            )
-            if job["status"] in ("queued", "running") and not stale:
+            if job["status"] in ("queued", "running") and not stale.died(job):
                 return job
             if job["status"] == "completed" and record.get("blocks") and indexed(services, doc.id, doc.version):
                 return job

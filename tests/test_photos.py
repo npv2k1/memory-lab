@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageEnhance
 from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
+from memory_lab.drive import stale
 from memory_lab.cli import rebuild_photos
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.core.config import Settings
@@ -792,7 +793,7 @@ def test_a_purge_while_a_view_is_made_leaves_nothing(app, tmp_path):
 def test_a_job_whose_worker_died_shows_failed_and_can_be_run_again(app, monkeypatch):
     doc = add(app, "a.png", png(1))
     first = app.app.state.job_queue.store.claim_next_queued_job("gone")
-    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(0))
+    monkeypatch.setattr(stale, "limit", lambda: timedelta(0))
     shown = state(app, doc)["job"]
     assert (shown["status"], shown["error"]) == ("failed", insights.STALE_ERROR)
     again = ok(app.post(f"/drive/files/{doc['id']}/photo", headers=app.owner), 202)

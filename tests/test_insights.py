@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
+from memory_lab.drive import stale
 from memory_lab.core.config import Settings
 from memory_lab.core.models import PipelineConfig
 from memory_lab.documents.pipeline.service import DocumentPipeline
@@ -508,7 +509,7 @@ def test_a_stale_analysis_is_only_shown_as_outdated_where_nothing_runs_by_itself
     assert work(app) == [] and read(app, doc)["outdated"]
 
 
-def test_a_stale_analysis_keeps_no_fields_of_the_old_run_when_the_model_fails(tmp_path):
+def test_a_finished_analysis_stays_as_outdated_when_the_model_fails_on_a_new_run(tmp_path):
     fake = FakeLLM(doc_type="hop_dong", fields={"party_a": "Công ty Sao Mai"})
     app = build(tmp_path, fake)
     doc = add(app, "hd.md", CONTRACT)
@@ -516,8 +517,9 @@ def test_a_stale_analysis_keeps_no_fields_of_the_old_run_when_the_model_fails(tm
     fake.down = True
     reprocess(app, doc, chunk_size=600)
     assert [j["status"] for j in work(app)] == ["failed"]
-    record = read(app, doc)["insights"]
-    assert (record["fields"], record["summary"], record["analyzed_at"]) == ({}, None, None) and record["quick"]
+    found = read(app, doc)
+    assert found["outdated"] and found["insights"]["summary"] and found["insights"]["analyzed_at"]
+    assert found["insights"]["fields"]["party_a"]["value"] == "Công ty Sao Mai"
 
 
 def test_processing_during_an_analysis_is_analysed_afterwards(tmp_path):
@@ -578,7 +580,7 @@ def test_a_job_whose_worker_died_is_shown_as_failed_and_can_be_retried(tmp_path,
     queue.store.update_job(queued["id"], status="running", progress=25)
     assert read(app, doc)["job"]["status"] == "running"
     assert ok(analyze(app, doc), 202)["id"] == queued["id"]
-    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(seconds=-1))
+    monkeypatch.setattr(stale, "limit", lambda: timedelta(seconds=-1))
     job = read(app, doc)["job"]
     assert job["status"] == "failed" and "dừng" in job["error"]
     assert ok(analyze(app, doc), 202)["id"] != queued["id"]

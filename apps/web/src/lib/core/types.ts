@@ -266,13 +266,16 @@ export const driveApi = {
   activity: (fileId: string) => apiFetch<Activity[]>(`/drive/files/${id(fileId)}/activity`),
   citations: (fileId: string) => apiFetch<Citation[]>(`/drive/files/${id(fileId)}/citations`),
   extract: (fileId: string) => apiFetch<ExtractResult>(`/drive/files/${id(fileId)}/extract`, { method: 'POST' }),
-  transcribeOptions: (fileId: string) => apiFetch<SpeechOptions>(`/drive/files/${id(fileId)}/transcribe`),
+  transcribeOptions: (fileId: string, signal?: AbortSignal) =>
+    apiFetch<SpeechOptions>(`/drive/files/${id(fileId)}/transcribe`, { signal }),
   // `locale` "" is the TRANSCRIBE_* service; it is left out only when there is nothing to choose.
   transcribe: (fileId: string, locale?: string) =>
     apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe${locale === undefined ? '' : `?locale=${encodeURIComponent(locale)}`}`, { method: 'POST' }),
-  videoInfo: (fileId: string, version: string) => apiFetch<VideoState>(`/drive/files/${id(fileId)}/video${query({ version })}`),
+  videoInfo: (fileId: string, version: string, signal?: AbortSignal) =>
+    apiFetch<VideoState>(`/drive/files/${id(fileId)}/video${query({ version })}`, { signal }),
   analyzeVideo: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/video`, { method: 'POST' }),
-  insights: (fileId: string, version?: string) => apiFetch<InsightState>(`/drive/files/${id(fileId)}/insights${query({ version })}`),
+  insights: (fileId: string, version?: string, signal?: AbortSignal) =>
+    apiFetch<InsightState>(`/drive/files/${id(fileId)}/insights${query({ version })}`, { signal }),
   analyze: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/insights`, { method: 'POST' }),
 
   members: () => apiFetch<Person[]>('/drive/members'),

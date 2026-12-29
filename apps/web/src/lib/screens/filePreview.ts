@@ -144,12 +144,14 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
         canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
       });
     }
-    s.settings.then((settings) => {
-      myRole = settings.my_role;
-      if (!alive(s)) return;
-      s.insights?.reload();
-      s.actions.forEach((part) => part.reload());
-    }, () => {});
+    // The panel's sections load here, once, when the role is known (or could not be read).
+    s.settings
+      .then((settings) => (myRole = settings.my_role), () => {})
+      .then(() => {
+        if (!alive(s)) return;
+        s.insights?.reload();
+        s.actions.forEach((part) => part.reload());
+      });
     s.viewer = mountViewer(
       {
         file,

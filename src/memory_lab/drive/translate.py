@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import AccessPolicy, Document, utc_now_iso
 from memory_lab.documents.parsers.text import markdown_blocks
+from memory_lab.drive import stale
 from memory_lab.drive.insights import completed_run
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import clean_filename
@@ -32,7 +32,6 @@ JOB_TYPE = "translate"
 TRANSLATION_TAG = "bản dịch"  # a label for people; the record says what is a translation
 TARGET = "vi"
 HEADER_START = "Bản dịch máy (Apple Translation) của tệp "  # the first line of a translation
-STALE_AFTER = timedelta(hours=1)
 MAX_CHARS = 200_000  # of one document
 MAX_UNIT_CHARS = 1500  # longer paragraphs are sent sentence by sentence
 # Detected language -> (code of the translation service, Vietnamese name). Its list of 29.12.2026.
@@ -293,7 +292,7 @@ def _still_good(job: dict[str, Any], services: TenantServices, source: Document)
     if job["status"] == "queued":
         return True
     if job["status"] == "running":
-        return datetime.fromisoformat(job["updated_at"]) > datetime.now(UTC) - STALE_AFTER
+        return not stale.died(job)
     record = _record(services.store, source.id)
     made = record["versions"].get(source.version)
     versions = services.drive.versions(output_id(source.id))

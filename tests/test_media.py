@@ -551,6 +551,7 @@ def test_the_kept_voice_is_asked_again_when_stale_and_still_used_while_the_mac_i
     assert speech_info(app, doc)["voice"] == first["voice"] and len(asked) == 1  # not at once again
     app.pipeline.swift_ml._transport = real
     monkeypatch.setattr(speech, "RETRY_AFTER", timedelta(0))
+    swift_ml._down_until.clear()  # the 45 s without interactive tries are over
     app.fake.language = "vi"
     assert speech_info(app, doc)["voice"]["name"] == "Linh"
 

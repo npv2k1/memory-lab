@@ -14,6 +14,8 @@ from PIL import Image, ImageChops, ImageDraw
 from test_media import MP4, WAV, FakeMedia
 from test_photos import ADMIN, NOBODY, CONFIG, FakePhotos, add, build, encoded, ok, share, work
 
+from memory_lab.drive import stale
+from memory_lab.providers import swift_ml
 from memory_lab.drive import faces, insights, video
 from memory_lab.observability import action_log
 
@@ -586,7 +588,7 @@ def test_clustering_is_a_long_call_with_the_media_timeout_and_slot(app, monkeypa
     monkeypatch.setattr("memory_lab.providers.swift_ml.httpx.Client", client)
     run(app)
     [timeout] = asked
-    assert timeout.read == 321 and timeout.connect == app.pipeline.swift_ml.timeout
+    assert timeout.read == 321 and timeout.connect == swift_ml.CONNECT_TIMEOUT_S
     assert free == [slot._initial_value - 1] and slot._value == slot._initial_value
 
 
@@ -731,7 +733,7 @@ def test_a_dead_worker_can_be_followed_by_a_new_run(app, monkeypatch):
     dead = run(app, worked=False)
     queue = app.app.state.job_queue
     queue.store.update_job(dead["id"], status="running", progress=25)
-    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(0))
+    monkeypatch.setattr(stale, "limit", lambda: timedelta(0))
     state = shown(app)["job"]
     assert state["status"] == "failed" and state["error"] == insights.STALE_ERROR
     assert run(app, worked=False)["id"] != dead["id"]

@@ -154,7 +154,8 @@ def _voice_key(doc: Document) -> str:
 
 
 def _spoken_by(
-    services: TenantServices, doc: Document, client: SwiftMLClient, sample: str, known: str | None
+    services: TenantServices, doc: Document, client: SwiftMLClient, sample: str, known: str | None,
+    interactive: bool,
 ) -> tuple[str, dict] | None:
     """(language, voice). Without a ``known`` language the start of ``sample`` is sent to swift-ml to detect
     it, so the answer is kept."""
@@ -181,8 +182,8 @@ def _spoken_by(
         if fresh or (failed and now - datetime.fromisoformat(failed) < RETRY_AFTER):
             return old
     try:
-        language = known or client.detect_language(start)
-        voice = pick_voice(client.voices(language), language) if language else None
+        language = known or client.detect_language(start, interactive=interactive)
+        voice = pick_voice(client.voices(language, interactive=interactive), language) if language else None
     except SwiftMLError:
         if not kept:
             raise
@@ -195,8 +196,11 @@ def _spoken_by(
     return language, voice
 
 
-def reading(services: TenantServices, queue: JobQueue, doc: Document) -> tuple[str, dict, list[str]] | None:
-    """(language, voice, pieces) of a document that can be listened to."""
+def reading(
+    services: TenantServices, queue: JobQueue, doc: Document, *, interactive: bool = False
+) -> tuple[str, dict, list[str]] | None:
+    """(language, voice, pieces) of a document that can be listened to. ``interactive``: asked for by a page
+    that loads, not by someone who wants to listen now."""
     client: SwiftMLClient | None = services.pipeline.swift_ml
     if client is None or not client.configured:
         return None
@@ -204,7 +208,9 @@ def reading(services: TenantServices, queue: JobQueue, doc: Document) -> tuple[s
     if not (text := speakable(blocks)):
         return None
     sample = speakable(language_sample(services.store, doc.id, blocks)) or text
-    spoken_by = _spoken_by(services, doc, client, sample, transcript_language(services, queue, doc))
+    spoken_by = _spoken_by(
+        services, doc, client, sample, transcript_language(services, queue, doc), interactive
+    )
     if not spoken_by:
         return None
     return *spoken_by, split_speech(text)

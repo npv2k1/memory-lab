@@ -938,8 +938,6 @@ class DocumentPipeline:
 
         for doc in documents:  # before the metadata, so a repeated purge still finds them
             self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
-            # The local note that it was recorded; the transaction stays in the book.
-            self.store.path(expense_key(doc.id, doc.version)).unlink(missing_ok=True)
         # Translations first: stopped half way, the source is still there to be purged again.
         copies = {output_id(identity) for identity in doomed}
         documents.sort(key=lambda doc: doc.id not in copies)
@@ -947,6 +945,10 @@ class DocumentPipeline:
         video.forget(self.store, documents)
         speech.forget(self.store, documents)
         self.store.delete_versions(documents)
+        # The local note that it was recorded (the transaction stays in the book): only once the files are
+        # really gone, so that one restored after a failed purge is not recorded a second time.
+        for doc in documents:
+            self.store.path(expense_key(doc.id, doc.version)).unlink(missing_ok=True)
         for identity in whole:  # its notes on the translation, purged above
             self.store.path(translation_key(identity)).unlink(missing_ok=True)
         for identity in doomed:  # empty parent folders

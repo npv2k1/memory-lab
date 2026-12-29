@@ -26,6 +26,7 @@ export function createSpeech(host: SpeechHost) {
   let timers: number[] = [];
   let dead = false;
   let seq = 0;
+  let pending: AbortController | null = null; // the request under way
 
   const say = (text: string, alert = false) => {
     status.classList.toggle('fp-danger', alert);
@@ -111,19 +112,22 @@ export function createSpeech(host: SpeechHost) {
     const request = ++seq;
     if (audio) return; // a refresh of the file does not cut off what is being read
     // Without swift-ml, a voice or an index there is nothing to show; neither on an older server.
-    const next = await apiFetch<Info>(`${base}?version=${encodeURIComponent(host.version())}`).catch(() => null);
+    pending?.abort();
+    pending = new AbortController();
+    const url = `${base}?version=${encodeURIComponent(host.version())}`;
+    const next = await apiFetch<Info>(url, { signal: pending.signal }).catch(() => null);
     if (dead || request !== seq || audio) return;
     info = next;
     el.hidden = !info?.available;
     if (info?.available) say(`Giọng ${info.voice?.name ?? info.language ?? ''}`);
   }
 
-  void load();
   return {
     el,
     reload: load,
     destroy() {
       dead = true;
+      pending?.abort();
       halt();
     },
   };

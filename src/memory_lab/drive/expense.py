@@ -128,9 +128,12 @@ def _seller(name: str) -> str:
     return " ".join(name.split()).casefold()
 
 
-def similar(store: FileStore, identity: str, amount: int, day: date, seller: str) -> list[dict[str, str]]:
+def similar(
+    store: FileStore, identity: str, version: str, amount: int, day: date, seller: str
+) -> list[dict[str, str]]:
     """Other files whose transaction, written or maybe written, looks like this one: the same amount and
-    date, and the same seller or none. Only files the caller may see: nothing tells of the others."""
+    date, and the same seller or none, or the very same content. Only files the caller may see: nothing
+    tells of the others."""
     caller = access.current(store)
     found: dict[str, dict[str, str]] = {}
     for path in sorted(store.path("drive/expenses").glob("*.json")):
@@ -138,10 +141,13 @@ def similar(store: FileStore, identity: str, amount: int, day: date, seller: str
         other = record["document_id"]
         if other == identity or record["state"] not in _MAYBE_WRITTEN:
             continue
-        if (record["amount"], record["date"]) != (amount, day.isoformat()):
-            continue
-        sellers = {_seller(record["seller"]), _seller(seller)}
-        if (len(sellers) > 1 and "" not in sellers) or not caller.can_view(other):
+        if record["version"] != version:  # another content: it takes the values to tell
+            if (record["amount"], record["date"]) != (amount, day.isoformat()):
+                continue
+            sellers = {_seller(record["seller"]), _seller(seller)}
+            if len(sellers) > 1 and "" not in sellers:
+                continue
+        if not caller.can_view(other):
             continue
         if versions := store.versions(other):
             name = access.current_of(versions).filename
@@ -277,7 +283,7 @@ def submit(
         }
         # Across files, so that two of the same invoice cannot both miss the other's record.
         with store.lock("expense_book"):
-            found = similar(store, doc.id, amount, day, values["seller"])
+            found = similar(store, doc.id, doc.version, amount, day, values["seller"])
             if found and not values["acknowledge_similar"]:
                 return None, found
             record = _sending(store, {

@@ -10,7 +10,6 @@ As in providers/og.py, the key only goes into the Authorization header and is ne
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
 from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +18,7 @@ import httpx
 
 from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy, Document
+from memory_lab.drive import stale
 from memory_lab.drive.models import Conflict
 from memory_lab.observability import action_log
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 JOB_TYPE = "transcribe"
 TRANSCRIPT_TAG = "chép lời"
 TRANSCRIPT_TITLE = "Bản chép lời - "  # what the app heads a transcript with
-STALE_AFTER = timedelta(hours=1)  # far above the request timeout: the worker of such a job has died
 NOT_CONFIGURED = "Chưa cấu hình chép lời: đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL"
 PARAGRAPH_GAP_MS = 2000  # a pause this long starts a new paragraph
 PARAGRAPH_CHARS = 300
@@ -168,12 +167,12 @@ def _vietnamese(locale: str) -> bool:
     return locale.split("-")[0].lower() == "vi"
 
 
-def apple_locales(client: SwiftMLClient | None) -> list[str]:
+def apple_locales(client: SwiftMLClient | None, *, interactive: bool = False) -> list[str]:
     """The languages swift-ml is offered for: those it says are installed, without Vietnamese."""
     if client is None or not client.configured:
         return []
     return [
-        item["identifier"] for item in client.speech_locales()
+        item["identifier"] for item in client.speech_locales(interactive=interactive)
         if isinstance(item, dict) and item.get("status") == "installed"
         and isinstance(item.get("identifier"), str) and not _vietnamese(item["identifier"])
     ]
@@ -185,9 +184,9 @@ def speech_options(settings: Settings, client: SwiftMLClient | None) -> dict[str
     options = [{"locale": "", "service": "transcribe"}] if other else []
     note = None
     try:
-        options += [{"locale": locale, "service": "swift_ml"} for locale in apple_locales(client)]
+        options += [{"locale": locale, "service": "swift_ml"} for locale in apple_locales(client, interactive=True)]
     except SwiftMLError as exc:
-        note = str(exc)
+        note = "Không liên lạc được với máy Mac chạy swift-ml" if exc.unreachable else str(exc)
     offered = [o["locale"] for o in options]
     preset = settings.swift_ml_speech_locale.strip()
     if preset and not _vietnamese(preset) and client is not None and client.configured:
@@ -265,7 +264,7 @@ def _still_good(job: dict[str, Any], services: TenantServices, source: Document)
     if job["status"] == "queued":
         return True
     if job["status"] == "running":
-        return datetime.fromisoformat(job["updated_at"]) > datetime.now(UTC) - STALE_AFTER
+        return not stale.died(job)
     return job["status"] == "completed" and bool(services.drive.versions(transcript_id(source)))
 
 

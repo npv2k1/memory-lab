@@ -11,13 +11,13 @@ import json
 import math
 import re
 from collections import deque
-from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document, utc_now_iso
 from memory_lab.documents.enrichment.extractor import fold_ascii
+from memory_lab.drive import stale
 from memory_lab.drive.generated import language_sample, transcript_language
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.quick import (
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 
 JOB_TYPE = "analyze"
 SCHEMA = 1  # of the record
-STALE_AFTER = timedelta(hours=1)  # far above what the capped calls can take: the worker has died
 STALE_ERROR = "Tiến trình phân tích đã dừng giữa chừng: hãy thử lại"
 AUTOMATIC_KINDS = ("document", "sheet", "image")  # not code, recordings or archives
 
@@ -169,9 +168,7 @@ def _save(store: FileStore, identity: str, version: str, changes: dict[str, Any]
 
 
 def _under_way(job: dict[str, Any]) -> bool:
-    if job["status"] == "running":
-        return datetime.fromisoformat(job["updated_at"]) > datetime.now(UTC) - STALE_AFTER
-    return job["status"] == "queued"
+    return job["status"] == "queued" or (job["status"] == "running" and not stale.died(job))
 
 
 def shown_state(job: dict[str, Any]) -> dict[str, Any]:
@@ -215,10 +212,11 @@ def insight_job(
         store.document(doc.id, doc.version)
         record = read_record(store, doc.id, doc.version) or _new_record(doc.id, doc.version)
         if (job := last_job(services, queue, record)) and _under_way(job):
-            return job
+            return queue.promote(job) if again and job["payload"].get("auto") else job
         if record["analyzed_at"] and not again and not outdated(services, doc, record):
             return None
-        job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
+        payload = {"document_id": doc.id, "version": doc.version, **({} if again else {"auto": True})}
+        job = queue.enqueue(services.tenant_id, JOB_TYPE, payload)
         store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})
         return job
 
@@ -231,7 +229,8 @@ def completed_run(services: TenantServices, doc: Document) -> str:
 
 
 def analyze(services: TenantServices, queue: JobQueue, identity: str, version: str) -> None:
-    """Quick data first, so that it stays when the model fails; a later job completes the record."""
+    """Quick data first, so that it stays when the model fails; a later job completes the record. A finished
+    analysis of an older run stays, shown as outdated, until the new one is complete."""
     client = services.pipeline.swift_ml
     if client is None or not client.configured:
         raise SwiftMLError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
@@ -246,13 +245,15 @@ def analyze(services: TenantServices, queue: JobQueue, identity: str, version: s
     previous = read_record(services.store, identity, version)
     if previous and previous.get("run_id") != run_id:  # nothing of an older reading stays
         changes = {**_new_record(identity, version), "job_id": previous["job_id"], **changes}
-    _save(services.store, identity, version, changes)
+    keep = bool(previous and previous.get("analyzed_at") and previous.get("run_id") != run_id)
+    if not keep:
+        _save(services.store, identity, version, changes)
     result = read_document(
         client, blocks,
         sample=language_sample(services.store, identity, blocks),
         language=transcript_language(services, queue, doc),
     )
-    _save(services.store, identity, version, {**result, "analyzed_at": utc_now_iso()})
+    _save(services.store, identity, version, {**(changes if keep else {}), **result, "analyzed_at": utc_now_iso()})
 
 
 # --- What the model reads ---

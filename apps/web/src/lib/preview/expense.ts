@@ -106,7 +106,7 @@ async function draftDialog(url: string, draft: Draft): Promise<void> {
     const files = similar.map(
       (s) => `<li>${esc(s.filename)}${s.state === 'recorded' ? '' : ' (chưa rõ đã ghi hay chưa)'}</li>`,
     );
-    likeness.innerHTML = `<div class="fp-review ds-text-callout" role="alert"><span class="ds-text-callout-em">Có vẻ hóa đơn này đã được ghi từ tệp khác (cùng số tiền, ngày và người bán)</span>
+    likeness.innerHTML = `<div class="fp-review ds-text-callout" role="alert"><span class="ds-text-callout-em">Có vẻ hóa đơn này đã được ghi từ tệp khác (cùng số tiền, ngày và người bán, hoặc cùng nội dung tệp)</span>
         <ul>${files.join('')}</ul></div>
       <label class="ds-check ds-text-body"><input type="checkbox" class="ds-checkbox" name="similar" /> Vẫn ghi thêm giao dịch này</label>`;
     field('similar')!.focus();
@@ -179,6 +179,7 @@ export function createExpense(host: ExpenseHost) {
   let dead = false;
   let timer = 0;
   let seq = 0;
+  let pending: AbortController | null = null; // the request under way
 
   const button = (action: string, label: string) =>
     `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-expense="${action}" ${busy ? 'disabled' : ''}>${label}</button>`;
@@ -227,7 +228,9 @@ export function createExpense(host: ExpenseHost) {
     let next: State | null = state;
     let problem = '';
     try {
-      next = await apiFetch<State>(url);
+      pending?.abort();
+      pending = new AbortController();
+      next = await apiFetch<State>(url, { signal: pending.signal });
     } catch (err) {
       // 404: an older server, or the file is no longer there for the caller.
       if ((err as ApiError).status === 404) next = null;
@@ -276,12 +279,12 @@ export function createExpense(host: ExpenseHost) {
     if (!dead) focus();
   });
 
-  load();
   return {
     el,
     reload: load,
     destroy() {
       dead = true;
+      pending?.abort();
       window.clearTimeout(timer);
     },
   };

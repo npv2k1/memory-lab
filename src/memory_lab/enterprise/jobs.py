@@ -25,7 +25,9 @@ from memory_lab.storage.filesystem.mime import is_indexable
 
 logger = logging.getLogger(__name__)
 REDIS_QUEUE_KEY = "mlab:jobs:queue"
-REDIS_BACKGROUND_KEY = "mlab:jobs:background"  # photo and video jobs: read when the other list is empty
+# Read in this order: each list only when those before it are empty.
+REDIS_ANALYSIS_KEY = "mlab:jobs:analysis"  # analyses queued by themselves: nobody waits for them
+REDIS_BACKGROUND_KEY = "mlab:jobs:background"  # photo and video jobs
 SCHEDULE_INTERVAL_S = 600  # how often a worker looks for periodic work that is due
 
 
@@ -59,8 +61,21 @@ class JobQueue:
 
     def enqueue(self, tenant_id: str, job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         job = self.store.create_job(tenant_id, job_type, payload)
-        self.wake(job["id"], background=job_type in (PHOTO_JOB, VIDEO_JOB))
+        if job_type in (PHOTO_JOB, VIDEO_JOB):
+            self.wake(job["id"], key=REDIS_BACKGROUND_KEY)
+        elif job_type == ANALYZE_JOB and payload.get("auto"):
+            self.wake(job["id"], key=REDIS_ANALYSIS_KEY)
+        else:
+            self.wake(job["id"])
         return job
+
+    def promote(self, job: dict[str, Any]) -> dict[str, Any]:
+        """A job queued by itself that someone now waits for goes in front with the others."""
+        payload = {name: value for name, value in job["payload"].items() if name != "auto"}
+        if not self.store.update_queued_payload(job["id"], payload):
+            return job  # already running
+        self.wake(job["id"])
+        return {**job, "payload": payload}
 
     def watch(self, registry: TenantContextRegistry) -> None:
         """Queue the insight job (SWIFT_ML_INSIGHTS) and the photo job of a file once it is indexed."""
@@ -103,11 +118,11 @@ class JobQueue:
         except Exception:
             logger.warning("video_not_queued", extra={"document_id": doc.id}, exc_info=True)
 
-    def wake(self, job_id: str, *, background: bool = False) -> None:
+    def wake(self, job_id: str, *, key: str = REDIS_QUEUE_KEY) -> None:
         """Tell workers waiting on Redis; without it they find the job on their next poll."""
         if self._redis is not None:
             try:
-                self._redis.lpush(REDIS_BACKGROUND_KEY if background else REDIS_QUEUE_KEY, job_id)
+                self._redis.lpush(key, job_id)
             except Exception:
                 logger.warning("redis_job_push_failed", extra={"job_id": job_id})
 
@@ -238,12 +253,14 @@ class JobQueue:
         wid = worker_id or socket.gethostname()
         if self._redis is not None:
             try:
-                popped = self._redis.brpop([REDIS_QUEUE_KEY, REDIS_BACKGROUND_KEY], timeout=block_seconds)
+                popped = self._redis.brpop(
+                    [REDIS_QUEUE_KEY, REDIS_ANALYSIS_KEY, REDIS_BACKGROUND_KEY], timeout=block_seconds
+                )
                 if popped:
                     raw_id = popped[1]
                     job_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-                    job = self.store.get_job(job_id)
-                    if job and job["status"] == "queued":
+                    # Claimed before it runs: a promoted job is named in two lists.
+                    if job := self.store.claim_job(job_id, wid):
                         return self.execute_job(job, registry, worker_id=wid)
             except Exception:
                 pass
