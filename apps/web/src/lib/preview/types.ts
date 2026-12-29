@@ -41,7 +41,8 @@ export type VersionRef = { version: string; number: number };
 /** Each viewer drops its own late results after destroy(). */
 export type Viewer = {
   setChunks?: (chunks: Chunk[]) => void;
-  select?: (chunk: Chunk | null) => void; // highlight and scroll to it
+  /** Highlight and scroll to it. `asked`: the user chose it just now, so show it even if it was shown before. */
+  select?: (chunk: Chunk | null, asked?: boolean) => void;
   zoom?: (step: 1 | -1 | 0) => void; // 0 = back to fit
   compare?: (from: VersionRef, to: VersionRef) => void; // text files only
   destroy?: () => void;

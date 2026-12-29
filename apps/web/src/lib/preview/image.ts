@@ -77,7 +77,7 @@ export function imageViewer(host: Host): Viewer {
       return el;
     });
     overlay.replaceChildren(...frames);
-    const missing = chunk?.boxes && !frames.length;
+    const missing = !!chunk?.boxes?.length && !frames.length; // `[]`: nothing was ever placed
     told.className = missing ? 'fp-pdf__note' : 'ds-sr-only';
     const words = missing
       ? `Không khoanh được đoạn ${chunk!.index + 1} trên ảnh.`
@@ -142,7 +142,8 @@ export function imageViewer(host: Host): Viewer {
   source.url.then((url) => !dead && (image.src = url), failed);
 
   return {
-    select(next) {
+    select(next, asked) {
+      if (asked) revealed = null;
       chunk = next;
       mark();
     },

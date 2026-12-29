@@ -248,13 +248,13 @@ async function loadDetail(s: Session) {
   select(s, s.doan);
 }
 
-function select(s: Session, doan: number | null) {
+function select(s: Session, doan: number | null, asked = false) {
   s.doan = doan;
   s.panel?.select(doan);
   if (!s.detail || s.detail instanceof Error) return; // applied when the chunks arrive
   const chunk = doan === null ? null : s.detail.chunks.find((c) => c.index === doan);
   if (chunk === undefined) return toast(`Tệp này không có đoạn ${doan! + 1}`);
-  s.viewer?.select?.(chunk);
+  s.viewer?.select?.(chunk, asked);
 }
 
 function panelActions(s: Session) {
@@ -379,7 +379,7 @@ export function show(route: Route) {
   if (session?.file && session.viewer && session.id === id && session.wanted === wanted) {
     // Repainting an open list would drop the focus from the row just clicked.
     if (doan !== null && session.panel && session.panel.tab !== 'chunks') session.panel.open('chunks');
-    return select(session, doan);
+    return select(session, doan, true); // a click or a link, not a refresh of the file
   }
   load(id, wanted, doan);
 }
