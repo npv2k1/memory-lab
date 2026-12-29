@@ -142,3 +142,8 @@ a.ds-chip:hover { text-decoration: none; }
 .fp-lines { width: 100%; border-collapse: collapse; text-align: start; }
 .fp-lines th, .fp-lines td { padding: 3px 8px 3px 0; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
 .fp-summary { margin: 0; white-space: pre-line; overflow-wrap: anywhere; }
+
+/* Expense draft and translation, below the analysis */
+.fp-extras { display: flex; flex-direction: column; gap: 14px; }
+.fp-expense[hidden], .fp-translation[hidden] { display: none; }
+.fp-expense > .ds-btn, .fp-translation > .ds-btn { align-self: flex-start; }

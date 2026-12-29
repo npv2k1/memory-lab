@@ -137,9 +137,9 @@ def doubts(insight: dict[str, Any]) -> list[str]:
     record without a sure đồng total is written unconfirmed, whatever reasons it lists."""
     found = list(insight["needs_review"])
     total = insight["fields"].get("total") or {}
-    if insight.get("currency") != "VND":
+    if insight.get("currency") != "VND":  # its total is then left empty, which needs no second reason
         found.append("foreign_currency")
-    if not (isinstance(total.get("value"), int) and total["value"] > 0):
+    elif not (isinstance(total.get("value"), int) and total["value"] > 0):
         found.append("missing_total")
     return list(dict.fromkeys(found))
 

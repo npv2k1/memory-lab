@@ -81,7 +81,7 @@ export type Listing = {
   files: DriveFile[];
   usage: { bytes: number; limit_bytes: number | null; trash_bytes: number; backend: 'local' | 's3' };
 };
-export type ListingRange = { date_from?: string; date_to?: string; amount_min?: number; amount_max?: number };
+export type ListingRange = { date_from?: string; date_to?: string; amount_min?: number; amount_max?: number; language?: string };
 export type ListingQuery = { bank_id?: string; folder_id?: string; recursive?: boolean; q?: string; kind?: Kind } & ListingRange;
 
 export type Summary = {
@@ -171,6 +171,7 @@ export type Insights = {
   summary_unverified: boolean;
   suggested_tags: string[];
   analyzed_at: string | null;
+  language?: string | null; // detected by the analysis
 };
 export type InsightState = { available: boolean; insights: Insights | null; job: Job | null; outdated: boolean };
 

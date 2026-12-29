@@ -264,3 +264,49 @@ Trường theo loại:
 - Chỉ dùng `on_device`. Chữ của tài liệu nằm giữa hai dấu phân cách và được dặn là dữ liệu.
 - Hạn chế đã biết: chữ cố ý gài trong tài liệu vẫn có thể làm sai chính bản ghi của tài liệu đó (loại, trường, tóm tắt, nhãn gợi ý). Nó không kích hoạt hành động nào: câu trả lời chỉ được ghi vào bản ghi, nhãn chỉ thêm khi người dùng bấm.
 - LLM lỗi: dữ liệu nhanh vẫn được giữ, job thất bại kèm lý do, bấm “Thử lại” để làm tiếp.
+
+## Ghi hóa đơn vào ezBookkeeping
+
+Từ bản phân tích của một hóa đơn hoặc biên lai, người dùng soạn một giao dịch chi và tự bấm ghi. Không có gì được gửi trước lần bấm đó; mở bản nháp chỉ đọc danh sách tài khoản và danh mục.
+
+### Cấu hình
+
+Chỉ qua biến môi trường: `EZBOOKKEEPING_BASE_URL`, `EZBOOKKEEPING_TOKEN` (API token của ezBookkeeping), `EZBOOKKEEPING_ACCOUNT_ID`, `EZBOOKKEEPING_CATEGORY_ID` (hai giá trị chọn sẵn trong bản nháp). Thiếu URL hoặc token thì tính năng tắt và web không hiện nút. Địa chỉ `http://` được chấp nhận (mạng nhà): khi đó token đi trong mạng không mã hoá. Token không xuất hiện trong log, lỗi, câu trả lời API hay web. Không dùng proxy của môi trường và không đi theo chuyển hướng.
+
+### Quyền
+
+Cả bản cài đặt chỉ có một sổ, nên chỉ tenant mặc định được dùng, với vai trò editor trở lên và quyền sửa đúng tệp đó.
+
+### API
+
+| Lời gọi | Kết quả |
+|---|---|
+| `GET /drive/files/{id}/expense` | `{available, version, record}`; không gọi tới sổ |
+| `GET /drive/files/{id}/expense/draft` | giá trị điền sẵn, giá trị trong tài liệu, lý do phải xem lại, tài khoản, danh mục chi, giao dịch của phiên bản khác |
+| `POST /drive/files/{id}/expense` | body `{version, amount, date, seller, note, account_id, category_id, confirmed_amount?, acknowledge_previous?}` |
+| `POST /drive/files/{id}/expense/resolve` | body `{version, attempt, action: "recorded" \| "resend"}` cho bản ghi chưa rõ |
+
+### Quy tắc
+
+- Máy chủ kiểm lại mọi giá trị. Số tiền là số nguyên đồng (gửi đi theo đơn vị phần trăm của ezBookkeeping), chỉ tài khoản VND. Ngày ghi lúc 12:00 giờ Việt Nam (UTC+7). Người bán và ghi chú vào ô ghi chú, tối đa 255 ký tự.
+- `confirmed_amount` phải bằng `amount` khi bản ghi có `needs_review`, không có tổng tiền, hoặc loại tiền không phải VND. Ngoại tệ không được quy đổi và không điền sẵn.
+- Mỗi phiên bản tệp nhiều nhất một giao dịch. Bản ghi `drive/expenses/{id}-{version}.json` được viết trước khi gọi và hoàn tất sau đó; bấm hai lần, hai tab, hai tiến trình hay khởi động lại không gửi lần hai.
+- Gửi rồi mà không biết kết quả (quá giờ, đứt kết nối, tiến trình chết, lỗi 5xx): trạng thái “Chưa rõ đã ghi hay chưa”, không tự gửi lại. Người dùng mở sổ kiểm tra rồi chọn “Đã ghi” hoặc “Gửi lại”. Mỗi phiên bản gửi cùng một `clientSessionId`, nhưng ezBookkeeping chỉ nhớ nó trong bộ nhớ, mặc định 5 phút, nên “Gửi lại” sau đó có thể ghi trùng.
+- Phiên bản mới của tệp đã ghi: phải xác nhận vẫn muốn ghi thêm. Cùng một hóa đơn tải lên thành hai tệp khác nhau thì không được phát hiện.
+- Xoá hẳn tệp hoặc phiên bản chỉ xoá bản ghi cục bộ, **không bao giờ xoá hay sửa giao dịch trong sổ**.
+
+## Ngôn ngữ và bản dịch tiếng Việt
+
+Bước phân tích ghi `language` (mã BCP-47, `null` khi quá ít chữ) vào bản ghi; `GET /drive?...&language=en` lọc theo nó trong các tệp người gọi được thấy. Bản phân tích làm trước đó chưa có ngôn ngữ cho tới khi phân tích lại.
+
+| Lời gọi | Vai trò | Kết quả |
+|---|---|---|
+| `GET /drive/files/{id}/translation` | viewer | `{available, language, translatable, job, translation: {file_id, outdated} \| null, source: {file_id, outdated} \| null}` |
+| `POST /drive/files/{id}/translation` | editor | 202 job; phải sửa được tệp. Chưa cấu hình hoặc chưa xử lý: 409; tệp là bản dịch, tiếng Việt hay ngôn ngữ không hỗ trợ: 422 |
+
+- Job `translate` dịch theo đoạn, giữ thứ tự, tiêu đề, danh sách, bảng; khối mã giữ nguyên. Tạo `<tên>.vi.md` cạnh tệp gốc, đầu tệp ghi đây là bản dịch máy của tệp và phiên bản nào. Lỗi giữa chừng thì không tạo tệp; bấm “Thử lại”.
+- Mỗi tệp gốc một tệp dịch: dịch lại cùng phiên bản không tạo thêm; phiên bản mới của tệp gốc làm bản dịch thành cũ, dịch lại ra phiên bản mới của tệp dịch.
+- Bản dịch theo quyền, chia sẻ và thư mục của tệp gốc. Như bản chép lời, đưa tệp gốc vào thùng rác hoặc xoá hẳn **không** đưa bản dịch đi theo.
+- Bản dịch không tự được phân tích hay dịch tiếp. Tài liệu dài hơn 200.000 ký tự chưa dịch được.
+- Mã, số, URL, e-mail và mã trong dòng được che bằng ký hiệu giữ chỗ trước khi dịch. Số viết bằng chữ, số dưới bốn chữ số đứng một mình và tên riêng vẫn do bộ dịch quyết định. Luôn đối chiếu bản gốc.
+- Chỉ dịch được cặp ngôn ngữ đã cài trên máy Mac; máy chủ không bao giờ yêu cầu tự tải (`autoDownload`). Thiếu cặp thì job báo cách cài (System Settings → General → Language & Region → Translation Languages). Ngày 29/12/2026 chỉ có Anh → Việt được cài.

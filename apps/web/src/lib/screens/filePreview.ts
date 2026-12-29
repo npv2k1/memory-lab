@@ -6,7 +6,9 @@ import { driveApi, type DriveFileDetail, type DriveSettings, type FileVersion } 
 import * as actions from '../preview/actions';
 import { download } from '../preview/fallback';
 import { mountViewer } from '../preview';
+import { createExpense } from '../preview/expense';
 import { createInsights } from '../preview/insights';
+import { createTranslation } from '../preview/translation';
 import { createPanel, type Tab } from '../preview/panel';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
@@ -30,6 +32,8 @@ type Session = {
   viewer: Viewer | null;
   panel: ReturnType<typeof createPanel> | null;
   insights: ReturnType<typeof createInsights> | null;
+  actions: { el: HTMLElement; reload: () => unknown; destroy: () => void }[]; // expense draft, translation
+  extras: HTMLElement; // the analysis and those, as the panel places them
   settings: Promise<DriveSettings>;
   meta: string[]; // the viewer's words under the file name
   siblings: { prev?: string; next?: string };
@@ -52,6 +56,7 @@ function dispose() {
   session.viewer?.destroy?.();
   session.panel?.destroy();
   session.insights?.destroy();
+  for (const part of session.actions) part.destroy();
   session = null;
 }
 
@@ -76,6 +81,7 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
   dispose();
   const s: Session = (session = {
     id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null,
+    actions: [], extras: document.createElement('div'),
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
   s.settings.catch(() => {}); // reported where it is used
@@ -118,10 +124,18 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
         tagging = added;
         return added;
       },
+      analyzed: () => s.actions.forEach((part) => part.reload()),
     });
+    const isCurrent = () => s.version === s.file!.version;
+    const canEdit = () => s.file!.my_access === 'edit' && myRole !== 'viewer';
+    s.actions = [createExpense({ fileId: id, isCurrent }), createTranslation({ fileId: id, isCurrent, canEdit })];
+    s.extras.className = 'fp-extras';
+    s.extras.append(s.insights.el, ...s.actions.map((part) => part.el));
     s.settings.then((settings) => {
       myRole = settings.my_role;
-      if (alive(s)) s.insights?.reload();
+      if (!alive(s)) return;
+      s.insights?.reload();
+      s.actions.forEach((part) => part.reload());
     }, () => {});
     s.viewer = mountViewer(
       {
@@ -259,7 +273,7 @@ function drawPanel(s: Session) {
     comparable: s.comparable,
     detail: s.file!.search.state === 'storage_only' ? { chunks: [], top_entities: [] } : s.detail,
     selected: s.doan,
-    insights: s.insights!.el,
+    insights: s.extras,
     images: s.images,
   });
 }
@@ -325,6 +339,7 @@ async function refresh(s: Session) {
     drawHeader(s);
     drawPanel(s);
     s.insights?.reload(); // processing queues an analysis, and tags decide what is still suggested
+    s.actions.forEach((part) => part.reload());
     watchProcessing(s);
     await loadDetail(s);
   } catch (err) {

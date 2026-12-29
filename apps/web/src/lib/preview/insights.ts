@@ -30,7 +30,7 @@ const FIELDS: Record<string, string> = {
   discount: 'Giảm giá',
 };
 const MONEY = new Set(['total', 'tax', 'discount', 'amount']);
-const REASONS: Record<string, string> = {
+export const REASONS: Record<string, string> = {
   total_mismatch: 'Tổng các dòng không khớp tổng tiền',
   missing_lines: 'Không đọc được dòng hàng nào',
   foreign_currency: 'Số tiền là ngoại tệ, không quy đổi ra đồng',
@@ -40,6 +40,12 @@ const REASONS: Record<string, string> = {
   empty_cell: 'Bảng có ô trống, có thể máy đọc sót chữ số',
   value_not_in_source: 'Có giá trị không thấy trong tài liệu',
   partial: 'Chỉ đọc được một phần tài liệu',
+};
+export const LANGUAGES: Record<string, string> = {
+  vi: 'Tiếng Việt', en: 'Tiếng Anh', ar: 'Tiếng Ả Rập', de: 'Tiếng Đức', es: 'Tiếng Tây Ban Nha', fr: 'Tiếng Pháp',
+  hi: 'Tiếng Hindi', id: 'Tiếng Indonesia', it: 'Tiếng Ý', ja: 'Tiếng Nhật', ko: 'Tiếng Hàn', nl: 'Tiếng Hà Lan',
+  pl: 'Tiếng Ba Lan', pt: 'Tiếng Bồ Đào Nha', ru: 'Tiếng Nga', th: 'Tiếng Thái', tr: 'Tiếng Thổ Nhĩ Kỳ',
+  uk: 'Tiếng Ukraina', 'zh-Hans': 'Tiếng Trung giản thể', 'zh-Hant': 'Tiếng Trung phồn thể',
 };
 const QUICK = [
   ['dates', 'Ngày'],
@@ -56,6 +62,7 @@ export type InsightsHost = {
   canEdit: () => boolean;
   tags: () => string[];
   addTag: (tag: string) => Promise<void>;
+  analyzed?: () => void; // another analysis is finished: what hangs on it may change
 };
 
 function shown(name: string, field: FieldValue): string {
@@ -82,6 +89,7 @@ function record(data: Insights, host: InsightsHost): string {
       <ul>${data.needs_review.map((code) => `<li>${esc(REASONS[code] ?? code)}</li>`).join('')}</ul></div>`);
   }
   const rows: [string, string][] = data.doc_type ? [['Loại', esc(TYPES[data.doc_type] ?? data.doc_type)]] : [];
+  if (data.language) rows.push(['Ngôn ngữ', esc(LANGUAGES[data.language] ?? data.language)]);
   for (const [name, field] of Object.entries(data.fields)) rows.push([FIELDS[name] ?? name, shown(name, field)]);
   if (rows.length) {
     parts.push(`<dl class="ds-text-body fp-facts">${rows.map(([k, v]) => `<dt class="ds-fg-secondary">${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>`);
@@ -130,6 +138,7 @@ export function createInsights(host: InsightsHost) {
   let dead = false;
   let timer = 0;
   let seq = 0;
+  let analyzedAt: string | null | undefined; // undefined until the first answer
 
   const running = () => !(state instanceof Error) && (state?.job?.status === 'queued' || state?.job?.status === 'running');
 
@@ -178,6 +187,11 @@ export function createInsights(host: InsightsHost) {
     if (dead || request !== seq) return;
     state = next;
     draw();
+    if (!(next instanceof Error)) {
+      const at = next.insights?.analyzed_at ?? null;
+      if (analyzedAt !== undefined && at !== analyzedAt) host.analyzed?.();
+      analyzedAt = at;
+    }
     if (running()) timer = window.setTimeout(load, POLL_MS);
   }
 
