@@ -148,6 +148,8 @@ def _flatten(image: Image.Image) -> Image.Image:
 
 
 def _encode(image: Image.Image, fmt: str, **options) -> bytes:
+    # Pillow writes notes of the source (the JPEG comment) back; only the colour profile is meant to stay.
+    image.info = {key: value for key, value in image.info.items() if key == "icc_profile"}
     buffer = io.BytesIO()
     image.save(buffer, fmt, **options)
     return buffer.getvalue()

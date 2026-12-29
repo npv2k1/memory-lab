@@ -414,21 +414,23 @@ Gom các ảnh trong một không gian có vẻ cùng một người (UC15). Khu
 
 ### Lưu gì
 
-Một tệp cho mỗi không gian, `DATA_DIR/drive/faces/{bank}.json`: với mỗi khuôn mặt trong nhóm là tệp, phiên bản, khung bao và mã nhóm; khung đã bấm "Không phải người này"; và danh sách tệp bị bỏ ra ở lần chạy gần nhất. Không có vector, ảnh cắt, tên, tuổi, giới tính hay cảm xúc; không vào Qdrant, tìm kiếm, MCP, bản phân tích hay nhật ký. Vector trong câu trả lời bị bỏ ngay. Nhóm dưới hai ảnh không được lưu.
+Một tệp cho mỗi không gian, `DATA_DIR/drive/faces/{bank}/record.json`: với mỗi khuôn mặt trong nhóm là tệp, phiên bản, khung bao và mã nhóm; khung đã bấm "Không phải người này"; và danh sách tệp bị bỏ ra ở lần chạy gần nhất. Không có vector, ảnh cắt, tên, tuổi, giới tính hay cảm xúc; không vào Qdrant, tìm kiếm, MCP, bản phân tích hay nhật ký. Vector trong câu trả lời bị bỏ ngay. Nhóm dưới hai ảnh không được lưu.
 
-Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2048 điểm và không còn EXIF, đánh số thay cho mã tệp. **HEIC được gửi nguyên tệp, kể cả EXIF.**
+Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2048 điểm, không còn EXIF hay ghi chú trong tệp, đánh số thay cho mã tệp. Ảnh gốc chưa giải mã được (HEIC, cho tới khi máy chủ biết chuyển đổi) **không được gửi** và được liệt kê kèm lý do. Ngay khi đã giữ được lượt gọi, job kiểm tra lại: tính năng còn bật, lần chạy còn hiệu lực, tệp còn được phép.
 
 ### Giới hạn mỗi lần nhóm
 
 - Không có vector khuôn mặt thì không nối được nhóm giữa hai lần gửi, nên một lần nhóm là đúng một yêu cầu `/v1/media/faces/cluster`: **tối đa 50 ảnh, mới nhất trước**, tổng không quá 100 MB. Hợp đồng API không nêu giới hạn; 50 là số đo được (51 ảnh bị từ chối).
 - Ảnh bị bỏ ra được liệt kê kèm lý do cho quản trị viên. Không gian nhiều hơn 50 ảnh thì ảnh cũ không được nhóm.
-- Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. HEIC chỉ dùng được nếu swift-ml đọc được nguyên tệp; máy chủ bỏ qua ảnh nó không đọc được mà không báo.
+- Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. Mỗi ảnh giữ tối đa 32 khuôn mặt, lớn nhất trước.
+- Yêu cầu này được chờ tới 600 giây và mỗi lúc chỉ một yêu cầu nhóm chạy, để không chiếm hết lượt gọi swift-ml (đặt `SWIFT_ML_MAX_PARALLEL` từ 2 trở lên).
+- Câu trả lời có khuôn mặt nhưng không khuôn nào đọc được thì job báo lỗi và giữ nhóm cũ.
 
 ### Ai thấy gì
 
 - Không xét và không hiện: tệp trong thùng rác, tệp đã đóng với mọi người ở chính tệp hay thư mục (kể cả với chủ tệp và quản trị viên), và tệp ở nơi đã tắt lập chỉ mục.
 - Mỗi người chỉ thấy tệp mình được xem; nhóm còn dưới hai tệp thì không hiện, và không có số đếm tệp bị ẩn. Nhóm không có tên ("Nhóm 1") và có thể sai.
-- Người sửa được tệp bấm "Không phải người này" để đưa ảnh ra khỏi nhóm; khuôn mặt đó không được xếp nhóm ở các lần sau (đến khi tắt tính năng).
+- Người sửa được tệp bấm "Không phải người này" để đưa ảnh ra khỏi nhóm; khuôn mặt đó không được xếp vào nhóm nào ở các lần sau (đến khi tắt tính năng). Lựa chọn này gắn với phiên bản tệp: **tải phiên bản mới lên thì mất**, và khuôn mặt có thể được xếp nhóm lại.
 - Xoá hẳn tệp xoá dữ liệu khuôn mặt của nó trước mọi thứ khác; tệp sang không gian khác mất dữ liệu khuôn mặt ở không gian cũ.
 
 ### API
@@ -438,4 +440,4 @@ Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2
 | `GET /drive/spaces/{bank_id}/faces` | viewer | `{enabled, available, can_manage, groups?: [{id, name, files: [{id, version, filename, boxes, can_remove}]}]}`; quản trị viên thêm `job`, `last_run` |
 | `PUT /drive/spaces/{bank_id}/faces` | admin | body `{enabled, confirmed}`; bật mà `confirmed` không phải `true`: 422; chưa cấu hình swift-ml: 409 |
 | `POST`, `DELETE /drive/spaces/{bank_id}/faces/run` | admin | bắt đầu (202 job; đang tắt: 409) hoặc huỷ |
-| `DELETE /drive/spaces/{bank_id}/faces/groups/{group}/files/{id}` | editor, sửa được tệp | "Không phải người này" |
+| `POST /drive/spaces/{bank_id}/faces/remove` | editor, sửa được tệp | "Không phải người này": body `{group_id, file_id}`, để nhật ký và bảng audit (chỉ ghi đường dẫn) không gắn tệp với nhóm mặt |

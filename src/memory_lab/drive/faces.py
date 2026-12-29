@@ -1,27 +1,29 @@
 """Photos of a space grouped by the person they seem to show (UC15).
 
 Face data is biometric. Grouping is off until an administrator turns it on for a space, and one record per
-space, ``drive/faces/{bank}.json``, holds all there is: for each face of a group the file, its version and
-the box, plus the faces a user took out of a group. No vectors, crops or names are kept, and nothing goes
-to Qdrant, logs, search or MCP. No record means off, so turning it off deletes everything.
+space, ``drive/faces/{bank}/record.json``, holds all there is: for each face of a group the file, its version
+and the box, plus the faces a user took out of a group. No vectors, crops or names are kept, and nothing goes
+to Qdrant, logs, search or MCP. No record means off, so turning it off deletes everything. The directory of
+a space holds nothing else, so a temporary copy left by a killed process goes with it.
 
-Locks: those of documents first, then the one of the record.
+Locks: those of documents first, then the one of the record. Every write of a record is under its lock.
 """
 
 from __future__ import annotations
 
 import math
+import shutil
 import uuid
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document, utc_now_iso
 from memory_lab.documents.images import scaled
 from memory_lab.drive import access
-from memory_lab.drive.insights import shown_state
+from memory_lab.drive.insights import STALE_ERROR, shown_state
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.photos import is_photo
 from memory_lab.memory.service import validate_bank_id
-from memory_lab.providers.swift_ml import SwiftMLError
+from memory_lab.providers.swift_ml import SwiftMLError, Withdrawn
 from memory_lab.storage.filesystem.store import FileStore
 
 if TYPE_CHECKING:
@@ -37,8 +39,12 @@ MAX_IMAGES = 50
 MAX_BYTES = 100 * 1024 * 1024  # of the images, before base64
 SEND_EDGE = 2048
 MIN_FILES = 2  # a smaller group is neither kept nor shown
+MAX_FACES_PER_IMAGE = 32  # the largest ones
 SAME_FACE = 0.5  # overlap of two boxes on one version
 UNREADABLE = "Không đọc được ảnh"
+UNCONVERTED = "Chưa chuyển đổi được ảnh HEIC nên không gửi đi"
+MAC_FAILED = "Máy Mac không trả lời hoặc báo lỗi: kiểm tra máy rồi thử lại"
+RUN_FAILED = "Máy chủ gặp lỗi khi nhóm ảnh: hãy thử lại"
 TOO_LARGE = "Ảnh lớn hơn giới hạn xử lý"
 OVER_BUDGET = "Quá dung lượng của một lần nhóm"
 OFF = "Không gian này chưa bật nhóm khuôn mặt"
@@ -46,8 +52,12 @@ OFF = "Không gian này chưa bật nhóm khuôn mặt"
 Record = dict[str, Any]
 
 
+def _directory(bank_id: str) -> str:
+    return f"drive/faces/{validate_bank_id(bank_id)}"
+
+
 def _key(bank_id: str) -> str:
-    return f"drive/faces/{validate_bank_id(bank_id)}.json"
+    return f"{_directory(bank_id)}/record.json"
 
 
 def _lock(store: FileStore, bank_id: str):
@@ -107,7 +117,14 @@ def turn_on(store: FileStore, bank_id: str) -> None:
 def turn_off(store: FileStore, bank_id: str) -> None:
     """Delete all face data of the space. A job under way finds no record and can write nothing."""
     with _lock(store, bank_id):
-        store.path(_key(bank_id)).unlink(missing_ok=True)
+        _erase(store, bank_id)
+
+
+def _erase(store: FileStore, bank_id: str) -> None:
+    """The record and any temporary copy of it; the caller holds the lock."""
+    directory = store.path(_directory(bank_id))
+    if directory.exists():
+        shutil.rmtree(directory)
 
 
 def forget(store: FileStore, documents: list[Document]) -> None:
@@ -119,13 +136,16 @@ def forget(store: FileStore, documents: list[Document]) -> None:
         version = row.get("version")  # a left-out row names the file only
         return (row["document_id"], version) not in gone if version else row["document_id"] not in identities
 
-    for path in store.path("drive/faces").glob("[!.]*.json"):
-        with _lock(store, path.stem):
-            record = read(store, path.stem)
+    for path in store.path("drive/faces").glob("*"):
+        bank_id = path.name
+        with _lock(store, bank_id):
+            for temporary in path.glob(".tmp.*"):
+                temporary.unlink(missing_ok=True)
+            record = read(store, bank_id)
             if record is None:  # damaged, or turned off meanwhile
-                path.unlink(missing_ok=True)
+                _erase(store, bank_id)
             else:
-                store.put(_key(path.stem), _drop_files(record, keep))
+                store.put(_key(bank_id), _drop_files(record, keep))
 
 
 # --- Grouping ---
@@ -212,7 +232,7 @@ def _group(services: TenantServices, bank_id: str, run: str, wanted) -> bool:
     for doc in candidates:
         reason = None
         if len(sent) >= MAX_IMAGES:
-            reason = f"Một lần nhóm chỉ nhận {MAX_IMAGES} ảnh mới nhất"
+            reason = _over_limit()
         elif not wanted():
             return False
         else:
@@ -221,12 +241,12 @@ def _group(services: TenantServices, bank_id: str, run: str, wanted) -> bool:
                     reason = TOO_LARGE
                 else:  # upright, smaller and without EXIF; HEIC goes as it is
                     content, mime = scaled(store.raw_path(doc).read_bytes(), doc.mime_type, SEND_EDGE)
-                    if total + len(content) > MAX_BYTES:
+                    if mime == "image/heic":  # could not be decoded: it would go as it is, EXIF and all
+                        reason = UNCONVERTED
+                    elif total + len(content) > MAX_BYTES:
                         reason = OVER_BUDGET
-            except ValueError as exc:  # says what is wrong with the image
-                reason = str(exc)
-            except FileNotFoundError:
-                reason = UNREADABLE
+            except (ValueError, FileNotFoundError):
+                reason = UNCONVERTED if doc.mime_type == "image/heic" else UNREADABLE
         if reason:
             left_out.append({"document_id": doc.id, "reason": reason})
             continue
@@ -234,11 +254,37 @@ def _group(services: TenantServices, bank_id: str, run: str, wanted) -> bool:
         sent.append(doc)
         total += len(content)
     clusters: dict[str, list[tuple[Document, Record]]] = {}
-    if len(sent) >= MIN_FILES:
-        if not wanted():
-            return False
-        clusters = _clusters(client.cluster_faces(images), sent)
+
+    def unchanged() -> bool:
+        return wanted() and len(_still(services, bank_id, sent)) == len(sent)
+
+    while len(sent) >= MIN_FILES:
+        try:  # checked once more when the request has its slot, which may have taken long
+            answer = client.cluster_faces(images, ready=unchanged)
+        except Withdrawn:
+            if not wanted():
+                return False
+            still = {doc.id for doc in _still(services, bank_id, sent)}
+            kept = [(doc, image) for doc, image in zip(sent, images, strict=True) if doc.id in still]
+            sent = [doc for doc, _image in kept]
+            images = [(str(number), content, mime) for number, (_doc, (_, content, mime)) in enumerate(kept)]
+            continue
+        clusters = _clusters(answer, sent)
+        break
     return _commit(services, bank_id, run, sent, clusters, left_out)
+
+
+def _over_limit() -> str:
+    return f"Một lần nhóm chỉ nhận {MAX_IMAGES} ảnh mới nhất"
+
+
+def _still(services: TenantServices, bank_id: str, documents: list[Document]) -> list[Document]:
+    """Those that may still be grouped, read afresh."""
+    view = services.drive.view()
+    return [
+        doc for doc in documents
+        if (now := _usable(view, bank_id, doc.id)) is not None and now.version == doc.version
+    ]
 
 
 def _box(value: Any) -> Record | None:
@@ -247,8 +293,15 @@ def _box(value: Any) -> Record | None:
     numbers = [value.get(key) for key in ("x", "y", "width", "height")]
     if not all(isinstance(n, int | float) and not isinstance(n, bool) and math.isfinite(n) for n in numbers):
         return None
-    x, y, width, height = (min(1.0, max(0.0, float(n))) for n in numbers)
-    return {"x": x, "y": y, "width": width, "height": height} if width and height else None
+
+    def inside(number: float) -> float:
+        return min(1.0, max(0.0, float(number)))
+
+    x, y, width, height = numbers
+    left, top, right, bottom = inside(x), inside(y), inside(x + width), inside(y + height)
+    if right <= left or bottom <= top:
+        return None
+    return {"x": left, "y": top, "width": right - left, "height": bottom - top}
 
 
 def _clusters(answer: dict, sent: list[Document]) -> dict[str, list[tuple[Document, Record]]]:
@@ -257,12 +310,19 @@ def _clusters(answer: dict, sent: list[Document]) -> dict[str, list[tuple[Docume
     if not isinstance(found, list):
         raise SwiftMLError("swift-ml không trả về danh sách khuôn mặt hợp lệ")
     by_asset = {str(number): doc for number, doc in enumerate(sent)}
-    clusters: dict[str, list[tuple[Document, Record]]] = {}
+    usable: dict[str, list[tuple[str, Record]]] = {}  # asset -> (entity, box)
     for face in found:
         if not isinstance(face, dict):
             continue
         asset, entity, box = face.get("assetId"), face.get("entityId"), _box(face.get("box"))
         if isinstance(asset, str) and isinstance(entity, str) and entity and box and asset in by_asset:
+            usable.setdefault(asset, []).append((entity, box))
+    if found and not usable:  # an answer in another shape must not wipe the previous groups
+        raise SwiftMLError("swift-ml trả về khuôn mặt không đọc được")
+    clusters: dict[str, list[tuple[Document, Record]]] = {}
+    for asset, faces in usable.items():
+        faces.sort(key=lambda face: face[1]["width"] * face[1]["height"], reverse=True)
+        for entity, box in faces[:MAX_FACES_PER_IMAGE]:
             clusters.setdefault(entity, []).append((by_asset[asset], box))
     return clusters
 
@@ -287,11 +347,7 @@ def _commit(
     """Under the locks of the files, so that none is purged, trashed or moved between check and write."""
     store = services.store
     with store.lock_all(sorted({doc.id for doc in sent})):
-        current = set()
-        for doc in sent:
-            active = [v for v in store.versions(doc.id) if v.status == "active"]
-            if active and (active[-1].version, active[-1].bank_id) == (doc.version, bank_id):
-                current.add(doc.id)
+        current = {doc.id for doc in _still(services, bank_id, sent)}
         with _lock(store, bank_id):
             record = read(store, bank_id)
             if not record or record["run"] != run:
@@ -312,11 +368,21 @@ def _commit(
                 for members in clusters.values()
             ]
             last = {
-                "at": utc_now_iso(), "included": len(sent),
-                "left_out": [row for row in left_out if store.versions(row["document_id"])],
+                "at": utc_now_iso(), "included": len(sent) if len(sent) >= MIN_FILES else 0,  # compared
+                "left_out": [row for row in left_out if _staying(store, row["document_id"])],
             }
             store.put(_key(bank_id), {**record, "run": None, "groups": _grouped(groups, kept), "last_run": last})
     return True
+
+
+def _staying(store: FileStore, identity: str) -> bool:
+    """Whether a left-out file may be named. A purge holds its lock from ``forget`` to the removal of the
+    metadata, so a file somebody holds is not written down."""
+    try:
+        with store.lock(identity, wait=False):
+            return bool(store.versions(identity))
+    except BlockingIOError:
+        return False
 
 
 # --- What the caller sees ---
@@ -377,14 +443,27 @@ def overview(services: TenantServices, queue: JobQueue, bank_id: str, *, manage:
         for number, (group_id, files) in enumerate(_shown_groups(view, bank_id, record), start=1)
     ]
     if manage:
-        state["job"] = last_job(services, queue, record)
+        job = last_job(services, queue, record)
+        state["job"] = job and _shown_job(job)
         last = record["last_run"]
-        state["last_run"] = last and {**last, "left_out": [
-            {"id": doc.id, "filename": doc.filename, "reason": row["reason"]}
-            for row in last["left_out"]
-            if (doc := _usable(view, bank_id, row["document_id"]))
-        ]}
+        state["last_run"] = None
+        if last:
+            left = [
+                {"id": doc.id, "filename": doc.filename, "reason": row["reason"]}
+                for row in last["left_out"]
+                if (doc := _usable(view, bank_id, row["document_id"]))
+            ]
+            limited = any(row["reason"] in (_over_limit(), OVER_BUDGET) for row in left)
+            state["last_run"] = {**last, "left_out": left, "limited": limited}
     return state
+
+
+def _shown_job(job: dict[str, Any]) -> dict[str, Any]:
+    """State only, with a message for people instead of the exception text."""
+    error = job.get("error")
+    if job["status"] == "failed" and error != STALE_ERROR:
+        error = MAC_FAILED if str(error).startswith("SwiftMLError") else RUN_FAILED
+    return {"id": job["id"], "status": job["status"], "error": error if job["status"] == "failed" else None}
 
 
 def remove(services: TenantServices, bank_id: str, group_id: str, identity: str) -> None:

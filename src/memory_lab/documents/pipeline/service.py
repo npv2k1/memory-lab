@@ -890,8 +890,8 @@ class DocumentPipeline:
                     documents.append(self.store.document(identity, version))
                 except FileNotFoundError:  # directory without metadata
                     continue
-        drop_photo_vectors(self.store, self.index, self.tenant_id, documents)  # first: if it fails, nothing changed
-        forget_faces(self.store, documents)  # face data goes before anything else of these files
+        forget_faces(self.store, documents)  # first of all: face data goes even when the rest fails
+        drop_photo_vectors(self.store, self.index, self.tenant_id, documents)  # if it fails, the files stay
         namespaces = self._namespaces(list(doomed), runs)
         whole: list[str] = []
         partial: dict[str, list[str]] = {}

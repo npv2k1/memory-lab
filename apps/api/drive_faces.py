@@ -3,7 +3,7 @@
 from collections.abc import Callable
 
 from fastapi import FastAPI, HTTPException, Path, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.drive_photos import OFF
 from memory_lab.core.models import BANK_ID_PATTERN
@@ -17,6 +17,15 @@ class Switch(BaseModel):
 
     enabled: bool
     confirmed: bool = False  # the client showed what is stored and where it is processed
+
+
+class Removal(BaseModel):
+    """In the body: the audit table and the action log keep paths, and must not tie a file to a face group."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    file_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
 
 
 def _space(svc: TenantServices, bank_id: str) -> None:
@@ -73,9 +82,9 @@ def register(app: FastAPI, resolve: Callable, *, job_queue: JobQueue) -> None:
         faces.cancel(svc, job_queue, bank_id)
         return faces.overview(svc, job_queue, bank_id, manage=True)
 
-    @app.delete(base + "/groups/{group_id}/files/{identity}")
-    def remove(request: Request, group_id: str, identity: str, bank_id: str = bank):
+    @app.post(base + "/remove")
+    def remove(request: Request, payload: Removal, bank_id: str = bank):
         ctx, svc = resolve(request, "editor")
         _space(svc, bank_id)
-        faces.remove(svc, bank_id, group_id, identity)
+        faces.remove(svc, bank_id, payload.group_id, payload.file_id)  # checks that the file may be changed
         return faces.overview(svc, job_queue, bank_id, manage=ctx.role == "admin")

@@ -6,12 +6,15 @@ No picture of a person is used: a "face" is a coloured square, and the fake serv
 import base64
 import io
 import json
+from datetime import timedelta
 
+import httpx
 import pytest
 from PIL import Image, ImageChops, ImageDraw
 from test_photos import ADMIN, NOBODY, CONFIG, FakePhotos, add, build, encoded, ok, share, work
 
-from memory_lab.drive import faces
+from memory_lab.drive import faces, insights
+from memory_lab.observability import action_log
 
 PEOPLE = {"red": (220, 30, 30), "blue": (30, 30, 220), "green": (30, 160, 30)}
 SECRET = "c2VjcmV0LWZhY2UtdmVjdG9y"  # stands for a face vector in the answer
@@ -69,8 +72,6 @@ class FakeFaces(FakePhotos):
 
 
 def httpx_ok(data):
-    import httpx
-
     return httpx.Response(200, json={"success": True, "data": data})
 
 
@@ -128,7 +129,7 @@ BLUE = ["b1.png", "rb.png"]
 
 
 def record(app):
-    path = app.pipeline.store.path("drive/faces/default.json")
+    path = app.pipeline.store.path("drive/faces/default/record.json")
     return json.loads(path.read_text()) if path.exists() else None
 
 
@@ -331,7 +332,7 @@ def test_purging_a_file_deletes_its_face_data_at_once(app):
     identity = docs["b1.png"]["id"]
     ok(app.delete(f"/documents/{identity}", headers=app.owner))
     ok(app.delete(f"/documents/{identity}", params={"purge": True}, headers=app.owner))
-    assert identity not in app.pipeline.store.path("drive/faces/default.json").read_text()
+    assert identity not in app.pipeline.store.path("drive/faces/default/record.json").read_text()
     assert members(shown(app)) == [RED]
 
 
@@ -347,7 +348,7 @@ def test_turning_it_off_deletes_everything_and_on_again_starts_empty(app):
 def test_deleting_the_space_deletes_its_face_data(app):
     ok(app.post("/memory/banks", json={"id": "trip", "name": "Trip"}, headers=app.owner), 201)
     ok(switch(app, True, bank="trip"))
-    path = app.pipeline.store.path("drive/faces/trip.json")
+    path = app.pipeline.store.path("drive/faces/trip/record.json")
     assert path.exists()
     ok(app.delete("/memory/banks/trip", headers=ADMIN_KEY(app)))
     assert not path.exists()
@@ -380,7 +381,7 @@ def test_a_file_purged_while_it_runs_is_not_written_back(app):
 
     app.fake.on["cluster"] = purge
     run(app)
-    assert identity not in app.pipeline.store.path("drive/faces/default.json").read_text()
+    assert identity not in app.pipeline.store.path("drive/faces/default/record.json").read_text()
     assert members(shown(app)) == [BLUE, ["r2.png", "rb.png"]]
 
 
@@ -425,7 +426,7 @@ def test_a_second_start_returns_the_job_under_way(app):
 
 
 def remove(app, group, identity, who=None):
-    return app.delete(f"{BASE}/groups/{group}/files/{identity}", headers=who or app.owner)
+    return app.post(f"{BASE}/remove", json={"group_id": group, "file_id": identity}, headers=who or app.owner)
 
 
 def group_of(app, names, who=None):
@@ -489,3 +490,233 @@ def test_a_damaged_photo_is_left_out_with_a_reason(app):
     [row] = shown(app)["last_run"]["left_out"]
     assert row["filename"] == "hong.png" and row["reason"].startswith(faces.UNREADABLE)
     assert members(shown(app)) == [BLUE, RED]
+
+
+# --- Logs ---
+
+
+def test_no_log_links_a_file_to_a_face_group(app):
+    docs = album(app)
+    run(app)
+    group, identity = group_of(app, RED), docs["rb.png"]["id"]
+    action_log.clear()
+    ok(remove(app, group, identity))
+    store = app.app.state.enterprise_store
+    audit = store.list_audit_logs(tenant_id="default", limit=500)
+    assert any(row["resource"] == f"{BASE}/remove" for row in audit)
+    for entries in (audit, action_log.query(tenant_id="default", limit=500)):
+        written = json.dumps(entries, default=str)
+        assert group not in written
+        assert not [e for e in entries if identity in json.dumps(e, default=str) and "faces" in json.dumps(e, default=str)]
+
+
+@pytest.mark.parametrize("identity", ["../x", "a/b", ""])
+def test_a_file_id_in_the_body_is_checked(app, identity):
+    album(app)
+    run(app)
+    assert remove(app, group_of(app, RED), identity, ADMIN_KEY(app)).status_code == 422
+
+
+# --- What is sent ---
+
+
+def test_an_original_that_cannot_be_decoded_here_is_never_sent(app):
+    album(app)
+    heic = b"\x00\x00\x00\x18ftypheic" + b"taken-at-home" * 10
+    add(app, "may.heic", heic, process=False)
+    run(app)
+    assert all(b"taken-at-home" not in base64.b64decode(item["data"]) for item in app.fake.requests[-1])
+    [row] = shown(app)["last_run"]["left_out"]
+    assert row["filename"] == "may.heic" and row["reason"] == faces.UNCONVERTED
+
+
+def test_a_change_while_waiting_for_a_slot_is_not_sent(app, monkeypatch):
+    """The last check happens after the slot is taken."""
+    docs = album(app)
+    _before_sending(app, monkeypatch, lambda: ok(app.delete(f"/documents/{docs['b1.png']['id']}", headers=app.owner)))
+    run(app)
+    [sent] = app.fake.requests
+    assert len(sent) == 4 and docs["b1.png"]["id"] not in stored_files(app)
+
+
+@pytest.mark.parametrize("change", ["off", "cancel"])
+def test_switching_off_or_cancelling_while_waiting_for_a_slot_sends_nothing(app, monkeypatch, change):
+    album(app)
+    act = (lambda: ok(switch(app, False))) if change == "off" else (
+        lambda: ok(app.delete(f"{BASE}/run", headers=ADMIN_KEY(app))))
+    _before_sending(app, monkeypatch, act)
+    job = run(app)
+    assert face_calls(app) == [] and job_status(app, job) == "cancelled"
+
+
+def _before_sending(app, monkeypatch, act):
+    """``act`` runs once, when the request has its slot and is about to be checked."""
+    client = app.pipeline.swift_ml
+    send = client._send
+    done = []
+
+    def late(*args, **kwargs):
+        ready = kwargs.get("ready")
+        if ready:
+            def checked():
+                if not done:
+                    done.append(True)
+                    act()
+                return ready()
+            kwargs["ready"] = checked
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(client, "_send", late)
+
+
+def test_clustering_waits_longer_and_takes_one_slot_at_most(app, monkeypatch):
+    asked = []
+    original = httpx.Client
+
+    def client(*args, **kwargs):
+        asked.append(kwargs.get("timeout"))
+        return original(*args, **kwargs)
+
+    album(app)
+    monkeypatch.setattr("memory_lab.providers.swift_ml.httpx.Client", client)
+    run(app)
+    [timeout] = asked
+    assert timeout.read == 600 and timeout.connect == app.pipeline.swift_ml.timeout
+    assert app.pipeline.swift_ml._cluster_slot._initial_value == 1
+
+
+# --- The answer ---
+
+
+def _answer(*boxes, entity="e"):
+    rows = [{"assetId": str(asset), "entityId": entity, "box": box} for asset, box in boxes]
+    return httpx_ok({"faces": rows, "entities": []})
+
+
+def test_an_answer_without_a_usable_face_keeps_the_previous_groups(app):
+    album(app)
+    run(app)
+    app.fake.broken["cluster"] = _answer((99, {"x": 0, "y": 0, "width": 1, "height": 1}), (0, {"x": "?"}))
+    job = run(app)
+    assert job_status(app, job) == "failed" and members(shown(app)) == [BLUE, RED]
+
+
+def test_boxes_stay_inside_the_picture_and_are_limited_per_image(app, monkeypatch):
+    monkeypatch.setattr(faces, "MAX_FACES_PER_IMAGE", 2)
+    album(app)
+    wide = {"x": -0.5, "y": 0.5, "width": 2.0, "height": 2.0}
+    small = {"x": 0.1, "y": 0.1, "width": 0.01, "height": 0.01}
+    app.fake.broken["cluster"] = _answer((0, small), (0, wide), (0, wide), (1, wide))
+    run(app)
+    [group] = record(app)["groups"]
+    assert len(group["faces"]) == 3
+    assert all(face["box"] == {"x": 0.0, "y": 0.5, "width": 1.0, "height": 0.5} for face in group["faces"])
+
+
+# --- Leftovers ---
+
+
+@pytest.mark.parametrize("how", ["off", "purge", "space"])
+def test_temporary_copies_of_the_record_are_removed(app, how):
+    ok(app.post("/memory/banks", json={"id": "trip", "name": "Trip"}, headers=app.owner), 201)
+    ok(switch(app, True, bank="trip"))
+    leftover = app.pipeline.store.path("drive/faces/trip") / ".tmp.killed"
+    leftover.write_bytes(b"{}")
+    if how == "off":
+        ok(switch(app, False, bank="trip"))
+    elif how == "space":
+        ok(app.delete("/memory/banks/trip", headers=ADMIN_KEY(app)))
+    else:
+        doc = add(app, "a.png", snapshot("red"), process=False)
+        ok(app.delete(f"/documents/{doc['id']}", headers=app.owner))
+        ok(app.delete(f"/documents/{doc['id']}", params={"purge": True}, headers=app.owner))
+    assert not leftover.exists()
+
+
+def test_a_left_out_file_that_is_being_purged_is_not_written(app):
+    album(app)
+    doc = add(app, "hong.png", b"\x89PNG\r\n\x1a\nnot a picture", process=False)
+    held = app.pipeline.store.lock(doc["id"])  # as a purge holds it
+    app.fake.on["cluster"] = held.__enter__
+    try:
+        run(app)
+    finally:
+        held.__exit__(None, None, None)
+    assert doc["id"] not in json.dumps(record(app))
+
+
+def test_face_data_goes_even_when_the_purge_then_fails(app, monkeypatch):
+    docs = album(app)
+    run(app)
+    identity = docs["b1.png"]["id"]
+    ok(app.delete(f"/documents/{identity}", headers=app.owner))
+
+    def down(*_args, **_kwargs):
+        raise RuntimeError("qdrant is down")
+
+    monkeypatch.setattr(app.pipeline.index, "delete_points", down)
+    with pytest.raises(RuntimeError):
+        app.delete(f"/documents/{identity}", params={"purge": True}, headers=app.owner)
+    assert identity not in stored_files(app)
+
+
+# --- More changes while it runs ---
+
+
+def test_a_file_trashed_or_restricted_while_it_runs_is_not_stored(app):
+    docs = album(app)
+
+    def change():
+        ok(app.delete(f"/documents/{docs['b1.png']['id']}", headers=app.owner))
+        share(app, docs["r1.png"], NOBODY)
+
+    app.fake.on["cluster"] = change
+    run(app)
+    assert not {docs["b1.png"]["id"], docs["r1.png"]["id"]} & stored_files(app)
+    assert members(shown(app)) == [["r2.png", "rb.png"]]
+
+
+def test_a_removal_made_while_it_runs_is_kept(app):
+    docs = album(app)
+    run(app)
+    app.fake.on["cluster"] = lambda: ok(remove(app, group_of(app, RED), docs["rb.png"]["id"]))
+    run(app)
+    assert members(shown(app)) == [BLUE, ["r1.png", "r2.png"]]
+
+
+def test_a_dead_worker_can_be_followed_by_a_new_run(app, monkeypatch):
+    album(app)
+    dead = run(app, worked=False)
+    queue = app.app.state.job_queue
+    queue.store.update_job(dead["id"], status="running", progress=25)
+    monkeypatch.setattr(insights, "STALE_AFTER", timedelta(0))
+    state = shown(app)["job"]
+    assert state["status"] == "failed" and state["error"] == insights.STALE_ERROR
+    assert run(app, worked=False)["id"] != dead["id"]
+    old = queue.store.get_job(dead["id"])
+    queue.execute_job(old, app.app.state.registry)  # the old worker comes back
+    assert face_calls(app) == [] and record(app)["groups"] == []
+
+
+# --- Texts ---
+
+
+def test_the_administrator_sees_no_raw_error(app):
+    album(app)
+    app.fake.broken["cluster"] = httpx.Response(503, json={"success": False, "error": {"code": "unavailable"}})
+    run(app)
+    assert shown(app)["job"] == {"id": shown(app)["job"]["id"], "status": "failed", "error": faces.MAC_FAILED}
+
+
+def test_the_count_is_of_images_really_compared_and_the_limit_is_flagged(app, monkeypatch):
+    ok(switch(app, True))
+    add(app, "r1.png", snapshot("red"))
+    work(app)
+    run(app)
+    assert shown(app)["last_run"]["included"] == 0 and shown(app)["last_run"]["limited"] is False
+    add(app, "r2.png", snapshot("red", shade=240))
+    add(app, "r3.png", snapshot("red", shade=230))
+    work(app)
+    monkeypatch.setattr(faces, "MAX_IMAGES", 2)
+    run(app)
+    assert shown(app)["last_run"]["included"] == 2 and shown(app)["last_run"]["limited"] is True

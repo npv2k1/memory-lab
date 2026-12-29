@@ -12,6 +12,8 @@ import json
 import re
 import struct
 import threading
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from memory_lab.observability import action_log
 
 MAX_MEDIA_BYTES = 100 * 1024 * 1024
 TRANSLATE_BATCH = 100
+CLUSTER_TIMEOUT_S = 600.0  # many images in one request take far longer than one
 
 _MEDIA_TYPES = {
     "audio/flac", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-caf", "audio/x-m4a", "video/mp4",
@@ -33,6 +36,7 @@ _ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 _slots: dict[str, threading.BoundedSemaphore] = {}
 _slots_lock = threading.Lock()
+_cluster_slots: dict[str, threading.BoundedSemaphore] = {}
 
 
 class SwiftMLError(RuntimeError):
@@ -42,6 +46,10 @@ class SwiftMLError(RuntimeError):
     status: int | None = None  # of the refusal, when the server answered
     code: str = ""
     unreachable: bool = False  # no answer at all: not connected, or timed out
+
+
+class Withdrawn(Exception):
+    """The caller took a request back after it got its slot, before anything was sent."""
 
 
 class SwiftMLClient:
@@ -64,6 +72,7 @@ class SwiftMLClient:
         # Shared by every client of this server, so that several clients do not multiply the limit.
         with _slots_lock:
             self._slot = _slots.setdefault(self.base_url, threading.BoundedSemaphore(max_parallel))
+            self._cluster_slot = _cluster_slots.setdefault(self.base_url, threading.BoundedSemaphore(1))
 
     @classmethod
     def from_settings(cls, settings: Settings) -> SwiftMLClient:
@@ -121,7 +130,10 @@ class SwiftMLClient:
     def foreground(self, image: bytes, mime_type: str) -> tuple[bytes, str]:
         return self._image_result("foreground", image, mime_type, "png")
 
-    def cluster_faces(self, images: list[tuple[str, bytes, str]]) -> dict:
+    def cluster_faces(
+        self, images: list[tuple[str, bytes, str]], *, ready: Callable[[], bool] | None = None
+    ) -> dict:
+        """``ready`` is asked once a slot is free; on False ``Withdrawn`` is raised and nothing is sent."""
         items = []
         for identity, content, mime_type in images:
             content, mime_type = prepare_image(content, mime_type)
@@ -130,7 +142,14 @@ class SwiftMLClient:
                 "data": base64.b64encode(content).decode("ascii"),
                 "fileExtension": _FILE_EXTENSIONS[mime_type],
             })
-        return self._json("cluster_faces", "/v1/media/faces/cluster", body={"images": items})
+        payload = json.dumps({"images": items}).encode()
+        with self._cluster_slot:  # one at a time, so that the other slots stay free for everything else
+            response = self._send(
+                "cluster_faces", "POST", "/v1/media/faces/cluster", content=payload, size=len(payload),
+                content_type="application/json", ready=ready,
+                timeout=httpx.Timeout(CLUSTER_TIMEOUT_S, connect=self.timeout),
+            )
+        return _data(response)
 
     # --- text ---
 
@@ -238,13 +257,15 @@ class SwiftMLClient:
         content: Any = None,
         size: int = 0,
         content_type: str = "",
+        timeout: float | httpx.Timeout | None = None,
+        ready: Callable[[], bool] | None = None,
     ) -> httpx.Response:
         if not self.configured:
             raise SwiftMLError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
         headers = {"Content-Type": content_type} if content_type else {}
-        with self._slot, action_log.span("provider", f"swift_ml_{action}", path=path, bytes=size) as span:
+        with self._slot, _confirmed(ready), action_log.span("provider", f"swift_ml_{action}", path=path, bytes=size) as span:
             try:
-                with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                with httpx.Client(timeout=timeout or self.timeout, transport=self._transport) as client:
                     response = client.request(
                         method, f"{self.base_url}{path}", params=params, content=content, headers=headers,
                     )
@@ -315,6 +336,13 @@ class SwiftMLClient:
         if not isinstance(value, kind):
             raise SwiftMLError(f"swift-ml trả về data thiếu trường {name}")
         return value
+
+
+@contextmanager
+def _confirmed(ready: Callable[[], bool] | None):
+    if ready and not ready():
+        raise Withdrawn
+    yield
 
 
 def _data(response: httpx.Response) -> dict:

@@ -1,6 +1,8 @@
 /* "Nhóm khuôn mặt" of a space. */
 .ml-faces { display: flex; flex-direction: column; gap: 12px; }
 .ml-faces__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ml-faces [hidden] { display: none; }
+.ml-faces [data-left]:empty { display: none; }
 .ml-faces__consent { display: flex; flex-direction: column; gap: 8px; }
 .ml-faces__consent ul { margin: 0; padding-left: 20px; }
 .ml-faces__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; align-items: start; }
