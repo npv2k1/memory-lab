@@ -63,6 +63,7 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp, tối đa 500 tệp mỗi lần → 201 `{folder: Folder, files: n, file_ids: string[], skipped: [{name, reason}]}`. Không có tệp nào mới: 409, không tạo thư mục |
 | `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
 | `GET`, `POST /drive/files/{id}/insights` | viewer, editor | Phân tích tài liệu, xem [bên dưới](#phân-tích-tài-liệu-swift-ml) |
+| `/drive/files/{id}/photo`, `/similar`, `/derived/{op}` | viewer, editor | Ảnh: gợi ý chất lượng, ảnh giống, bản tạo thêm; xem [Kho ảnh](#kho-ảnh-swift-ml) |
 | `GET /drive/members` | viewer | `Person[]` có `role` |
 | `GET /drive/{files\|folders\|spaces}/{id}/access` | viewer | `Sharing` |
 | `PUT /drive/{files\|folders\|spaces}/{id}/access` | editor | body `{access: AccessPolicy \| null}` → `Sharing` |
@@ -147,6 +148,7 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 | `SWIFT_ML_LANGUAGES` | `vi-VT,en-US` | Ngôn ngữ nhận dạng chữ; đổi thì lần xử lý sau tạo run mới |
 | `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
 | `SWIFT_ML_INSIGHTS` | `true` | Tự phân tích tệp sau khi lập chỉ mục; chỉ có tác dụng khi đã đặt `SWIFT_ML_BASE_URL` |
+| `PHOTO_CACHE_MAX_BYTES` | 512 MB | Dung lượng tối đa của bản tạo thêm từ ảnh, mỗi tenant; vượt thì bỏ bản lâu không dùng nhất |
 
 ## Ảnh, bản scan và mã QR (swift-ml)
 
@@ -263,3 +265,55 @@ Trường theo loại:
 - Chỉ dùng `on_device`. Chữ của tài liệu nằm giữa hai dấu phân cách và được dặn là dữ liệu.
 - Hạn chế đã biết: chữ cố ý gài trong tài liệu vẫn có thể làm sai chính bản ghi của tài liệu đó (loại, trường, tóm tắt, nhãn gợi ý). Nó không kích hoạt hành động nào: câu trả lời chỉ được ghi vào bản ghi, nhãn chỉ thêm khi người dùng bấm.
 - LLM lỗi: dữ liệu nhanh vẫn được giữ, job thất bại kèm lý do, bấm “Thử lại” để làm tiếp.
+
+## Kho ảnh (swift-ml)
+
+Ảnh giống và ảnh trùng, gợi ý chất lượng, bản quét gọn, tách nền và ảnh thu nhỏ. Chỉ có khi đặt `SWIFT_ML_BASE_URL`, không cần công tắc nào khác; để trống thì không có phần này và các đường dẫn tạo dữ liệu trả 409.
+
+### Khi nào chạy
+
+- Ảnh (PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF) được lập chỉ mục thì job nền `photo` lấy dấu ảnh (`featureprint`) và gợi ý chất lượng. Bật tính năng không tự xử lý ảnh đã có: ảnh cũ chỉ được xử lý khi bạn bấm “Tìm ảnh giống” trên ảnh đó (cần quyền sửa), hoặc khi chính bạn xử lý lại tệp.
+- Vì vậy “Tìm ảnh giống” chỉ so với những ảnh đã có dấu ảnh.
+- Job lỗi không đổi trạng thái tìm kiếm của tệp; bấm “Thử lại” để chạy lại. Gợi ý nào máy chủ không trả được (HTTP 404, 415, 422, 501) thì bỏ qua.
+
+### API
+
+| Lời gọi | Vai trò | Kết quả |
+|---|---|---|
+| `GET /drive/files/{id}/photo?version=` | viewer | `{available, applicable, analyzed, hints: ("blurry"\|"tilted")[], job}` |
+| `POST /drive/files/{id}/photo?version=` | editor, được sửa tệp | 202 job; chưa cấu hình: 409; không phải ảnh: 422 |
+| `GET /drive/files/{id}/similar?version=` | viewer | `{ready, best, items: [{id, version, filename, size_bytes, score, duplicate, best, hints}]}`; `ready: false` khi ảnh chưa có dấu ảnh |
+| `GET /drive/files/{id}/derived/{scan\|cutout\|thumbnail}?version=&download=` | viewer | tệp ảnh; không làm được: 422 kèm lý do; máy Mac tắt: 502 |
+
+### Ảnh giống và ảnh trùng
+
+- Tối đa 20 ảnh, gần nhất trước, không gồm chính nó. Kết quả được lọc theo quyền, thùng rác, tenant và thư mục đã tắt tìm kiếm ngay lúc hỏi; không có số đếm hay dấu hiệu nào về tệp ẩn. Chỉ phiên bản hiện tại của mỗi tệp.
+- Điểm là cosine giữa hai dấu ảnh (768 số, lưu ở collection Qdrant riêng `<collection>_photos`). Từ 0,85 là “giống”, từ 0,99 gắn “Có thể trùng”. Trong nhóm trùng, ảnh không bị mờ và có điểm `aesthetics` cao nhất được đánh dấu. Đây chỉ là gợi ý: không gì bị xóa hay gộp.
+- Mọi ảnh được thu về cạnh dài 360 px trước khi lấy dấu; gửi nguyên cỡ thì bản đổi cỡ của một ảnh có thể thấp điểm hơn ảnh khác hẳn.
+- Ngưỡng đo trên ảnh tổng hợp (24 ảnh gốc), chưa phải ảnh thật:
+
+| So với ảnh gốc | Thấp nhất | Ghi chú |
+|---|---|---|
+| Đổi cỡ 50% | 0,975 | hình phẳng thấp nhất; cảnh và giấy tờ ≥ 0,997 |
+| Nén JPEG 35 | 0,990 | |
+| Đổi cỡ 25% | 0,878 | thường không được gắn “trùng” với hình phẳng và giấy tờ |
+| Cắt 3% / 8% | 0,952 / 0,933 | thường chỉ là “giống” với giấy tờ |
+| Ảnh khác nhau | cao nhất 0,987 | hai trang chữ khác nội dung |
+
+- **Giấy tờ cùng mẫu** (hai hóa đơn chỉ khác số tiền) đạt trên 0,999 và bị gắn “Có thể trùng”. Hãy mở cả hai để so sánh trước khi xóa.
+
+### Gợi ý chất lượng
+
+“Ảnh có thể bị mờ” khi `lens-smudge` ≥ 0,9; “Ảnh có thể bị nghiêng” khi góc đường chân trời từ 3 đến 45 độ. Máy chủ không đưa ra giá trị thì không hiện gì. Gợi ý không chặn thao tác nào. `lens-smudge` đo ống kính bẩn nên có thể sót ảnh mờ hoặc báo nhầm ảnh nhiều nhiễu.
+
+### Bản tạo thêm
+
+- Làm khi được yêu cầu: `scan` (`document-scan`), `cutout` (`foreground`, PNG trong suốt), `thumbnail` (hình vuông tối đa 320 px quanh chủ thể theo `saliency`; không làm được cho HEIC). Ảnh lớn hơn `MAX_INDEX_BYTES` không được xử lý.
+- Cache ở `DATA_DIR/drive/derived`, theo hash nội dung của phiên bản và loại, giới hạn `PHOTO_CACHE_MAX_BYTES`. Nhiều request cùng lúc cho một bản chỉ gọi API một lần. Câu trả lời “không có chủ thể” hoặc “không thấy trang giấy” cũng được nhớ.
+- Ảnh gốc không bao giờ bị sửa hay thay. Bản tạo thêm theo đúng quyền của tệp gốc, gửi kèm `nosniff`.
+
+### Xóa, thùng rác và dựng lại
+
+- Vào thùng rác thì ảnh biến khỏi kết quả; xóa hẳn thì xóa cả dấu ảnh, bản ghi và bản tạo thêm.
+- Dấu ảnh cũng được lưu trong `DATA_DIR/drive/photos`, nên mất Qdrant không phải gọi lại API: collection thiếu được điền lại ở lần dùng đầu tiên, hoặc chạy `memory-lab rebuild-photos`.
+- Với S3, `reindex-catalog` **không** khôi phục được dấu ảnh (chúng chỉ nằm trong `DATA_DIR`): sau đó phải bấm lại trên từng ảnh.
