@@ -1,4 +1,4 @@
-"""Drive endpoints that read what a file holds: preview, diff, extract and transcribe (docs/drive.md)."""
+"""Drive endpoints that read what a file holds: preview, diff, extract, transcribe and insights (docs/drive.md)."""
 
 from collections.abc import Callable, Iterable
 from itertools import chain
@@ -12,6 +12,7 @@ from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy, Document, Folder
 from memory_lab.drive.archive import iter_zip_files
 from memory_lab.drive.diff import diff_text
+from memory_lab.drive.insights import completed_run, insight_job, last_job, read_record
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.drive.preview import build_preview, preview_without_content, read_text
 from memory_lab.drive.transcribe import TranscriptionClient, transcript_job
@@ -248,3 +249,26 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
             raise HTTPException(422, "Chỉ chép lời được tệp âm thanh hoặc video")
         # A job already done names the transcript, which may have been shared differently since.
         return shown_job(svc, transcript_job(svc, job_queue, doc))
+
+    @app.get("/drive/files/{identity}/insights")
+    def insights(request: Request, identity: str, version: str | None = Query(None)):
+        _ctx, svc = resolve(request, "viewer")
+        doc, _detail = _lookup(svc, identity, version)
+        record = read_record(svc.store, doc.id, doc.version)
+        job = last_job(svc, job_queue, record)
+        return {
+            "available": svc.pipeline.reads_images,
+            "insights": record,
+            "job": shown_job(svc, job) if job else None,
+        }
+
+    @app.post("/drive/files/{identity}/insights", status_code=202)
+    def analyze(request: Request, identity: str):
+        _ctx, svc = resolve(request, "editor")
+        doc, detail = _lookup(svc, identity)
+        if detail["my_access"] != "edit":
+            raise HTTPException(403, "Bạn không có quyền sửa tệp này")
+        if not svc.pipeline.reads_images:
+            raise HTTPException(409, "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+        completed_run(svc, doc)  # 409 for a file that was never processed
+        return insight_job(svc, job_queue, doc, again=True)

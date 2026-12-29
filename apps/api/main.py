@@ -187,6 +187,7 @@ def create_app(
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
     web_sources = WebSourceService(job_queue)
+    job_queue.watch(registry)
     maintenance.register(job_queue)
     feature_settings = FeatureSettingsService(settings)
     metrics = MetricsRegistry()

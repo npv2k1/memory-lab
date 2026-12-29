@@ -6,8 +6,10 @@ from collections.abc import Callable
 from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import PipelineConfig
+from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
+from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, insight_job
 from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
@@ -53,6 +55,16 @@ class JobQueue:
         job = self.store.create_job(tenant_id, job_type, payload)
         self.wake(job["id"])
         return job
+
+    def watch(self, registry: TenantContextRegistry) -> None:
+        """Queue the insight job of a file once it is indexed (SWIFT_ML_INSIGHTS)."""
+
+        def indexed(pipeline: DocumentPipeline, identity: str, version: str) -> None:
+            if registry.settings.swift_ml_insights and pipeline.reads_images:
+                services = registry.get(pipeline.tenant_id)
+                insight_job(services, self, pipeline.store.document(identity, version), again=False)
+
+        registry.watch_indexing(indexed)
 
     def wake(self, job_id: str) -> None:
         """Tell workers waiting on Redis; without it they find the job on their next poll."""
@@ -102,6 +114,12 @@ class JobQueue:
                 result = self._transcribe(job, tenant_services, registry.settings)
                 return self.store.update_job(
                     job_id, status="completed", progress=100, result=result, worker_id=wid
+                ) or job
+            if job["job_type"] == ANALYZE_JOB:
+                payload = job["payload"]
+                analyze(tenant_services, payload["document_id"], payload["version"])
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=payload, worker_id=wid
                 ) or job
             raise ValueError(f"Unsupported job_type: {job['job_type']}")
         except Exception as exc:

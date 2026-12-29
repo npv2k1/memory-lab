@@ -138,10 +138,14 @@ class SwiftMLClient:
         data = self._json("generate", "/v1/llm/generate", body=body)
         return self._field(data, "text", str)
 
-    def structured(self, prompt: str, schema: dict, *, instructions: str = "") -> dict:
+    def structured(
+        self, prompt: str, schema: dict, *, instructions: str = "", max_tokens: int | None = None
+    ) -> dict:
         body: dict[str, Any] = {"prompt": prompt, "schema": schema, "provider": "on_device"}
         if instructions:
             body["instructions"] = instructions
+        if max_tokens is not None:
+            body["maxTokens"] = max_tokens
         data = self._json("structured", "/v1/llm/structured", body=body)
         try:
             value = json.loads(self._field(data, "json", str))

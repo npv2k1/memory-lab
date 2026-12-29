@@ -69,6 +69,14 @@ class TenantContextRegistry:
         self.max_cached_tenants = max_cached_tenants
         self._lock = threading.RLock()
         self._cache: OrderedDict[str, TenantServices] = OrderedDict()
+        self._on_indexed: Callable[[DocumentPipeline, str, str], None] | None = None
+
+    def watch_indexing(self, callback: Callable[[DocumentPipeline, str, str], None]) -> None:
+        """Set ``on_indexed`` of the pipeline of every tenant, those built later included."""
+        with self._lock:
+            self._on_indexed = callback
+            for services in (self.default_services, *self._cache.values()):
+                services.pipeline.on_indexed = callback
 
     def get(self, tenant_id: str) -> TenantServices:
         safe_id = tenant_id.strip().lower() or self.settings.default_tenant_id
@@ -106,6 +114,7 @@ class TenantContextRegistry:
             )
             pipeline.trash_days = self.settings.document_trash_days
             pipeline.max_index_bytes = self.settings.max_index_bytes
+            pipeline.on_indexed = self._on_indexed
             memory = MemoryService(
                 store,
                 emb,

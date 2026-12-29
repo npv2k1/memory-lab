@@ -19,7 +19,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.drive import access, activity
+from memory_lab.drive import access, activity, insights
 from memory_lab.drive.access import Forbidden, Level, chain, person, subtree
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.knowledge.service import KnowledgeService
@@ -594,8 +594,10 @@ class DriveService:
         recursive: bool = False,
         q: str = "",
         kind: Kind | None = None,
+        ranges: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """One folder, or the root of a space. ``q`` and ``kind`` narrow the files."""
+        """One folder, or the root of a space. ``q``, ``kind`` and ``ranges`` (date and amount ranges of
+        the quick data, see ``insights.matches``) narrow the files."""
         view = self.view()
         folder = view.folder(folder_id) if folder_id else None
         if folder:
@@ -606,6 +608,7 @@ class DriveService:
         # None = no limit on the place.
         places = {folder_id} if not recursive else subtree(view.folders, folder_id) if folder_id else None
         wanted = _fold(q.strip())
+        ranged = ranges is not None and any(value is not None for value in ranges.values())
         files = []
         for docs in view.files.values():
             current = docs[-1]
@@ -616,6 +619,8 @@ class DriveService:
             if wanted not in _fold(current.filename):
                 continue
             if kind and file_kind(current.filename, current.mime_type) != kind:
+                continue
+            if ranged and not insights.matches(self.store, current.id, current.version, **ranges):
                 continue
             files.append(self._file(view, current))
         children = [

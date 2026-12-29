@@ -35,6 +35,7 @@ from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
+from memory_lab.drive.insights import record_key
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
@@ -115,6 +116,8 @@ class DocumentPipeline:
         self.graph: DocumentGraph = graph or FileGraphStore(store)
         self.trash_days = 30
         self.max_index_bytes = 50 * 1024 * 1024
+        # Called with (pipeline, document_id, version) after a version was indexed, e.g. to queue more work.
+        self.on_indexed: Callable[[DocumentPipeline, str, str], None] | None = None
 
     def configure_embedding(self, embedding: EmbeddingProvider, embedding_identity: str) -> None:
         """Hot-swap the active embedding provider and namespace without restarting."""
@@ -242,7 +245,12 @@ class DocumentPipeline:
             finally:
                 self._catch_up(identity, document_version)
             span.update(pipeline_run_id=manifest.get("pipeline_run_id"), chunk_count=manifest.get("chunk_count"))
-            return manifest
+        if self.on_indexed:
+            try:
+                self.on_indexed(self, identity, document_version)
+            except Exception:  # the file is indexed: follow-up work must not turn that into a failure
+                logger.exception("on_indexed_failed", extra={"document_id": identity})
+        return manifest
 
     def _process(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
         doc, config, spec, run_id = self._validate_and_spec(identity, document_version, config)
@@ -822,6 +830,8 @@ class DocumentPipeline:
             for version in versions:
                 self._delete_from_graph(document_id=identity, version=version)
 
+        for doc in documents:  # before the metadata, so a repeated purge still finds them
+            self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
         self.store.delete_versions(documents)
         for identity in doomed:  # empty parent folders
             root = self.store.path(f"documents/{identity}")

@@ -62,6 +62,7 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | `GET /drive/files/{id}/citations` | viewer | các tìm kiếm **của chính người gọi** có trả về tệp: `[{query, chunk_id, chunk_index, heading, at}]` |
 | `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp, tối đa 500 tệp mỗi lần → 201 `{folder: Folder, files: n, file_ids: string[], skipped: [{name, reason}]}`. Không có tệp nào mới: 409, không tạo thư mục |
 | `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
+| `GET`, `POST /drive/files/{id}/insights` | viewer, editor | Phân tích tài liệu, xem [bên dưới](#phân-tích-tài-liệu-swift-ml) |
 | `GET /drive/members` | viewer | `Person[]` có `role` |
 | `GET /drive/{files\|folders\|spaces}/{id}/access` | viewer | `Sharing` |
 | `PUT /drive/{files\|folders\|spaces}/{id}/access` | editor | body `{access: AccessPolicy \| null}` → `Sharing` |
@@ -145,6 +146,7 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 | `SWIFT_ML_TIMEOUT_S` | `60` | Thời gian chờ mỗi request, tính bằng giây |
 | `SWIFT_ML_LANGUAGES` | `vi-VT,en-US` | Ngôn ngữ nhận dạng chữ; đổi thì lần xử lý sau tạo run mới |
 | `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
+| `SWIFT_ML_INSIGHTS` | `true` | Tự phân tích tệp sau khi lập chỉ mục; chỉ có tác dụng khi đã đặt `SWIFT_ML_BASE_URL` |
 
 ## Ảnh, bản scan và mã QR (swift-ml)
 
@@ -173,3 +175,63 @@ Lần xử lý ảnh hoặc PDF scan bị đánh dấu lỗi kèm thông báo; x
 - Mã QR không bao giờ được mở hay tải. Nội dung bắt đầu bằng `otpauth://` hoặc `otpauth-migration://` được lưu là `<scheme>[đã che]` (ví dụ `otpauth://[đã che]`); trong mã `WIFI:`, mật khẩu (`P:`) và khoá (`K:`) được lưu là `[đã che]`, kể cả phần đứng sau mà không phải một trường `WIFI` đã biết (mã viết sai thì che dư còn hơn để lộ).
 - Chỉ nội dung mã được che. Mật khẩu in thành chữ trên ảnh vẫn được đọc và tìm được, và tệp gốc vẫn còn nguyên mã QR với người được xem tệp.
 - Nội dung đọc ra đi theo quyền, thùng rác và tenant của tệp. Nhật ký hành động không ghi nội dung tài liệu, chữ đọc được hay nội dung mã QR.
+
+## Phân tích tài liệu (swift-ml)
+
+Mỗi phiên bản tệp đã xử lý có thể được phân tích một lần: dữ liệu nhanh (ngày, tiền, điện thoại, email, địa chỉ, mã), loại tài liệu và các trường, tóm tắt và nhãn gợi ý. Việc này chạy trong job nền `analyze`, không chạy trong request, và không đổi trạng thái tìm kiếm của tệp.
+
+### Khi nào chạy
+
+- Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt. Xử lý lại cùng phiên bản không chạy lại phân tích đã xong; phân tích thất bại thì được xếp lại.
+- `POST /drive/files/{id}/insights` (nút “Phân tích”, “Thử lại”, “Phân tích lại”) luôn chạy lại, trừ khi đang có job cho phiên bản đó. Tệp chưa từng xử lý: 409.
+- Tệp cũ không tự được phân tích.
+
+### API
+
+| Lời gọi | Vai trò | Kết quả |
+|---|---|---|
+| `GET /drive/files/{id}/insights?version=` | viewer | `{available: bool, insights: Insights \| null, job: Job \| null}` |
+| `POST /drive/files/{id}/insights` | editor | 202 job; phải sửa được tệp. Chưa cấu hình hoặc tệp chưa xử lý: 409 |
+| `GET /drive?...&date_from=&date_to=&amount_min=&amount_max=` | viewer | `Listing` chỉ còn các tệp có ngày trong khoảng và có số tiền (đồng) trong khoảng. Ngày dạng `YYYY-MM-DD` |
+
+Quyền, thùng rác và tenant theo tệp. Xoá hẳn một phiên bản thì xoá bản ghi của nó.
+
+Bộ lọc chỉ xét dữ liệu nhanh của phiên bản hiện tại; tệp chưa phân tích bị loại khỏi kết quả. Mỗi request lọc tốn một `stat` cho mỗi tệp còn lại sau các bộ lọc khác; mỗi bản ghi chỉ được đọc lại khi nó thay đổi (bộ nhớ đệm trong tiến trình, tối đa 20.000 bản ghi).
+
+### Bản ghi
+
+`drive/insights/{id}-{version}.json`, `schema: 1`. Thêm trường mới không cần đổi `schema`.
+
+```ts
+type Insights = {
+  schema: 1; document_id: string; version: string; job_id: string | null;
+  quick: null | {
+    dates: Entry<string>[]; money: (Entry<number> & { currency: 'VND' | 'USD' | null })[];
+    phones: Entry<string>[]; emails: Entry<string>[]; addresses: Entry<string>[];
+    codes: { symbology: string; payload: string; page: number | null }[];  // đã che như ở trên
+  };
+  doc_type: 'hoa_don' | 'hop_dong' | 'bien_lai' | 'khac' | null;
+  fields: Record<string, Field>;
+  items: Record<'name' | 'quantity' | 'amount', Field>[];  // chỉ hóa đơn; dòng thiếu cột thì thiếu khoá
+  needs_review: ('total_mismatch' | 'missing_total' | 'empty_cell' | 'value_not_in_source' | 'partial')[];
+  summary: string | null; summary_partial: boolean;
+  suggested_tags: string[];  // chỉ là gợi ý; nhãn của tệp chỉ đổi khi người dùng bấm
+  analyzed_at: string | null;  // null: chưa xong
+};
+type Entry<T> = { text: string; value: T | null; page: number | null };  // value null = mơ hồ
+type Field = { value: string | number; in_source: boolean; page: number | null };
+```
+
+Trường theo loại:
+
+- `hoa_don`: `invoice_number`, `date`, `seller`, `buyer`, `total`, `tax`, `discount`, kèm `items`.
+- `bien_lai`: `receipt_number`, `date`, `payer`, `payee`, `total`, `description`.
+- `hop_dong`: `contract_number`, `subject`, `party_a`, `party_b`, `signed_date`, `effective_date`, `end_date`, `total`.
+
+### Cách đọc
+
+- Trang đọc bằng Vision lấy ngày, tiền, điện thoại, email, địa chỉ từ bộ nhận dạng của Apple. Trang và tệp có chữ sẵn dùng biểu thức chính quy, không lấy địa chỉ. Ngày hiểu là ngày/tháng/năm; tiền chỉ thành số đồng khi đơn vị rõ (`125.000 đ`, `125,000 VND`, `1,5 triệu`). Mơ hồ (`15/03/26`, `1,500 triệu`, ngoại tệ) thì giữ chữ gốc và để `value` trống.
+- `needs_review`: tổng các dòng khác tổng tiền (chấp nhận cả cách cộng thuế trừ giảm giá), thiếu tổng tiền, bảng có ô trống dưới dòng tiêu đề (dịch vụ hay đọc sót số một chữ số), giá trị không thấy trong tài liệu, hoặc chỉ đọc được một phần.
+- Mô hình có 8.192 token cho cả vào và ra. Tài liệu dài được chia theo `token-count`, tối đa 6 phần (trường lấy từ 3 phần đầu), tối đa 12 lời gọi LLM mỗi tệp. Quá 6 phần thì `summary_partial`; loại có trường mà quá 3 phần, hoặc câu trả lời bị cắt vì hết giới hạn token, thì `partial`. Dưới 40 ký tự thì không gọi LLM.
+- Chỉ dùng `on_device`. Chữ của tài liệu nằm giữa hai dấu phân cách và được dặn là dữ liệu; câu trả lời chỉ ghi vào bản ghi, không kích hoạt hành động nào. Dù vậy, chữ cố ý gài trong tài liệu vẫn có thể làm sai loại, tóm tắt và nhãn gợi ý của chính tài liệu đó.
+- LLM lỗi: dữ liệu nhanh vẫn được giữ, job thất bại kèm lý do, bấm “Thử lại” để làm tiếp.

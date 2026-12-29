@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Callable
+from datetime import date
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -73,9 +74,17 @@ def register(
         recursive: bool = Query(False),
         q: str = Query("", max_length=200),
         kind: Kind | None = Query(None),
+        date_from: date | None = Query(None),
+        date_to: date | None = Query(None),
+        amount_min: int | None = Query(None, ge=0),
+        amount_max: int | None = Query(None, ge=0),
     ):
         _ctx, svc = resolve(request, "viewer")
-        return svc.drive.listing(bank_id, folder_id, recursive=recursive, q=q, kind=kind)
+        ranges = {
+            "date_from": date_from and date_from.isoformat(), "date_to": date_to and date_to.isoformat(),
+            "amount_min": amount_min, "amount_max": amount_max,
+        }
+        return svc.drive.listing(bank_id, folder_id, recursive=recursive, q=q, kind=kind, ranges=ranges)
 
     # --- Folders ---
 
