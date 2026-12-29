@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     swift_ml_languages: str = "vi-VT,en-US"  # recognition languages for document reading
     swift_ml_max_parallel: int = Field(default=4, ge=1, le=16)  # requests at once per process
     swift_ml_insights: bool = True  # analyse files after indexing, when swift-ml is configured
+    photo_cache_max_bytes: int = Field(default=512 * 1024**2, ge=0)  # derived views of images, per tenant
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"

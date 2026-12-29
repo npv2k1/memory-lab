@@ -10,6 +10,7 @@ from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
 from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, automatic, insight_job
+from memory_lab.drive.photos import JOB_TYPE as PHOTO_JOB, analyze_photo, is_photo, photo_job
 from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
@@ -56,10 +57,11 @@ class JobQueue:
         return job
 
     def watch(self, registry: TenantContextRegistry) -> None:
-        """Queue the insight job of a file once it is indexed (SWIFT_ML_INSIGHTS)."""
+        """Queue the insight job (SWIFT_ML_INSIGHTS) and the photo job of a file once it is indexed."""
 
         def indexed(pipeline: DocumentPipeline, identity: str, version: str) -> None:
             self._analyze_by_itself(registry, pipeline, identity, version)
+            self._photo_by_itself(registry, pipeline, identity, version)
 
         registry.watch_indexing(indexed)
 
@@ -71,6 +73,15 @@ class JobQueue:
             doc = pipeline.store.document(identity, version)
             if automatic(doc):
                 insight_job(registry.get(pipeline.tenant_id), self, doc, again=False)
+
+    def _photo_by_itself(
+        self, registry: TenantContextRegistry, pipeline: DocumentPipeline, identity: str, version: str
+    ) -> None:
+        """Queue the fingerprint and quality hints of an image that has none yet."""
+        if pipeline.reads_images:
+            doc = pipeline.store.document(identity, version)
+            if is_photo(doc):
+                photo_job(registry.get(pipeline.tenant_id), self, doc, again=False)
 
     def wake(self, job_id: str) -> None:
         """Tell workers waiting on Redis; without it they find the job on their next poll."""
@@ -136,6 +147,12 @@ class JobQueue:
                 except Exception:
                     logger.warning("reanalyze_not_queued", extra={"job_id": job_id}, exc_info=True)
                 return done
+            if job["job_type"] == PHOTO_JOB:
+                payload = job["payload"]
+                analyze_photo(tenant_services, payload["document_id"], payload["version"])
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=payload, worker_id=wid
+                ) or job
             raise ValueError(f"Unsupported job_type: {job['job_type']}")
         except Exception as exc:
             logger.exception("worker_job_failed", extra={"job_id": job_id, "tenant_id": job["tenant_id"]})

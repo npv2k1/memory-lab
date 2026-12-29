@@ -1,4 +1,5 @@
-"""Maintenance commands: ``memory-lab migrate-blobs`` and ``reindex-catalog`` (S3), and ``rebuild-graph`` (Neo4j)."""
+"""Maintenance commands: ``memory-lab migrate-blobs`` and ``reindex-catalog`` (S3), ``rebuild-graph`` (Neo4j)
+and ``rebuild-photos`` (the Qdrant collection of image fingerprints)."""
 
 import argparse
 import gzip
@@ -10,12 +11,14 @@ from pathlib import Path
 from memory_lab.core.config import Settings
 from memory_lab.core.contracts import BlobStore
 from memory_lab.core.models import Document
+from memory_lab.drive import photos
 from memory_lab.enterprise.tenant_registry import tenant_blobs
 from memory_lab.storage.blob import build_blob_store
 from memory_lab.storage.filesystem.mime import sniff_mime
 from memory_lab.storage.filesystem.folders import FolderStore
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.graph.rebuild import rebuild_graph
+from memory_lab.storage.qdrant.index import QdrantIndex, create_qdrant_client
 
 
 def _open_store(settings: Settings, blob_store: BlobStore, tenant_id: str) -> FileStore:
@@ -101,6 +104,20 @@ def reindex_catalog(settings: Settings, blob_store: BlobStore) -> dict[str, int]
     return counts
 
 
+def rebuild_photos(settings: Settings) -> dict[str, int]:
+    """Fill the image fingerprint collections from the records in DATA_DIR, without calling swift-ml."""
+    client = create_qdrant_client(settings.qdrant_url)
+    tenants = [settings.default_tenant_id, *(p.name for p in sorted(settings.data_dir.glob("tenants/*")) if p.is_dir())]
+    counts = {"photos": 0}
+    for tenant_id in tenants:
+        default = tenant_id == settings.default_tenant_id
+        store = FileStore(settings.data_dir if default else settings.data_dir / "tenants" / tenant_id)
+        collection = settings.qdrant_collection if default else f"{settings.qdrant_collection}_t_{tenant_id}"
+        counts["photos"] += photos.restore(store, QdrantIndex(client, collection), tenant_id)
+    client.close()
+    return counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="memory-lab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -116,6 +133,7 @@ def main() -> None:
         "results of a model are kept. The API needs no stop or restart, it re-reads changed files, but it must "
         "already run this version; storing memories waits while a bank is rewritten",
     )
+    commands.add_parser("rebuild-photos", help="fill the image fingerprint collections again from DATA_DIR")
     args = parser.parse_args()
 
     settings = Settings()
@@ -123,6 +141,8 @@ def main() -> None:
         if not settings.neo4j_url:
             parser.error("Neo4j is not configured: set NEO4J_URL")
         counts = rebuild_graph(settings, dry_run=args.dry_run, reextract=args.reextract)
+    elif args.command == "rebuild-photos":
+        counts = rebuild_photos(settings)
     else:
         blob_store = build_blob_store(settings)
         if blob_store is None:

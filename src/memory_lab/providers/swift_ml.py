@@ -39,6 +39,8 @@ class SwiftMLError(RuntimeError):
     """Raised when swift-ml is not configured, unreachable, or returns an unusable response."""
 
     safe_to_log = True  # status and error code only, never the server's text
+    status: int | None = None  # of the refusal, when the server answered
+    code: str = ""
 
 
 class SwiftMLClient:
@@ -331,4 +333,7 @@ def _refusal(response: httpx.Response) -> SwiftMLError:
         text += f" ({code})"
     if response.status_code == 413:
         text += ": tệp quá lớn đối với dịch vụ"
-    return SwiftMLError(text)
+    error = SwiftMLError(text)
+    error.status = response.status_code
+    error.code = code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
+    return error

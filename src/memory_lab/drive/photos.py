@@ -1,0 +1,372 @@
+"""Photo library: fingerprints, quality hints and derived views of images (UC11-UC14).
+
+One record per version at ``drive/photos/{id}-{version}.json``, written by the ``photo`` job. It keeps
+the fingerprint, so the Qdrant collection can be filled again without asking swift-ml. Derived views are a
+size-limited cache keyed by content hash and operation; nothing here changes or removes an original.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import os
+import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from PIL import Image
+
+from memory_lab.core.models import Document, utc_now_iso
+from memory_lab.documents.images import scaled
+from memory_lab.drive.insights import shown_state
+from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
+from memory_lab.storage.filesystem.mime import READABLE_IMAGES, file_kind
+from memory_lab.storage.filesystem.store import FileStore
+from memory_lab.storage.qdrant.index import QdrantIndex
+
+if TYPE_CHECKING:
+    from memory_lab.enterprise.jobs import JobQueue
+    from memory_lab.enterprise.tenant_registry import TenantServices
+
+logger = logging.getLogger(__name__)
+
+JOB_TYPE = "photo"
+NAMESPACE = "photos"  # its own collection, next to those of the text embeddings
+VECTOR_SIZE = 768
+FINGERPRINT_EDGE = 360  # one size for every image: otherwise a resized copy scores far lower
+# Cosine of two fingerprints, measured on synthetic images (docs/drive.md, "Kho ảnh").
+DUPLICATE_SCORE = 0.99
+SIMILAR_SCORE = 0.85
+MAX_SIMILAR = 20
+FIRST_CANDIDATES = 100  # more are fetched while hidden ones leave the list short
+BLUR_CONFIDENCE = 0.9
+TILT_DEGREES = (3.0, 45.0)  # beyond that the picture is turned, not crooked
+SKIPPED_STATUS = (404, 415, 422, 501)  # the server cannot say this about this image
+REFUSALS = {"no_foreground": "Ảnh không có chủ thể rõ ràng", "no_document": "Không tìm thấy trang giấy trong ảnh"}
+THUMBNAIL_EDGE = 320
+OPERATIONS = ("scan", "cutout", "thumbnail")
+_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png"}
+
+
+class Refused(Exception):
+    """swift-ml cannot make this view of this image; the message says why."""
+
+
+def is_photo(doc: Document) -> bool:
+    return doc.mime_type in READABLE_IMAGES and file_kind(doc.filename, doc.mime_type) == "image"
+
+
+def record_key(identity: str, version: str) -> str:
+    return f"drive/photos/{identity}-{version}.json"
+
+
+def read_record(store: FileStore, identity: str, version: str) -> dict[str, Any] | None:
+    try:
+        return store.get(record_key(identity, version))
+    except FileNotFoundError:
+        return None
+
+
+def _point_id(tenant_id: str, identity: str, version: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"photo/{tenant_id}/{identity}/{version}"))
+
+
+def _upsert(store: FileStore, index: QdrantIndex, tenant_id: str, identity: str, version: str, vector: list) -> None:
+    """The caller holds the lock of the document."""
+    payload = {"tenant_id": tenant_id, "document_id": identity, "version": version}
+    with store.lock("photos_index"):  # two workers must not both create the collection
+        index.upsert_points([_point_id(tenant_id, identity, version)], [vector], [payload], NAMESPACE)
+
+
+def restore(store: FileStore, index: QdrantIndex, tenant_id: str) -> int:
+    """Fill the collection from the records, without any call to swift-ml."""
+    restored = 0
+    for path in sorted(store.path("drive/photos").glob("*.json")):
+        try:
+            row = store.get(f"drive/photos/{path.name}")
+            identity, version = row["document_id"], row["version"]
+        except (FileNotFoundError, KeyError, ValueError):  # being purged, or damaged
+            continue
+        with store.lock(identity):
+            record = read_record(store, identity, version)
+            if record and record.get("vector"):
+                _upsert(store, index, tenant_id, identity, version, record["vector"])
+                restored += 1
+    return restored
+
+
+def _ensure_index(services: TenantServices) -> None:
+    index = services.pipeline.index
+    if not index.client.collection_exists(index.name(NAMESPACE)):
+        restore(services.store, index, services.tenant_id)
+
+
+def forget(store: FileStore, index: Any, tenant_id: str, documents: list[Document]) -> None:
+    """Purge: the fingerprints, records and derived files of these versions."""
+    if not documents:
+        return
+    if hasattr(index, "delete_points"):
+        try:
+            index.delete_points([_point_id(tenant_id, d.id, d.version) for d in documents], NAMESPACE)
+        except Exception:  # an orphan point is never shown: results are checked against the files
+            logger.warning("qdrant_delete_photo_failed", exc_info=True)
+    for doc in documents:
+        store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
+        for path in store.path("drive/derived").glob(f"{doc.content_hash}-*"):
+            path.unlink(missing_ok=True)
+
+
+# --- Job ---
+
+
+def photo_job(services: TenantServices, queue: JobQueue, doc: Document, *, again: bool) -> dict[str, Any] | None:
+    """The job under way for this version, else a new one. Without ``again`` a finished version is left
+    alone and None is returned."""
+    store = services.store
+    with store.lock(doc.id):
+        store.document(doc.id, doc.version)
+        record = read_record(store, doc.id, doc.version) or {"document_id": doc.id, "version": doc.version}
+        job = last_job(services, queue, record)
+        if job and shown_state(job)["status"] in ("queued", "running"):
+            return job
+        if record.get("analyzed_at") and not again:
+            return None
+        job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
+        store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})
+        return job
+
+
+def last_job(services: TenantServices, queue: JobQueue, record: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not record or not record.get("job_id"):
+        return None
+    return queue.store.get_job(record["job_id"], tenant_id=services.tenant_id)
+
+
+def _number(value: Any) -> float | None:
+    usable = isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if usable else None
+
+
+def analyze_photo(services: TenantServices, identity: str, version: str) -> None:
+    """Fingerprint first, so that it stays when a hint fails; a later job completes the record."""
+    client = services.pipeline.swift_ml
+    if client is None or not client.configured:
+        raise SwiftMLError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+    doc = services.drive.resolve_file(identity, version)
+    if not is_photo(doc):
+        raise ValueError("Tệp không phải ảnh đọc được")
+    content = services.store.raw_path(doc).read_bytes()
+    vector = client.featureprint(*scaled(content, doc.mime_type, FINGERPRINT_EDGE))
+    if len(vector) != VECTOR_SIZE or not all(map(math.isfinite, vector)) or not any(vector):
+        raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ")
+    _ensure_index(services)
+
+    def save(changes: dict[str, Any]) -> None:
+        """A purge holds the same lock, so a purged version gets nothing again."""
+        with services.store.lock(identity):
+            services.store.document(identity, version)  # FileNotFoundError once purged
+            record = read_record(services.store, identity, version) or {"document_id": identity, "version": version}
+            services.store.put(record_key(identity, version), {**record, **changes})
+            if "vector" in changes:
+                _upsert(services.store, services.pipeline.index, services.tenant_id, identity, version, vector)
+
+    save({"vector": vector})
+    metrics: dict[str, float] = {}
+    failure = None
+    for name, ask, key in (
+        ("aesthetics", client.aesthetics, "overallScore"),
+        ("smudge", client.lens_smudge, "confidence"),
+        ("angle", client.horizon, "angleDegrees"),
+    ):
+        try:
+            answer = ask(content, doc.mime_type).get("metrics")
+        except SwiftMLError as exc:
+            if exc.status not in SKIPPED_STATUS:
+                failure = exc
+            continue
+        value = _number(answer.get(key)) if isinstance(answer, dict) else None
+        if value is not None:
+            metrics[name] = value
+    save({"metrics": metrics, "analyzed_at": None if failure else utc_now_iso()})
+    if failure:
+        raise failure
+
+
+def hints(record: dict[str, Any] | None) -> list[str]:
+    metrics = (record or {}).get("metrics") or {}
+    found = []
+    if metrics.get("smudge", 0) >= BLUR_CONFIDENCE:
+        found.append("blurry")
+    if TILT_DEGREES[0] <= abs(metrics.get("angle", 0)) <= TILT_DEGREES[1]:
+        found.append("tilted")
+    return found
+
+
+# --- Similar images ---
+
+
+def similar(services: TenantServices, doc: Document) -> dict[str, Any]:
+    """Visible, current files that look like ``doc``, closest first. Nothing about other files leaves here."""
+    record = read_record(services.store, doc.id, doc.version)
+    if not record or not record.get("vector"):
+        return {"ready": False, "items": [], "best": False}
+    _ensure_index(services)
+    view = services.drive.view()
+    unsearchable = view.access.unsearchable
+    limit = FIRST_CANDIDATES
+    while True:
+        hits = services.pipeline.index.search_points(
+            record["vector"], limit, NAMESPACE, {"tenant_id": services.tenant_id}
+        )
+        found: list[tuple[float, Document]] = []
+        for _point, score, payload in hits:
+            identity = payload.get("document_id")
+            versions = view.files.get(identity)
+            if score < SIMILAR_SCORE or len(found) == MAX_SIMILAR:
+                break
+            if identity == doc.id or identity in unsearchable or not versions:
+                continue
+            if versions[-1].version == payload.get("version"):
+                found.append((score, versions[-1]))
+        if len(found) == MAX_SIMILAR or len(hits) < limit or hits[-1][1] < SIMILAR_SCORE:
+            break
+        limit *= 4
+    best = _best(services.store, [doc, *(other for score, other in found if score >= DUPLICATE_SCORE)])
+    items = [
+        {
+            "id": other.id,
+            "version": other.version,
+            "filename": other.filename,
+            "size_bytes": services.store.raw_info(other)[0],
+            "score": round(min(score, 1.0), 4),
+            "duplicate": score >= DUPLICATE_SCORE,
+            "best": other.id == best,
+            "hints": hints(read_record(services.store, other.id, other.version)),
+        }
+        for score, other in found
+    ]
+    return {"ready": True, "items": items, "best": best == doc.id}
+
+
+def _best(store: FileStore, group: list[Document]) -> str | None:
+    """The one to keep among duplicates: not blurred, then the highest aesthetics score. None without
+    a score for each."""
+    if len(group) < 2:
+        return None
+    ranked = []
+    for doc in group:
+        record = read_record(store, doc.id, doc.version)
+        score = ((record or {}).get("metrics") or {}).get("aesthetics")
+        if score is None:
+            return None
+        ranked.append((("blurry" not in hints(record), score), doc.id))
+    return max(ranked, key=lambda row: row[0])[1]
+
+
+# --- Derived views ---
+
+
+def derived(store: FileStore, client: SwiftMLClient, doc: Document, operation: str, cache_max: int) -> tuple[bytes, str]:
+    """(bytes, mime type) of a view of this version, made on the first request and then cached."""
+    stem = f"drive/derived/{doc.content_hash}-{operation}"
+    if hit := _cached(store, stem):
+        return hit
+    with store.lock(f"derived_{doc.content_hash}_{operation}"):  # one call however many ask at once
+        if hit := _cached(store, stem):
+            return hit
+        content = store.raw_path(doc).read_bytes()
+        try:
+            made, mime = _make(client, content, doc.mime_type, operation)
+        except SwiftMLError as exc:
+            if exc.code not in REFUSALS:
+                raise
+            _keep(store, doc, f"{stem}.{exc.code}", b"", cache_max)  # the same image gets the same answer
+            raise Refused(REFUSALS[exc.code]) from exc
+        if mime not in _EXTENSIONS:
+            raise SwiftMLError("swift-ml không trả về tệp kết quả hợp lệ")
+        _keep(store, doc, f"{stem}.{_EXTENSIONS[mime]}", made, cache_max)
+        return made, mime
+
+
+def _cached(store: FileStore, stem: str) -> tuple[bytes, str] | None:
+    for code, message in REFUSALS.items():
+        if store.path(f"{stem}.{code}").exists():
+            raise Refused(message)
+    for mime, extension in _EXTENSIONS.items():
+        path = store.path(f"{stem}.{extension}")
+        try:
+            content = path.read_bytes()
+            os.utime(path)  # the least recently used goes first
+        except FileNotFoundError:
+            continue
+        return content, mime
+    return None
+
+
+def _keep(store: FileStore, doc: Document, key: str, content: bytes, cache_max: int) -> None:
+    with store.lock(doc.id):
+        store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
+        store.write(key, content)
+    _trim(store.path("drive/derived"), cache_max)
+
+
+def _trim(directory: Path, cache_max: int) -> None:
+    files = []
+    for path in directory.iterdir():
+        if path.name.startswith(".tmp."):  # another view being written
+            continue
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        files.append((stat.st_mtime_ns, stat.st_size, path))
+    total = sum(size for _mtime, size, _path in files)
+    for _mtime, size, path in sorted(files):
+        if total <= cache_max:
+            break
+        path.unlink(missing_ok=True)
+        total -= size
+
+
+def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str) -> tuple[bytes, str]:
+    if operation == "scan":
+        return client.document_scan(content, mime_type)
+    if operation == "cutout":
+        return client.foreground(content, mime_type)
+    small, small_mime = scaled(content, mime_type, 4 * THUMBNAIL_EDGE)
+    if small_mime == "image/heic":
+        raise Refused("Chưa cắt được ảnh thu nhỏ cho ảnh HEIC")
+    annotations = client.saliency(small, small_mime).get("annotations") or []
+    with Image.open(io.BytesIO(small)) as image:
+        crop = image.crop(_square(image.size, [a.get("box") for a in annotations if isinstance(a, dict)]))
+        crop.thumbnail((THUMBNAIL_EDGE, THUMBNAIL_EDGE), Image.Resampling.LANCZOS)
+        buffer = io.BytesIO()
+        crop.save(buffer, "JPEG", quality=90)
+    return buffer.getvalue(), "image/jpeg"
+
+
+def _square(size: tuple[int, int], boxes: list) -> tuple[int, int, int, int]:
+    """A square around the salient boxes (0-1 from the top left), inside the picture."""
+    width, height = size
+    usable = []
+    for box in boxes:
+        if not isinstance(box, dict):
+            continue
+        values = [_number(box.get(key)) for key in ("x", "y", "width", "height")]
+        if None not in values and values[2] > 0 and values[3] > 0:
+            usable.append(values)
+    short = min(width, height)
+    if usable:
+        left = min(x for x, _y, _w, _h in usable) * width
+        top = min(y for _x, y, _w, _h in usable) * height
+        right = max(x + w for x, _y, w, _h in usable) * width
+        bottom = max(y + h for _x, y, _w, h in usable) * height
+        # A little air around the subject, never so small that it is all blur, never outside.
+        side = min(short, max(1, round(max(right - left, bottom - top) * 1.15), short // 3))
+        middle = ((left + right) / 2, (top + bottom) / 2)
+    else:
+        side, middle = short, (width / 2, height / 2)
+    x = min(max(0, round(middle[0] - side / 2)), width - side)
+    y = min(max(0, round(middle[1] - side / 2)), height - side)
+    return x, y, x + side, y + side

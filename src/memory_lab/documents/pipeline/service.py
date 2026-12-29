@@ -36,6 +36,7 @@ from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
 from memory_lab.drive.insights import record_key
+from memory_lab.drive.photos import forget as forget_photos
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
@@ -840,6 +841,7 @@ class DocumentPipeline:
 
         for doc in documents:  # before the metadata, so a repeated purge still finds them
             self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
+        forget_photos(self.store, self.index, self.tenant_id, documents)
         self.store.delete_versions(documents)
         for identity in doomed:  # empty parent folders
             root = self.store.path(f"documents/{identity}")
