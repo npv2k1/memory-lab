@@ -38,6 +38,8 @@ _slots_lock = threading.Lock()
 class SwiftMLError(RuntimeError):
     """Raised when swift-ml is not configured, unreachable, or returns an unusable response."""
 
+    safe_to_log = True  # status and error code only, never the server's text
+
 
 class SwiftMLClient:
     def __init__(

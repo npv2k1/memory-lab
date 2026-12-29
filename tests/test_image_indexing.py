@@ -1,6 +1,8 @@
 import io
 import json
 import socket
+from functools import partial
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -23,6 +25,7 @@ from memory_lab.enterprise.feature_settings import FeatureSettings
 from memory_lab.mcp.__main__ import build_default_mcp_server
 from memory_lab.observability import action_log
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
+from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.storage.filesystem.mime import is_indexable, sniff_mime
 from memory_lab.storage.filesystem.store import FileStore
 from memory_lab.storage.qdrant.index import QdrantIndex
@@ -568,3 +571,61 @@ def test_without_view_access_no_text_code_or_box_is_returned(tmp_path):
     for text in (code, '"boxes":[{', f'"text":"{secret}', f"\\n{secret}"):
         assert text not in hidden
     assert secret not in hidden.replace(f'"query":"{secret}"', "")
+
+
+# --- The action log ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failure", [None, "refused", "unusable", "vector store", "crash"])
+def test_the_action_log_never_holds_document_text_or_codes(tmp_path, monkeypatch, failure):
+    secrets = ("BIMAT-ANH 0912345678", "https://example.test/QR-BIMAT", "BIMAT-VAN-BAN")
+    echoed = " | ".join(secrets)
+
+    def embed(request):
+        texts = json.loads(request.content)["input"]
+        if failure == "refused":  # a validation error quoting what it was given
+            error = {"message": echoed, "type": "invalid_request_error", "input": texts}
+            return httpx.Response(422, json={"error": error, "detail": texts})
+        if failure == "unusable":
+            return httpx.Response(200, json={"data": [{"index": echoed}, {"index": 0}]})
+        return httpx.Response(200, json={"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(texts))]})
+
+    transport = httpx.MockTransport(embed)
+    monkeypatch.setattr(
+        "memory_lab.retrieval.embedding.httpx", SimpleNamespace(Client=partial(httpx.Client, transport=transport))
+    )
+    fake = FakeSwiftML(
+        documents=[note("p", "paragraph", secrets[0])], barcodes=[note("b", "qr", secrets[1], kind="box")]
+    )
+    pipeline = DocumentPipeline(
+        FileStore(tmp_path), OpenAIEmbeddings("http://embed.test", "", "m"),
+        QdrantIndex(QdrantClient(":memory:"), "docs"), "test-model", swift_ml=fake.client(),
+    )
+
+    def broken(*_args, **kwargs):
+        raise (RuntimeError if failure == "crash" else ValueError)(f"{echoed} {kwargs}")
+
+    if failure in ("vector store", "crash"):
+        monkeypatch.setattr(pipeline.index.client, "upsert", broken)
+    action_log.clear()
+    api = api_with(tmp_path, pipeline)
+    for name, content in [("a.png", png()), ("b.txt", secrets[2].encode())]:
+        doc = add(pipeline, name, content)
+        if failure in ("refused", "unusable", "crash"):  # not handled: the server answers 500
+            with pytest.raises((httpx.HTTPStatusError, TypeError, RuntimeError)):
+                api.post(process_url(doc))
+        else:
+            status = api.post(process_url(doc)).status_code
+            assert (status == 200) == (failure is None), status
+
+    answer = api.get("/logs/actions", params={"limit": 1000})
+    written = (tmp_path / "logs" / "actions.jsonl").read_text(encoding="utf-8")
+    spans = [entry for entry in answer.json() if entry["kind"] == "embedding"]
+    assert spans and all("sample" not in span["attrs"] and "response_body" not in span["attrs"] for span in spans)
+    assert all(span["attrs"]["chars"] > 0 for span in spans)
+    if failure == "refused":
+        assert spans[0]["attrs"]["error_code"] == "invalid_request_error"
+        assert spans[0]["attrs"]["http_status"] == 422
+    for text in (written, answer.text):
+        for secret in (*secrets, "BIMAT", "0912345678"):
+            assert secret not in text

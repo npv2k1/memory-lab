@@ -242,7 +242,7 @@ class DocumentPipeline:
 
     def process(self, identity: str, document_version: str, config: PipelineConfig) -> dict:
         with action_log.span(
-            "pipeline", "process", document_id=identity, version=document_version,
+            "pipeline", "process", quiet=True, document_id=identity, version=document_version,
             parser=config.parser, chunker=config.chunker, enrich=config.enrich,
         ) as span:
             try:

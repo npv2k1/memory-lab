@@ -54,6 +54,7 @@ from memory_lab.knowledge.atlas import AtlasSourceFilter, EmbeddingAtlasService
 from memory_lab.knowledge.service import KnowledgeService, KnowledgeSourceFilter, TableViewName
 from memory_lab.mcp.server import MCPServer
 from memory_lab.observability import action_log, set_context
+from memory_lab.observability.action_log import describe_error
 from memory_lab.memory.service import MemoryBankNotFound, MemoryService, validate_bank_id
 from memory_lab.retrieval.embedding import OpenAIEmbeddings
 from memory_lab.memory.classifier import build_memory_classifier
@@ -259,7 +260,7 @@ def create_app(
         try:
             response = await call_next(request)
         except Exception as exc:
-            _log_request(request, 500, started, None, error=f"{type(exc).__name__}: {exc}")
+            _log_request(request, 500, started, None, error=describe_error(exc))
             raise
         _log_request(request, response.status_code, started, None)
         elapsed = time.perf_counter() - started
