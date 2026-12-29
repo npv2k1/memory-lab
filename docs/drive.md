@@ -154,7 +154,7 @@ Chỉ có khi đặt `SWIFT_ML_BASE_URL`; để trống thì mọi thứ như kh
 
 - Ảnh PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF (xét theo nội dung tệp), không quá `MAX_INDEX_BYTES`. SVG, ICO, PSD vẫn chỉ lưu trữ.
 - Ảnh được đọc chữ, bảng, danh sách và mã QR/mã vạch. Ảnh không có chữ và mã thì lấy nhãn nhận diện vật thể.
-- TIFF nhiều trang được đọc từng trang theo thứ tự, mỗi trang có số trang riêng (swift-ml chỉ đọc trang đầu của một tệp nên từng trang được gửi riêng).
+- TIFF nhiều trang được đọc từng trang theo thứ tự, mỗi trang có số trang riêng (swift-ml chỉ đọc trang đầu của một tệp nên từng trang được gửi riêng). Thư mục TIFF được đánh dấu là bản thu nhỏ (`NewSubfileType`) không tính là trang, trừ khi tệp chỉ có bản thu nhỏ.
 - PDF scan: trang cần OCR là trang gần như không có lớp chữ (dưới 20 ký tự) nhưng có ảnh, hoặc có dưới 200 ký tự (dấu chữ ký, chân trang của máy quét) trong khi một ảnh phủ ít nhất 70% diện tích trang. Khi trình đọc là `auto` và có ít nhất một trang như vậy, cả tệp dùng trình đọc `apple`; trang còn lại vẫn lấy từ lớp chữ. PDF khác, PDF mã hoá hoặc hỏng vẫn dùng Docling.
 - Có thể chọn trình đọc `apple` trong Cài đặt hoặc “Xử lý lại với tuỳ chọn”. `apple` chỉ đọc ảnh và PDF, và không dùng được với cách chia đoạn `hybrid` (cách chia `auto` thành `fixed`).
 - Khi `apple` là mặc định (đã lưu trong Cài đặt hoặc từ `.env`) thay vì được chọn cho lần xử lý đó, nó được hiểu là `auto` nếu swift-ml đang tắt, tệp không phải ảnh hay PDF, hoặc cách chia được chọn là `hybrid`: DOCX, Markdown, trang web và bản chép lời vẫn xử lý như thường. Chọn rõ `apple` cho một tệp mà nó không đọc được thì vẫn báo lỗi.
@@ -174,6 +174,7 @@ Lần xử lý ảnh hoặc PDF scan bị đánh dấu lỗi kèm thông báo; x
 - Trình duyệt không hiển thị HEIC và TIFF nên không có xem trước, và do đó không khoanh được đoạn trên ảnh; chữ vẫn tìm được.
 - Chỉ một trang scan là cả tệp PDF dùng trình đọc `apple`: các trang còn lại lấy từ lớp chữ, không qua Docling (không có bố cục, bảng của Docling).
 - Ảnh (hoặc trang TIFF) vượt giới hạn điểm ảnh của Pillow (khoảng 89 triệu) bị từ chối.
+- TIFF hơn 500 trang bị từ chối trước khi gửi trang nào; hãy tách tệp.
 - Mật khẩu, khoá in thành chữ trên ảnh không được che; chỉ nội dung mã mới được che.
 
 ### Riêng tư

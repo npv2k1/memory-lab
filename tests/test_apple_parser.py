@@ -5,8 +5,8 @@ import traceback
 
 import httpx
 import pytest
-from apple_fixtures import SCAN, TYPED, FakeSwiftML, note, pdf, png, tiff
-from PIL import Image
+from apple_fixtures import SCAN, TYPED, FakeSwiftML, note, pdf, png, tiff, tiff_directories
+from PIL import Image, TiffImagePlugin
 
 from memory_lab.documents.parsers import apple
 from memory_lab.documents.parsers.apple import AppleParser, is_scanned_pdf, redact_payload
@@ -543,3 +543,54 @@ def test_a_malformed_annotation_leaves_no_document_text_in_the_traceback(tmp_pat
     with pytest.raises(SwiftMLError) as caught:
         parse(tmp_path, png(), fake)
     assert "BI-MAT-42" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("compression", [None, "tiff_deflate"])
+@pytest.mark.parametrize(("orientation", "turn"), [(6, Image.Transpose.ROTATE_270), (8, Image.Transpose.ROTATE_90)])
+def test_turned_tiff_pages_arrive_upright(tmp_path, orientation, turn, compression):
+    stored = Image.new("L", (300, 100), 255)
+    stored.paste(0, (0, 0, 60, 20))  # one corner, to tell the turns apart
+    buffer = io.BytesIO()
+    stored.save(
+        buffer, "TIFF", save_all=True, append_images=[stored], compression=compression, tiffinfo={274: orientation}
+    )
+    fake = FakeSwiftML(documents=[paragraph("p", "trang")])
+    parsed = parse(tmp_path, buffer.getvalue(), fake, name="a.tif")
+    assert [(p["width"], p["height"]) for p in parsed.artifact["pages"]] == [(100, 300)] * 2
+    for request in fake.calls("documents"):
+        sent = Image.open(io.BytesIO(request.content))
+        assert sent.size == (100, 300)
+        assert sent.convert("L").tobytes() == stored.transpose(turn).tobytes()
+
+
+def test_a_tiff_of_more_than_500_pages_is_refused_before_any_request(tmp_path, monkeypatch):
+    known = TiffImagePlugin.TiffImageFile.n_frames.fget
+
+    def counted(image):
+        assert image._n_frames is not None, "n_frames walks the whole file"
+        return known(image)
+
+    monkeypatch.setattr(TiffImagePlugin.TiffImageFile, "n_frames", property(counted))
+    fake = FakeSwiftML()
+    with pytest.raises(ValueError, match="^Tệp TIFF có hơn 500 trang"):
+        parse(tmp_path, tiff(*[(4, 4)] * 501), fake, name="a.tif")
+    assert not fake.requests
+    assert len(parse(tmp_path, tiff(*[(4, 4)] * 500), fake, name="b.tif").artifact["pages"]) == 500
+
+
+@pytest.mark.parametrize(
+    ("directories", "widths"),
+    [
+        ([((100, 50), None), ((20, 10), 1), ((200, 50), 2), ((20, 10), 3)], [100, 200]),
+        ([((20, 10), 1), ((100, 50), 0)], [100]),  # the file as a whole would be read as its thumbnail
+        ([((100, 50), 1), ((200, 50), 1)], [100, 200]),  # never skip all of them
+    ],
+)
+def test_reduced_copies_in_a_tiff_are_not_pages(tmp_path, directories, widths):
+    parsed = parse(tmp_path, tiff_directories(*directories), FakeSwiftML(documents=by_width), name="a.tif")
+    assert [(b.page, b.text) for b in parsed.blocks] == [(n, f"rộng {w}") for n, w in enumerate(widths, start=1)]
+
+
+def test_thumbnails_do_not_count_toward_the_page_cap(tmp_path):
+    content = tiff_directories(*[((4, 4), None), ((2, 2), 1)] * 300)
+    assert len(parse(tmp_path, content, FakeSwiftML(), name="a.tif").artifact["pages"]) == 300

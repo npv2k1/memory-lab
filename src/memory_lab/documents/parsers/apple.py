@@ -180,16 +180,15 @@ class AppleParser:
 
     def _read_tiff(self, path: Path) -> list[Page]:
         """Every page of a TIFF; the server would read only the first one of the file."""
-        image, count = open_tiff(path)
-        with image:
-            if count == 1:
+        with open_tiff(path) as (image, pages, directories):
+            if directories == 1:
                 return [self._read_image(path.read_bytes(), "image/tiff", 1)]
-            return self._in_order(self._tiff_pages(image, count))
+            return self._in_order(self._tiff_pages(image, pages))
 
-    def _tiff_pages(self, image: Any, count: int) -> Loaded:
-        for number in range(1, count + 1):
+    def _tiff_pages(self, image: Any, pages: list[int]) -> Loaded:
+        for number, index in enumerate(pages, start=1):
             try:
-                frame = read_frame(image, number - 1)
+                frame = read_frame(image, index)
             except ValueError as exc:
                 raise ValueError(f"Trang {number}: {exc}") from exc
             yield number, partial(self._read_scan, frame, number)

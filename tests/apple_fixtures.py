@@ -7,7 +7,7 @@ import json
 import httpx
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
-from PIL import Image
+from PIL import Image, TiffImagePlugin
 
 from memory_lab.providers.swift_ml import SwiftMLClient
 
@@ -78,6 +78,16 @@ def tiff(*sizes, mode="L", compression=None):
     return buffer.getvalue()
 
 
+def tiff_directories(*directories):
+    """A TIFF with one directory per ``(size, NewSubfileType)``; ``None`` leaves the tag out."""
+    buffer = io.BytesIO()
+    with TiffImagePlugin.AppendingTiffWriter(buffer, new=True) as writer:
+        for size, subfile in directories:
+            Image.new("L", size, "white").save(writer, "TIFF", tiffinfo={} if subfile is None else {254: subfile})
+            writer.newFrame()
+    return buffer.getvalue()
+
+
 def image_object(document, page, width, height):
     buffer = io.BytesIO()
     Image.new("RGB", (16, 16), "gray").save(buffer, "JPEG")
@@ -99,9 +109,13 @@ def pdf(*pages):
             if spec.get("form"):
                 scanner = pdfium.PdfDocument.new()
                 scanned = scanner.new_page(width, height)
-                image_object(scanner, scanned, width, covered)
+                # A tenth of the size inside the form, which scales it up: only the form's matrix
+                # says how much of the page the image covers.
+                image_object(scanner, scanned, width / 10, covered / 10)
                 scanned.gen_content()
-                page.insert_obj(scanner.page_as_xobject(0, document).as_pageobject())
+                form = scanner.page_as_xobject(0, document).as_pageobject()
+                form.transform(pdfium.PdfMatrix().scale(10, 10))
+                page.insert_obj(form)
             else:
                 image_object(document, page, width, covered)
         for number, line in enumerate(spec.get("text", [])):

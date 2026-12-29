@@ -11,6 +11,9 @@ from PIL import Image, ImageOps
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_LONG_EDGE = 6000
+MAX_TIFF_PAGES = 500
+MAX_TIFF_DIRECTORIES = 4 * MAX_TIFF_PAGES  # pages and their reduced copies
+_NEW_SUBFILE_TYPE = 254  # TIFF tag; bit 0 marks a reduced-resolution copy
 
 _PASS_THROUGH = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", "TIFF": "image/tiff"}
 _OPENABLE = ("JPEG", "PNG", "TIFF", "WEBP", "GIF", "BMP", "AVIF")
@@ -43,11 +46,36 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
         raise ValueError(_DAMAGED) from exc
 
 
-def open_tiff(path: Path) -> tuple[Image.Image, int]:
-    """A TIFF and how many pages it has. Pages are decoded one at a time by ``read_frame``."""
-    with _readable():
-        image = Image.open(path, formats=("TIFF",))
-        return image, image.n_frames
+@contextmanager
+def open_tiff(path: Path) -> Iterator[tuple[Image.Image, list[int], int]]:
+    """A TIFF, the directories that are its pages, and how many directories it has in all.
+    Pages are decoded one at a time by ``read_frame``."""
+    # Through a handle: from a path Pillow memory-maps uncompressed pages and scrambles the turned ones.
+    with path.open("rb") as handle:
+        with _readable():
+            image = Image.open(handle, formats=("TIFF",))
+        with image:
+            yield image, *_tiff_directories(image)
+
+
+def _tiff_directories(image: Image.Image) -> tuple[list[int], int]:
+    """Reduced-resolution copies are not pages, unless there is nothing else."""
+    pages: list[int] = []
+    copies: list[int] = []
+    total = 0
+    # One seek at a time up to the cap: ``n_frames`` walks the whole of a hostile file, very slowly.
+    while len(pages) <= MAX_TIFF_PAGES and total <= MAX_TIFF_DIRECTORIES:
+        with _readable():
+            try:
+                image.seek(total)
+            except EOFError:
+                break
+            reduced = image.tag_v2.get(_NEW_SUBFILE_TYPE, 0) & 1
+        (copies if reduced else pages).append(total)
+        total += 1
+    if len(pages or copies) > MAX_TIFF_PAGES or total > MAX_TIFF_DIRECTORIES:
+        raise ValueError(f"Tệp TIFF có hơn {MAX_TIFF_PAGES} trang: hãy tách thành các tệp nhỏ hơn")
+    return pages or copies, total
 
 
 def read_frame(image: Image.Image, index: int) -> Image.Image:
