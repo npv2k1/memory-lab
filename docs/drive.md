@@ -424,6 +424,8 @@ Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2
 - Ảnh bị bỏ ra được liệt kê kèm lý do cho quản trị viên. Không gian nhiều hơn 50 ảnh thì ảnh cũ không được nhóm.
 - Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. Mỗi ảnh giữ tối đa 32 khuôn mặt, lớn nhất trước.
 - Yêu cầu này được chờ tới 600 giây và mỗi lúc chỉ một yêu cầu nhóm chạy, để không chiếm hết lượt gọi swift-ml (đặt `SWIFT_ML_MAX_PARALLEL` từ 2 trở lên).
+- Một lần nhóm có thể giữ một worker tới 10 phút, và trong mỗi tiến trình mỗi lúc chỉ một yêu cầu nhóm được gửi. Thời hạn coi job đã chết (một giờ) tính từ lúc job bắt đầu chạy, không tính thời gian chờ trong hàng đợi.
+- Khuôn mặt máy không xếp vào ai (không có `entityId`) thì không thuộc nhóm nào.
 - Câu trả lời có khuôn mặt nhưng không khuôn nào đọc được thì job báo lỗi và giữ nhóm cũ.
 
 ### Ai thấy gì

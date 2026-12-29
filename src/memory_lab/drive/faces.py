@@ -239,7 +239,7 @@ def _group(services: TenantServices, bank_id: str, run: str, wanted) -> bool:
             try:
                 if store.raw_info(doc)[0] > services.pipeline.max_index_bytes:
                     reason = TOO_LARGE
-                else:  # upright, smaller and without EXIF; HEIC goes as it is
+                else:  # upright, smaller and without EXIF; what cannot be decoded comes back as HEIC
                     content, mime = scaled(store.raw_path(doc).read_bytes(), doc.mime_type, SEND_EDGE)
                     if mime == "image/heic":  # could not be decoded: it would go as it is, EXIF and all
                         reason = UNCONVERTED
@@ -305,19 +305,24 @@ def _box(value: Any) -> Record | None:
 
 
 def _clusters(answer: dict, sent: list[Document]) -> dict[str, list[tuple[Document, Record]]]:
-    """The faces of each entity. Only the image, the entity and the box are read; the rest is dropped."""
+    """The faces of each entity. Only the image, the entity and the box are read; the rest is dropped.
+    The contract makes the entity optional: a face without one is in no group."""
     found = answer.get("faces")
     if not isinstance(found, list):
         raise SwiftMLError("swift-ml không trả về danh sách khuôn mặt hợp lệ")
     by_asset = {str(number): doc for number, doc in enumerate(sent)}
     usable: dict[str, list[tuple[str, Record]]] = {}  # asset -> (entity, box)
+    readable = False
     for face in found:
         if not isinstance(face, dict):
             continue
         asset, entity, box = face.get("assetId"), face.get("entityId"), _box(face.get("box"))
-        if isinstance(asset, str) and isinstance(entity, str) and entity and box and asset in by_asset:
+        if not isinstance(asset, str) or asset not in by_asset or not box:
+            continue
+        readable = True
+        if isinstance(entity, str) and entity:
             usable.setdefault(asset, []).append((entity, box))
-    if found and not usable:  # an answer in another shape must not wipe the previous groups
+    if found and not readable:  # an answer in another shape must not wipe the previous groups
         raise SwiftMLError("swift-ml trả về khuôn mặt không đọc được")
     clusters: dict[str, list[tuple[Document, Record]]] = {}
     for asset, faces in usable.items():

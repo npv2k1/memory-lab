@@ -82,7 +82,7 @@ export function openFaceSheet(space: Space): void {
   let open = true;
   let busy = false;
   let groups: Group[] = [];
-  const drawn = { left: '', groups: '' };
+  const drawn: { left: string | null; groups: string | null } = { left: null, groups: null }; // null: not drawn yet
 
   dialog.closed.then(() => {
     open = false;
@@ -138,7 +138,7 @@ export function openFaceSheet(space: Space): void {
       for (const name of ['intro', 'why']) part(name).hidden = true;
       part('left').replaceChildren();
       part('groups').replaceChildren();
-      drawn.left = drawn.groups = '';
+      drawn.left = drawn.groups = null;
     }
   }
 

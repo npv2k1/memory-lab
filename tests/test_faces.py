@@ -601,6 +601,17 @@ def test_an_answer_without_a_usable_face_keeps_the_previous_groups(app):
     assert job_status(app, job) == "failed" and members(shown(app)) == [BLUE, RED]
 
 
+def test_faces_without_a_group_of_their_own_make_no_group_and_no_failure(app):
+    album(app)
+    run(app)
+    box = {"x": 0.1, "y": 0.1, "width": 0.5, "height": 0.5}
+    app.fake.broken["cluster"] = httpx_ok(
+        {"faces": [{"faceId": str(n), "assetId": str(n), "box": box} for n in range(3)], "entities": []}
+    )
+    job = run(app)
+    assert job_status(app, job) == "completed" and shown(app)["groups"] == []
+
+
 def test_boxes_stay_inside_the_picture_and_are_limited_per_image(app, monkeypatch):
     monkeypatch.setattr(faces, "MAX_FACES_PER_IMAGE", 2)
     album(app)
