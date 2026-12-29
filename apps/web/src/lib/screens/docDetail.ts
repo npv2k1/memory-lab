@@ -223,7 +223,7 @@ function menuItems(loaded: Loaded): MenuItem[] {
 }
 
 async function reprocessWithOptions(doc: view.Detail['document']) {
-  const config = await askReprocessOptions(doc.filename);
+  const config = await askReprocessOptions([doc]);
   if (config) startProcessing(doc.id, doc.version, doc.filename, config);
 }
 

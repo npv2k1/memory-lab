@@ -380,7 +380,7 @@ async function reprocess(targets: DriveFile[], withOptions: boolean): Promise<vo
   if (!targets.length) return;
   let config: ProcessConfig | object = {};
   if (withOptions) {
-    const chosen = await askReprocessOptions(targets.length === 1 ? targets[0].filename : `${targets.length} tệp`);
+    const chosen = await askReprocessOptions(targets);
     if (!chosen) return;
     config = chosen;
   }

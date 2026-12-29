@@ -53,7 +53,7 @@ export async function editTags(file: DriveFileDetail, changed: () => void): Prom
 /** Index a file for the first time, or again with chosen options. Progress arrives through runs.onRunChange. */
 export async function process(file: DriveFileDetail): Promise<void> {
   const again = file.search.state === 'searchable' || file.search.state === 'excluded';
-  const config = again ? await askReprocessOptions(file.filename) : {};
+  const config = again ? await askReprocessOptions([file]) : {};
   if (config) await startProcessing(file.id, file.version, file.filename, config);
 }
 
