@@ -232,11 +232,27 @@ function applyRole() {
   updateSaveBar();
 }
 
+/** The Apple parser can be picked only when the server has it. */
+function allowAppleParser(on: boolean) {
+  $select('feat-parser').querySelector<HTMLOptionElement>('option[value="apple"]')!.disabled = !on;
+}
+
+/** The Apple parser does not do Docling's structural chunking: the field just changed wins. */
+function matchParserAndChunker(changed: EventTarget | null) {
+  const parser = $select('feat-parser');
+  const chunker = $select('feat-chunker');
+  if (parser.value !== 'apple' || chunker.value !== 'hybrid') return;
+  if (changed === parser) chunker.value = 'auto';
+  else if (changed === chunker) parser.value = 'docling';
+}
+
 function renderDriveLimits(s: DriveSettings) {
+  allowAppleParser(Boolean(s.swift_ml));
   const rows: [string, string][] = [
     ['Tải lên tối đa mỗi tệp', formatBytes(s.max_upload_bytes)],
     ['Lập chỉ mục tối đa mỗi tệp', formatBytes(s.max_index_bytes)],
     ['Chép lời âm thanh và video', s.transcription ? 'Đã bật' : 'Chưa cấu hình (TRANSCRIBE_BASE_URL, TRANSCRIBE_MODEL)'],
+    ['Đọc ảnh, bản scan và mã QR', s.swift_ml ? 'Đã bật' : 'Chưa cấu hình (SWIFT_ML_BASE_URL)'],
     ['Đăng nhập', s.auth_enabled ? 'Bắt buộc' : 'Không bật'],
     ['Bạn', `${s.me.name} · ${ROLES[s.my_role] ?? s.my_role}`],
   ];
@@ -396,6 +412,7 @@ function forget() {
   savedFeatures = null;
   overridden = false;
   applyRole();
+  allowAppleParser(false);
   $('emb-settings-form').hidden = true;
   $('emb-test-result').textContent = '';
   $('emb-active-summary').textContent = '';
@@ -445,7 +462,8 @@ function initFeatureForm() {
     });
   });
   form.addEventListener('input', updateSaveBar);
-  form.addEventListener('change', () => {
+  form.addEventListener('change', (ev) => {
+    matchParserAndChunker(ev.target);
     updateFeatureKeyWarning();
     updateSaveBar();
   });

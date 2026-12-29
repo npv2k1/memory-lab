@@ -89,6 +89,7 @@ Mô hình, API và cấu trúc dữ liệu đầy đủ: [docs/drive.md](docs/dr
 
 - Lưu được mọi loại tệp tới `MAX_UPLOAD_BYTES` (512 MB; `apps/web/nginx.conf` đặt `client_max_body_size` theo số này, đổi thì sửa cả hai).
 - Đọc vào tìm kiếm: PDF, DOCX, Markdown, text, HTML và mã nguồn, không quá `MAX_INDEX_BYTES` (50 MB). Tệp khác là **Chỉ lưu trữ**: vẫn có phiên bản, chia sẻ, xem trước.
+- `SWIFT_ML_BASE_URL` (dịch vụ swift-ml trên máy Mac): đọc thêm ảnh, PDF scan và mã QR; để trống thì tắt. Cấu hình và lưu ý riêng tư: [docs/drive.md](docs/drive.md#ảnh-bản-scan-và-mã-qr-swift-ml).
 - `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY`: API chép lời kiểu OpenAI (`POST /audio/transcriptions`); để trống thì tắt.
 - Quyền: tệp thừa hưởng từ thư mục rồi không gian, không nơi nào đặt thì mọi người trong tenant được sửa. Chủ sở hữu tệp và `admin` luôn sửa được, `viewer` chỉ xem. Không có quyền xem thì API trả `404` và tệp vắng khỏi tìm kiếm, đoạn trích, Tri thức và MCP; có quyền xem mà sửa thì `403`.
 - `AUTH_MODE=disabled`: mọi người đều là admin, quyền được lưu nhưng **chưa có tác dụng**.
@@ -103,7 +104,7 @@ Mô hình, API và cấu trúc dữ liệu đầy đủ: [docs/drive.md](docs/dr
 - `POST /documents/{id}/restore?version=...` lấy lại từ thùng rác. Tải lên lại đúng file đó cũng khôi phục. Trang web bạn bỏ vào thùng rác thì nguồn web không tải lại chừng nào nó còn ở đó; muốn bỏ hẳn thì xoá nguồn.
 - `GET /storage/usage` dung lượng, số tài liệu và số đoạn của tenant, chia theo bank, loại tệp và nguồn.
 - `GET /documents/{id}/versions/{version}/source` mở file gốc, hỗ trợ `Range`: PDF (`#page=N` nhảy tới trang), văn bản, ảnh bitmap, video và âm thanh xem ngay trong trình duyệt; HTML, SVG và loại khác thì tải xuống; `?download=true` luôn tải xuống; `?presign=true` chuyển hướng tới link S3 có chữ ký (khi dùng S3).
-- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|text","chunker":"auto|fixed|hybrid|heading|code","size_unit":"tokens|chars","chunk_size":512,"overlap":64,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; gửi `chunk_size` hoặc `overlap` mà không có `size_unit` thì tính theo ký tự như trước; đoạn không đổi so với lần xử lý gần nhất của tài liệu thì dùng lại vector (`reused_vectors` trong manifest); hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
+- `POST /documents/{id}/versions/{version}/process` JSON `{"parser":"auto|docling|apple|text","chunker":"auto|fixed|hybrid|heading|code","size_unit":"tokens|chars","chunk_size":512,"overlap":64,"enrich":true,"contextual_header":true}`, trường nào bỏ trống thì lấy từ trang Cài đặt; gửi `chunk_size` hoặc `overlap` mà không có `size_unit` thì tính theo ký tự như trước; đoạn không đổi so với lần xử lý gần nhất của tài liệu thì dùng lại vector (`reused_vectors` trong manifest); hỗ trợ `?background=true` (trả `202` + chạy nền cập nhật tiến độ) và `?async_mode=true` (đẩy vào worker queue).
 - `POST /sources/web` JSON `{"url","max_depth":0,"max_pages":20,"refresh_interval_hours":null,"bank_id","tags"}` nạp một trang web, trả `202 {source, job}`; tải trang chạy trong worker. Gửi lại cùng URL và bank thì cập nhật tuỳ chọn và tải lại.
 - `GET /sources`, `GET /sources/{id}` (kèm từng trang và lỗi nếu có), `PATCH /sources/{id}`, `POST /sources/{id}/refresh`, `DELETE /sources/{id}?delete_documents=true`.
 - `GET /runs`, `GET /runs/{id}/{manifest|normalized|chunks|enriched}`, `GET /runs/{id}/events` (SSE tiến độ 5 bước), `DELETE /runs/{id}`.
@@ -245,7 +246,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 | `core` | Models, protocols, environment settings |
 | `documents/ingestion` | Nhận bytes, kiểm tra dữ liệu đầu vào và gọi raw storage |
 | `documents/web` | Tải trang web an toàn (chặn mạng nội bộ, robots, giới hạn tốc độ), trích nội dung chính, đi theo liên kết và cập nhật |
-| `documents/parsers` | Docling/text adapter → `ParsedDocument`; giữ page, bbox, heading và source refs |
+| `documents/parsers` | Docling/text/Apple Vision adapter → `ParsedDocument`; giữ page, bbox, heading và source refs |
 | `documents/normalization` | Gắn identity/version và kiểm tra block IDs |
 | `documents/chunkers` | Chia đoạn theo heading, code, cửa sổ ký tự hoặc Docling HybridChunker; gắn metadata cho từng chunk |
 | `documents/enrichment` | Non-generative entity, relation, temporal và keyword extraction (không gọi LLM) |

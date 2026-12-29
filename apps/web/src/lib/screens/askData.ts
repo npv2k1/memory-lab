@@ -118,6 +118,7 @@ export type Catalog = {
   entities: string[];
   summary: Summary | null;
   role: DriveSettings['my_role'] | null;
+  images: boolean; // the server reads images and scans
   identity: string; // whose lists these are, see identityKey()
 };
 
@@ -189,5 +190,6 @@ export async function loadCatalog(): Promise<Catalog> {
     entities: entities.value,
     summary: summary.value,
     role: settings.value?.my_role ?? null,
+    images: Boolean(settings.value?.swift_ml),
   };
 }

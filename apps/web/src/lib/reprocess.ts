@@ -1,5 +1,6 @@
 /** "Xử lý lại với tuỳ chọn" dialog, shared by the index list and the document detail. */
 import { apiFetch } from './core/api';
+import { driveApi } from './core/types';
 import { dialogButton, openDialog } from './ui/dialog';
 import { toast } from './ui/toast';
 
@@ -14,6 +15,7 @@ const FIELDS = `
     <select id="rp-parser" name="parser" class="ds-select">
       <option value="auto">Tự chọn theo loại tệp</option>
       <option value="docling">Docling (PDF, DOCX, cấu trúc bảng &amp; mục lục)</option>
+      <option value="apple">Apple Vision (ảnh, PDF scan, mã QR)</option>
       <option value="text">Văn bản thuần (TXT, Markdown, mã nguồn)</option>
     </select>
   </div>
@@ -46,8 +48,14 @@ const FIELDS = `
 /** Starts from the current settings. null when dismissed or when they cannot be read. */
 export async function askReprocessOptions(filename: string): Promise<ProcessConfig | null> {
   let saved: any;
+  let apple = false;
   try {
-    saved = (await apiFetch('/settings/features')).settings;
+    const [features, drive] = await Promise.all([
+      apiFetch('/settings/features'),
+      driveApi.settings().catch(() => null), // only decides whether the Apple parser is offered
+    ]);
+    saved = features.settings;
+    apple = Boolean(drive?.swift_ml);
   } catch (err) {
     toast(`Không thể đọc cài đặt xử lý: ${(err as Error).message}`, 'err');
     return null;
@@ -59,6 +67,10 @@ export async function askReprocessOptions(filename: string): Promise<ProcessConf
   form.innerHTML = FIELDS;
   const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
   for (const name of ['parser', 'chunker', 'size_unit', 'chunk_size', 'overlap']) field(name).value = String(saved[name]);
+  form.querySelector<HTMLOptionElement>('option[value="apple"]')!.disabled = !apple;
+  field('parser').addEventListener('change', () => {
+    if (field('parser').value === 'apple' && field('chunker').value === 'hybrid') field('chunker').value = 'auto';
+  });
   field('chunker').addEventListener('change', () => {
     if (field('chunker').value === 'hybrid') field('parser').value = 'docling';
   });

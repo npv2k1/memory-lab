@@ -2,6 +2,7 @@
 import { sourceHref } from '../core/api';
 import { $, delegate, esc } from '../core/dom';
 import { links, navigate } from '../core/router';
+import { isViewable } from '../ui/citationLinks';
 import { toast } from '../ui/toast';
 import { prose } from '../viz';
 import { memoryHref, type DocumentHit, type MemoryHit } from './askData';
@@ -10,9 +11,6 @@ import { isWebAddress, memoryTime, passageHtml } from './askText';
 
 // Below this width there is no room for a second column: the drawer covers the page and is modal.
 const NARROW = '(max-width: 1179.98px)';
-
-/** PDF and text open in the browser; the server only lets HTML and other files be downloaded. */
-const isViewable = (mime: string) => mime === 'application/pdf' || (mime.startsWith('text/') && mime !== 'text/html');
 
 const isCode = (hit: DocumentHit) => hit.chunk.element_type === 'code' || Boolean(hit.chunk.language);
 

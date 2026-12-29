@@ -21,6 +21,7 @@ type Loaded = {
   enriched: view.Enriched | null;
   enrichedError: string;
   canEdit: boolean;
+  images: boolean; // the server reads images and scans
 };
 
 let current: Loaded | null = null;
@@ -44,7 +45,7 @@ async function fetchDocument(docId: string, version: string): Promise<Loaded> {
       enrichedError = (err as Error).message;
     }
   }
-  return { file, detail, enriched, enrichedError, canEdit: file.my_access === 'edit' && settings.my_role !== 'viewer' };
+  return { file, detail, enriched, enrichedError, canEdit: file.my_access === 'edit' && settings.my_role !== 'viewer', images: Boolean(settings.swift_ml) };
 }
 
 /** `keep` refreshes what is on screen without the skeleton, after a change or a finished run. */
@@ -132,13 +133,16 @@ function render(): void {
     ? view.chunks(detail)
     : emptyState({
         title: 'Tài liệu chưa có đoạn văn nào',
-        description: emptyReason(shownState(current), canEdit),
+        description: emptyReason(shownState(current), canEdit, current.images),
         iconName: 'list',
       });
 }
 
-function emptyReason(state: SearchState, canEdit: boolean): string {
-  if (state === 'storage_only') return 'Tệp này chỉ được lưu trữ: chỉ PDF, DOCX, Markdown, text, HTML và mã nguồn trong giới hạn dung lượng được đọc.';
+function emptyReason(state: SearchState, canEdit: boolean, images: boolean): string {
+  if (state === 'storage_only') {
+    const readable = images ? 'PDF, DOCX, Markdown, text, HTML, mã nguồn và ảnh' : 'PDF, DOCX, Markdown, text, HTML và mã nguồn';
+    return `Tệp này chỉ được lưu trữ: chỉ ${readable} trong giới hạn dung lượng được đọc.`;
+  }
   if (state === 'processing') return 'Đang đọc và tách đoạn. Nội dung hiện ra khi xử lý xong.';
   return canEdit ? 'Chọn “Xử lý lại” trong menu để hệ thống đọc và tách đoạn cho tài liệu này.' : 'Người có quyền sửa cần xử lý tài liệu này.';
 }
