@@ -294,7 +294,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         if copy and not access.current(svc.store).can_view(copy.id):
             copy = None
         source = None
-        if translate.is_translation(doc):
+        if translate.is_translation(svc.store, doc.id):
             origin = translate.source_of_translation(svc.store, doc.id)
             if origin and access.current(svc.store).can_view(origin) and (found := svc.drive.versions(origin)):
                 source = {"file_id": origin, "outdated": translate.outdated(svc.store, origin, found[-1].version)}
@@ -303,7 +303,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
             "available": svc.pipeline.reads_images,
             "language": language,
             "translatable": bool(
-                svc.pipeline.reads_images and translate.source_of(language) and not translate.is_translation(doc)
+                svc.pipeline.reads_images and translate.source_of(language) and not translate.is_translation(svc.store, doc.id)
             ),
             "job": shown_job(svc, job) if job else None,
             "translation": copy and {
@@ -319,7 +319,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         _require_write(svc, detail)
         if not svc.pipeline.reads_images:
             raise HTTPException(409, "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
-        if translate.is_translation(doc):
+        if translate.is_translation(svc.store, doc.id):
             raise HTTPException(422, "Đây đã là một bản dịch")
         completed_run(svc, doc)  # 409 for a file that was never processed
         record = read_record(svc.store, doc.id, doc.version)

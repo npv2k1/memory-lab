@@ -37,6 +37,14 @@ from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
 from memory_lab.drive.expense import record_key as expense_key
 from memory_lab.drive.insights import record_key
+from memory_lab.drive.models import Conflict
+from memory_lab.drive.translate import (
+    note_trashed_with_source,
+    output_id,
+    source_of_translation,
+    translations,
+    trashed_with_source,
+)
 from memory_lab.drive.translate import record_key as translation_key
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
@@ -633,22 +641,72 @@ class DocumentPipeline:
         trashed_at = utc_now_iso() if status == "trashed" else None
         changed = []
         access.current(self.store).require_file(identity, edit=True)
-        with self.store.lock(identity):
+        with self.store.lock_all(self._with_translations([identity])):
+            if status == "active":
+                self._require_source_there(identity)
             for doc in self._versions(identity, version):
                 if doc.status != status:
-                    self._set_index_status(doc, status)
-                    try:
-                        changes = {"status": status, "purge_after": purge_after, "trashed_at": trashed_at}
-                        self.store.save_document(doc.model_copy(update=changes), keep_order=True)
-                    except Exception:
-                        self._set_index_status(doc, doc.status)
-                        raise
+                    self._apply_status(doc, status, purge_after, trashed_at)
                     changed.append(doc.version)
                 elif status == "active":  # repairs an index that a crash left behind
                     self._set_index_status(doc, status)
+            self._follow_source(identity)
         if changed:
             activity.record("trashed" if status == "trashed" else "restored", identity)
         return sorted(changed)
+
+    def _apply_status(
+        self, doc: Document, status: DocumentStatus, purge_after: str | None, trashed_at: str | None
+    ) -> None:
+        """Indexes first, metadata last. The caller holds the lock of the document."""
+        self._set_index_status(doc, status)
+        try:
+            changes = {"status": status, "purge_after": purge_after, "trashed_at": trashed_at}
+            self.store.save_document(doc.model_copy(update=changes), keep_order=True)
+        except Exception:
+            self._set_index_status(doc, doc.status)
+            raise
+
+    # --- A translation is in the trash when its source is --------------------------------------
+
+    def _with_translations(self, identities: list[str]) -> list[str]:
+        """The locks to hold to change these files: theirs and those of their translations."""
+        return list(dict.fromkeys([*identities, *(output_id(identity) for identity in identities)]))
+
+    def _require_source_there(self, identity: str) -> None:
+        source = source_of_translation(self.store, identity)
+        versions = self.store.versions(source) if source else []
+        if versions and all(doc.status == "trashed" for doc in versions):
+            raise Conflict("Tệp gốc đang ở thùng rác: khôi phục tệp gốc để lấy lại bản dịch")
+
+    def _follow_source(self, identity: str) -> bool:
+        """Trash the translation of a file that is all in the trash, or bring back what went that way once
+        the file is there again. True when it was trashed now. The caller holds the locks of both."""
+        versions = self.store.versions(identity)
+        output = output_id(identity)
+        copies = self.store.versions(output)
+        if not versions or not copies:
+            return False
+        marked = trashed_with_source(self.store, identity)
+        if all(doc.status == "trashed" for doc in versions):
+            doomed = [doc for doc in copies if doc.status != "trashed"]
+            if not doomed:
+                return False
+            # Noted first: after an error it is still known what to bring back.
+            note_trashed_with_source(self.store, identity, [*{*marked, *(doc.version for doc in doomed)}])
+            last = max(versions, key=lambda doc: doc.trashed_at or "")
+            for doc in doomed:
+                self._apply_status(doc, "trashed", last.purge_after, last.trashed_at)
+            activity.record("trashed", output)
+            return True
+        if marked:
+            back = [doc for doc in copies if doc.version in marked and doc.status == "trashed"]
+            for doc in back:
+                self._apply_status(doc, "active", None, None)
+            note_trashed_with_source(self.store, identity, [])
+            if back:
+                activity.record("restored", output)
+        return False
 
     def trash_document(self, identity: str, version: str | None = None) -> dict:
         """Hide a document (or one version) from search and lists until it is restored or purged."""
@@ -716,8 +774,11 @@ class DocumentPipeline:
         purge_after = utc_iso(datetime.now(UTC) + timedelta(days=self.trash_days))
         status = {"status": "trashed", "purge_after": purge_after, "trashed_at": trashed_at}
         trashed: list[str] = [] if into is None else into
+        # A translation whose source is here too goes with it, and so comes back with it.
+        sources, wanted = translations(self.store), set(identities)
+        identities = [identity for identity in identities if sources.get(identity) not in wanted]
         for batch in _batches(identities):
-            with self.store.lock_all(batch, patience=patience):
+            with self.store.lock_all(self._with_translations(batch), patience=patience):
                 files = {identity: docs for identity in batch if (docs := self.store.versions(identity))}
                 live = [identity for identity, docs in files.items() if any(d.status != "trashed" for d in docs)]
                 if live:  # indexes first, metadata last
@@ -733,6 +794,11 @@ class DocumentPipeline:
                         if identity in live:
                             trashed.append(identity)
                             activity.record("trashed", identity)
+                        for doc in self.store.versions(output_id(identity)):  # it stays with its source
+                            if changes:
+                                self.store.save_document(doc.model_copy(update=changes), keep_order=True)
+                        if self._follow_source(identity):
+                            trashed.append(output_id(identity))
                 except Exception:
                     self._index_as_stored([identity for identity in live if identity not in trashed])
                     raise
@@ -752,7 +818,7 @@ class DocumentPipeline:
         runs = self._runs_by_document()
         purged: list[str] = []
         for batch in _batches(identities):
-            with self.store.lock_all(batch):  # no restore in between
+            with self.store.lock_all(self._with_translations(batch)):  # no restore in between
                 doomed = {}
                 for identity in batch:
                     versions = [doc.version for doc in self.store.versions(identity) if doc.status == "trashed"]
@@ -774,7 +840,7 @@ class DocumentPipeline:
         if not doc_root.exists():
             raise FileNotFoundError(f"Document not found: {identity}")
         access.current(self.store).require_file(identity, edit=True)
-        with self.store.lock(identity):  # no upload, trash or restore in between
+        with self.store.lock_all(self._with_translations([identity])):  # no upload, trash or restore in between
             if only_trashed and any(v.status != "trashed" for v in self._versions(identity, version)):
                 raise FileNotFoundError(f"Document is not in the trash: {identity}")
             return self._delete_document(identity, version, doc_root, only_expired)
@@ -797,10 +863,18 @@ class DocumentPipeline:
         }
 
     def _erase(self, doomed: dict[str, list[str]], runs: Runs) -> list[str]:
-        """Remove these versions, their runs and index entries. The caller holds the document locks.
+        """Remove these versions, their runs and index entries. The caller holds the document locks, those
+        of the translations included: a file that goes whole takes its translation with it.
 
         Metadata goes last: after an error the same versions are still there to be deleted again.
         """
+        doomed = dict(doomed)
+        for identity, versions in list(doomed.items()):
+            root = self.store.path(f"documents/{identity}")
+            copy = self.store.path(f"documents/{output_id(identity)}")
+            if copy.exists() and all(p.name in versions for p in root.iterdir() if p.is_dir()):
+                names = {*doomed.get(copy.name, []), *(p.name for p in copy.iterdir() if p.is_dir())}
+                doomed[copy.name] = sorted(names)
         namespaces = self._namespaces(list(doomed), runs)
         whole: list[str] = []
         partial: dict[str, list[str]] = {}
@@ -845,7 +919,7 @@ class DocumentPipeline:
             # The local note that it was recorded; the transaction stays in the book.
             self.store.path(expense_key(doc.id, doc.version)).unlink(missing_ok=True)
         self.store.delete_versions(documents)
-        for identity in whole:  # its notes on the translation, which stays as a file of its own
+        for identity in whole:  # its notes on the translation, purged above
             self.store.path(translation_key(identity)).unlink(missing_ok=True)
         for identity in doomed:  # empty parent folders
             root = self.store.path(f"documents/{identity}")

@@ -11,7 +11,7 @@ from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
 from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, automatic, insight_job
 from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
-from memory_lab.drive.translate import JOB_TYPE as TRANSLATE_JOB, save_translation
+from memory_lab.drive.translate import JOB_TYPE as TRANSLATE_JOB, is_translation, save_translation
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.store import EnterpriseStore
@@ -70,7 +70,7 @@ class JobQueue:
         """Queue the analysis of a file that is analysed without being asked, unless it is up to date."""
         if registry.settings.swift_ml_insights and pipeline.reads_images:
             doc = pipeline.store.document(identity, version)
-            if automatic(doc):
+            if automatic(doc) and not is_translation(pipeline.store, doc.id):
                 insight_job(registry.get(pipeline.tenant_id), self, doc, again=False)
 
     def wake(self, job_id: str) -> None:

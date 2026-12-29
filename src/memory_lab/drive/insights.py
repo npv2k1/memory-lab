@@ -45,7 +45,6 @@ SCHEMA = 1  # of the record
 STALE_AFTER = timedelta(hours=1)  # far above what the capped calls can take: the worker has died
 STALE_ERROR = "Tiến trình phân tích đã dừng giữa chừng: hãy thử lại"
 AUTOMATIC_KINDS = ("document", "sheet", "image")  # not code, recordings or archives
-TRANSLATION_TAG = "bản dịch"  # of the files drive/translate.py makes
 
 # The model has 8192 tokens for input and output together.
 MAX_INPUT_TOKENS = 5000  # prompt and instructions; the rest is for the schema and the answer
@@ -182,9 +181,10 @@ def shown_state(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def automatic(doc: Document) -> bool:
-    """Whether a file is analysed by itself: uploaded documents, sheets and images, not web pages, code,
-    transcripts or translations. Asking for it works on every indexed file."""
-    generated = doc.source == "web" or TRANSCRIPT_TAG in doc.tags or TRANSLATION_TAG in doc.tags
+    """Whether a file is analysed by itself: uploaded documents, sheets and images, not web pages, code or
+    transcripts (nor translations, which the caller knows from drive/translate.py). Asking for it works
+    on every indexed file."""
+    generated = doc.source == "web" or TRANSCRIPT_TAG in doc.tags
     return not generated and file_kind(doc.filename, doc.mime_type) in AUTOMATIC_KINDS
 
 

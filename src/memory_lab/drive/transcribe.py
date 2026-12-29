@@ -99,17 +99,21 @@ def transcript_id(source: Document) -> str:
     return _transcript_of(source.id, source.version)
 
 
+def transcripts_of(store: FileStore, identity: str) -> list[str]:
+    """The identities the transcripts of a recording have, or would have."""
+    versions = {doc.version for doc in store.versions(identity)}
+    # The job records also name the versions of the recording that have been purged since.
+    records = store.path("drive/transcripts").glob(f"{escape(identity)}-*.json")
+    versions.update(path.stem.removeprefix(f"{identity}-") for path in records)
+    return [_transcript_of(identity, version) for version in sorted(versions)]
+
+
 def share_transcripts(store: FileStore, identity: str, policy: AccessPolicy | None) -> None:
     """Give the transcripts of a recording its new policy, trashed ones included.
 
     The caller holds ``store.lock(identity)``, as ``save_transcript`` does while it writes one.
     """
-    versions = {doc.version for doc in store.versions(identity)}
-    # The job records also name the versions of the recording that have been purged since.
-    records = store.path("drive/transcripts").glob(f"{escape(identity)}-*.json")
-    versions.update(path.stem.removeprefix(f"{identity}-") for path in records)
-    for version in versions:
-        output = _transcript_of(identity, version)
+    for output in transcripts_of(store, identity):
         with store.lock(output):
             for doc in store.versions(output):
                 store.save_document(doc.model_copy(update={"access": policy}), keep_order=True)

@@ -2,7 +2,11 @@
 
 A new version of the source is translated into a new version of that file; until then the translation is
 outdated. ``drive/translations/{source id}.json`` notes the job of each source version and which version
-of the translation it became. Nothing is written unless every paragraph was translated.
+of the translation it became, and is what makes a file a translation. Nothing is written unless every
+paragraph was translated.
+
+A translation is in its source's folder with its source's access, and goes to the trash, comes back and
+is purged with it (documents/pipeline/service.py). It is not moved or shared on its own.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import AccessPolicy, Document, utc_now_iso
 from memory_lab.documents.parsers.text import markdown_blocks
-from memory_lab.drive.insights import TRANSLATION_TAG, completed_run
+from memory_lab.drive.insights import completed_run
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import clean_filename
 from memory_lab.storage.filesystem.store import FileStore, digest
@@ -25,6 +29,7 @@ if TYPE_CHECKING:
     from memory_lab.enterprise.tenant_registry import TenantServices
 
 JOB_TYPE = "translate"
+TRANSLATION_TAG = "bản dịch"  # a label for people; the record says what is a translation
 TARGET = "vi"
 STALE_AFTER = timedelta(hours=1)
 MAX_CHARS = 200_000  # of one document
@@ -58,9 +63,10 @@ _KEEP = re.compile(
 _PLACEHOLDER = re.compile(r"⟦(\d+)⟧")
 _SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s+")
 _MARKER = re.compile(r"\s*(?:>\s*)*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?")
+_PIPE = re.compile(r"(?<!\\)\|")
+_INDENTED = re.compile(r"(?: {4}| {0,3}\t)")
 _HEADING = re.compile(r"\s{0,3}(#{1,6})\s+(.*?)[\s#]*$")
 _TABLE_RULE = re.compile(r"[\s|:-]+")
-_CELL = re.compile(r"(?<!\\)\|")
 
 
 class TranslationError(RuntimeError):
@@ -172,15 +178,31 @@ def translate_markdown(client: SwiftMLClient, blocks: list[tuple[str, str, int]]
                 if _TABLE_RULE.fullmatch(line):
                     rows.append(line.strip())
                 else:
-                    rows.append([units.add(cell.strip()) for cell in _CELL.split(line.strip().strip("|"))])
+                    rows.append([units.add(cell.strip()) for cell in _PIPE.split(line.strip().strip("|"))])
             outline.append(lambda done, rows=rows: "\n".join(
-                row if isinstance(row, str) else "| " + " | ".join(cell(done) for cell in row) + " |" for row in rows
+                row if isinstance(row, str)
+                else "| " + " | ".join(_PIPE.sub(r"\\|", cell(done)) for cell in row) + " |"
+                for row in rows
             ))
         else:
             lines = [(marker, units.add(text)) for marker, text in _lines(text)]
             outline.append(lambda done, lines=lines: "\n".join(marker + line(done) for marker, line in lines))
     done = _translate_all(client, units.texts, source)
     return "\n\n".join(part(done) for part in outline) + "\n"
+
+
+def _with_indented_code(blocks: list[tuple[str, str, int]]) -> list[tuple[str, str, int]]:
+    """Mark the indented code of a Markdown file, which the parser reads as paragraphs. After a list,
+    indented paragraphs belong to its items."""
+    found, in_list = [], False
+    for kind, text, level in blocks:
+        indented = all(_INDENTED.match(line) for line in text.splitlines() if line.strip())
+        if not indented:
+            in_list = kind == "list"
+        elif not in_list:
+            kind = "code"
+        found.append((kind, text, level))
+    return found
 
 
 def _source_blocks(services: TenantServices, doc: Document) -> list[tuple[str, str, int]]:
@@ -194,6 +216,8 @@ def _source_blocks(services: TenantServices, doc: Document) -> list[tuple[str, s
             found = None
     if found is not None:
         blocks = [(block.type, block.text, len(block.heading_hierarchy)) for block in found]
+        if Path(doc.filename).suffix.lower() != ".txt":
+            blocks = _with_indented_code(blocks)
     else:
         stored = services.store.get(f"runs/{run_id}/normalized.json")["blocks"]
         blocks = [
@@ -227,8 +251,8 @@ def _record(store: FileStore, identity: str) -> dict[str, Any]:
         return {"jobs": {}, "versions": {}}
 
 
-def is_translation(doc: Document) -> bool:
-    return TRANSLATION_TAG in doc.tags
+def is_translation(store: FileStore, identity: str) -> bool:
+    return source_of_translation(store, identity) is not None
 
 
 def translation_of(services: TenantServices, identity: str) -> Document | None:
@@ -242,12 +266,26 @@ def outdated(store: FileStore, identity: str, version: str) -> bool:
     return _record(store, identity).get("latest") != version
 
 
+def translations(store: FileStore) -> dict[str, str]:
+    """The source of every file that is, or was asked to be, a translation."""
+    return {output_id(path.stem): path.stem for path in store.path("drive/translations").glob("*.json")}
+
+
 def source_of_translation(store: FileStore, identity: str) -> str | None:
     """The source file of a translation file."""
-    for path in store.path("drive/translations").glob("*.json"):
-        if output_id(path.stem) == identity:
-            return path.stem
-    return None
+    return translations(store).get(identity)
+
+
+def trashed_with_source(store: FileStore, identity: str) -> list[str]:
+    """The versions of the translation that went to the trash because the source did."""
+    return _record(store, identity).get("trashed_with_source", [])
+
+
+def note_trashed_with_source(store: FileStore, identity: str, versions: list[str]) -> None:
+    """The caller holds ``store.lock(identity)``."""
+    record = _record(store, identity)
+    record["trashed_with_source"] = sorted(versions)
+    store.put(record_key(identity), record)
 
 
 def _still_good(job: dict[str, Any], services: TenantServices, source: Document) -> bool:
@@ -309,9 +347,14 @@ def save_translation(services: TenantServices, identity: str, version: str, lang
             f"({version[:12]}), từ {name}. Có thể sai: hãy đối chiếu bản gốc."
         )
         output = output_id(identity)
+        # An earlier translation is put where its source is, with its access, before it gets this content.
+        move_translation(store, identity, source.folder_id)
+        share_translation(store, identity, source.access)
         existing = store.versions(output)
+        name = Path(source.filename)
+        stem = name.stem if name.suffix.lower() == ".md" else name.name  # report.pdf and report.docx differ
         doc = services.ingestion.ingest(
-            existing[-1].filename if existing else clean_filename(f"{Path(source.filename).stem}.vi.md"),
+            existing[-1].filename if existing else clean_filename(f"{stem}.vi.md"),
             f"{header}\n\n{body}".encode(),
             output,
             bank_id=source.bank_id,
@@ -329,7 +372,6 @@ def save_translation(services: TenantServices, identity: str, version: str, lang
         record["versions"][version] = doc.version
         record["latest"] = version
         store.put(record_key(identity), record)
-        share_translation(store, identity, source.access)
         return doc
 
 

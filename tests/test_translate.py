@@ -1,6 +1,7 @@
 """The language of a file, and its translation into Vietnamese beside it (UC10)."""
 
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
@@ -9,6 +10,7 @@ from apple_fixtures import png
 from test_insights import NOBODY, READ_ONLY, FakeLLM, add, analyze, build, listed, ok, read, reprocess, work
 
 from memory_lab.drive import translate
+from memory_lab.drive.transcribe import save_transcript
 from memory_lab.observability import action_log
 
 ENGLISH = (
@@ -261,13 +263,291 @@ def test_only_someone_who_may_write_the_file_can_ask(tmp_path):
     assert work(app) == []
 
 
-def test_trash_and_purge_treat_a_translation_as_a_transcript(tmp_path):
+# --- One place, one access: recording -> transcript -> translation ---
+
+
+def recording(tmp_path):
+    """(app, [recording, transcript, translation of the transcript]), all in the root of the space."""
+    app = build(tmp_path, FakeTranslator())
+    source = add(app, "call.wav", b"RIFF\x00\x00\x00\x00WAVE", process=False)
+    client = SimpleNamespace(transcribe=lambda *_a, **_k: "The warehouse opens at nine on Monday morning.")
+    services = app.app.state.registry.default_services
+    transcript = save_transcript(services, client, source["id"], source["version"]).model_dump()
+    reprocess(app, transcript)
+    ok(analyze(app, transcript), 202)
+    work(app)
+    app.doc = transcript
+    translation = translated(app)
+    return app, [source, transcript, translation]
+
+
+def seen(app, files, who=None):
+    return [app.get(f"/drive/files/{f['id']}", headers=who or app.other).status_code for f in files]
+
+
+def folders_of(app, files):
+    return {detail(app, f["id"])["folder_id"] for f in files}
+
+
+def folder(app, name, access=None):
+    made = ok(app.post("/drive/folders", json={"name": name, "bank_id": "default"}, headers=app.owner), 201)
+    if access:
+        ok(app.put(f"/drive/folders/{made['id']}/access", json={"access": access}, headers=app.owner))
+    return made["id"]
+
+
+def share(app, doc, policy, who=None):
+    return app.put(f"/drive/files/{doc['id']}/access", json={"access": policy}, headers=who or app.owner)
+
+
+def move(app, doc, folder_id, who=None):
+    return app.patch(f"/drive/files/{doc['id']}", json={"folder_id": folder_id}, headers=who or app.owner)
+
+
+@pytest.mark.parametrize("level", [0, 1])  # the recording, then the transcript
+def test_sharing_reaches_the_whole_chain(tmp_path, level):
+    app, files = recording(tmp_path)
+    assert seen(app, files) == [200, 200, 200]
+    ok(share(app, files[level], NOBODY))
+    assert seen(app, files[level:]) == [404] * (3 - level)
+    ok(share(app, files[level], None))
+    assert seen(app, files) == [200, 200, 200]
+
+
+def test_moving_a_recording_moves_what_was_made_of_it(tmp_path):
+    app, files = recording(tmp_path)
+    closed = folder(app, "Kín", NOBODY)
+    ok(move(app, files[0], closed))
+    assert folders_of(app, files) == {closed} and seen(app, files) == [404, 404, 404]
+    ok(move(app, files[0], None))
+    assert folders_of(app, files) == {None} and seen(app, files) == [200, 200, 200]
+
+
+def test_a_folder_policy_covers_the_whole_chain(tmp_path):
+    app, files = recording(tmp_path)
+    place = folder(app, "Họp")
+    ok(move(app, files[0], place))
+    ok(app.put(f"/drive/folders/{place}/access", json={"access": NOBODY}, headers=app.owner))
+    assert seen(app, files) == [404, 404, 404]
+    # Deleting the folder moves them out with the sharing they inherited.
+    ok(app.delete(f"/drive/folders/{place}", headers=app.owner))
+    for file in files[1:]:
+        assert app.get(f"/drive/files/{file['id']}", headers=app.other).status_code == 404
+
+
+def test_a_translation_is_not_moved_or_shared_on_its_own(tmp_path):
     app = world(tmp_path)
     file = translated(app)
-    ok(app.delete(f"/documents/{app.doc['id']}", headers=app.owner))
-    ok(app.delete(f"/documents/{app.doc['id']}", params={"purge": True}, headers=app.owner))
-    assert detail(app, file["id"])["filename"] == "notes.vi.md"
-    assert not app.pipeline.store.path(f"drive/translations/{app.doc['id']}.json").exists()
+    place = folder(app, "Khác")
+    for response in (move(app, file, place), share(app, file, NOBODY), share(app, file, None)):
+        assert response.status_code == 409 and "tệp gốc" in response.json()["detail"], response.text
+    assert detail(app, file["id"])["folder_id"] is None and seen(app, [file]) == [200]
+    ok(move(app, file, None))  # where it is
+    ok(app.patch(f"/drive/files/{file['id']}", json={"filename": "ban-dich.md"}, headers=app.owner))
+
+
+def test_translating_again_puts_folder_and_access_right_first(tmp_path):
+    app = world(tmp_path)
+    file = translated(app)
+    closed = folder(app, "Kín", NOBODY)
+    ok(move(app, app.doc, closed))
+    store = app.pipeline.store
+    for doc in store.versions(file["id"]):  # as if it had got away
+        store.save_document(doc.model_copy(update={"folder_id": None, "access": None}), keep_order=True)
+    newer_version(app, ENGLISH + b"\nSecret price for the warehouse.\n")
+    written = []
+    ingest = app.app.state.registry.default_services.ingestion.ingest
+
+    def watching(*args, **kwargs):
+        written.extend(d.folder_id for d in store.versions(file["id"]))
+        return ingest(*args, **kwargs)
+
+    app.app.state.registry.default_services.ingestion.ingest = watching
+    second = translated(app)
+    assert written == [closed] and second["folder_id"] == closed and seen(app, [second]) == [404]
+
+
+def newer_version(app, content):
+    newer = ok(app.post(
+        f"/drive/files/{app.doc['id']}/versions", files={"file": ("notes.md", content)}, headers=app.owner
+    ), 201)
+    app.doc = {**app.doc, "version": newer["version"]}
+    reprocess(app, app.doc)
+    work(app)
+    return newer
+
+
+# --- Trash follows the source ---
+
+
+def trash(app, doc, **params):
+    return app.delete(f"/documents/{doc['id']}", params=params, headers=app.owner)
+
+
+def restore(app, doc):
+    return app.post(f"/documents/{doc['id']}/restore", headers=app.owner)
+
+
+def statuses(app, doc):
+    return [d.status for d in app.pipeline.store.versions(doc["id"])]
+
+
+def indexed(app, doc):
+    """The status of its chunks in the sparse index, empty when it has none."""
+    rows = app.pipeline.sparse_index._load(app.pipeline.namespace).values()
+    return {row.get("doc_status", "active") for row in rows if row.get("document_id") == doc["id"]}
+
+
+def test_a_translation_goes_to_the_trash_and_back_with_its_source(tmp_path):
+    app = world(tmp_path)
+    file = translated(app)
+    assert detail(app, app.doc["id"])["has_translation"] and not detail(app, file["id"])["has_translation"]
+    ok(trash(app, app.doc))
+    assert statuses(app, file) == ["trashed"] and indexed(app, file) == {"trashed"} and files(app) == []
+    rows = ok(app.get("/documents", params={"status": "trashed"}, headers=app.owner))
+    assert {r["filename"]: r["has_translation"] for r in rows} == {"notes.md": True, "notes.vi.md": False}
+    assert {r["purge_after"] for r in rows} == {rows[0]["purge_after"]}
+    # Not on its own while the source is there.
+    response = restore(app, file)
+    assert response.status_code == 409 and "tệp gốc" in response.json()["detail"]
+    ok(restore(app, app.doc))
+    assert statuses(app, file) == ["active"] and indexed(app, file) == {"active"}
+    assert files(app) == ["notes.md", "notes.vi.md"]
+
+
+def test_a_translation_trashed_on_its_own_stays_there(tmp_path):
+    app = world(tmp_path)
+    file = translated(app)
+    ok(trash(app, file))
+    assert statuses(app, app.doc) == ["active"]
+    ok(trash(app, app.doc))
+    ok(restore(app, app.doc))
+    assert statuses(app, file) == ["trashed"] and files(app) == ["notes.md"]
+
+
+def test_one_version_in_the_trash_leaves_the_translation(tmp_path):
+    app = world(tmp_path)
+    file = translated(app)
+    original = app.doc["version"]
+    newer_version(app, ENGLISH + b"\nOne more line.\n")
+    ok(trash(app, app.doc, version=original))
+    assert statuses(app, file) == ["active"]
+    ok(trash(app, app.doc, version=app.doc["version"]))
+    assert statuses(app, file) == ["trashed"]
+
+
+def test_deleting_the_folder_trashes_both_and_restoring_the_source_brings_both(tmp_path):
+    app = build(tmp_path, FakeTranslator())
+    place = folder(app, "Kho", READ_ONLY)
+    app.doc = add(app, "notes.md", ENGLISH, folder_id=place)
+    work(app)
+    file = translated(app)
+    assert ok(app.delete(f"/drive/folders/{place}", headers=app.owner))["trashed_files"] == 2
+    assert statuses(app, app.doc) == statuses(app, file) == ["trashed"]
+    ok(restore(app, app.doc))
+    assert statuses(app, file) == ["active"] and detail(app, file["id"])["folder_id"] is None
+    assert detail(app, file["id"], app.other)["my_access"] == "view"
+
+
+@pytest.mark.parametrize("how", ["purge", "trash then purge", "empty the trash", "expiry"])
+def test_purging_the_source_purges_its_translation(tmp_path, how):
+    app = world(tmp_path)
+    file = translated(app)
+    run = detail(app, file["id"])["search"]["run_id"]
+    if how == "purge":
+        ok(trash(app, app.doc, purge=True))
+    else:
+        if how == "expiry":
+            app.pipeline.trash_days = 0
+        ok(trash(app, app.doc))
+        if how == "trash then purge":
+            ok(trash(app, app.doc, purge=True))
+        elif how == "empty the trash":
+            ok(app.post("/drive/trash/empty", headers=app.owner))
+        else:
+            app.app.state.registry.default_services.pipeline.purge_expired()
+    store = app.pipeline.store
+    assert store.versions(app.doc["id"]) == [] and store.versions(file["id"]) == []
+    assert indexed(app, file) == set() and not store.path(f"runs/{run}").exists()
+    assert not store.path(f"drive/translations/{app.doc['id']}.json").exists()
+
+
+@pytest.mark.parametrize("params", [{}, {"purge": True}])
+def test_a_running_translation_writes_nothing_for_a_source_that_is_gone(tmp_path, params):
+    app = world(tmp_path)
+    real = FakeTranslator.__call__
+
+    def meanwhile(request):
+        if request.url.path == "/v1/translation/translate" and app.pipeline.store.versions(app.doc["id"]):
+            ok(trash(app, app.doc, **params))
+        return real(app.fake, request)
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(meanwhile)
+    ok(start(app), 202)
+    assert [j["status"] for j in work(app) if j["job_type"] == "translate"] == ["failed"]
+    assert len(list(app.pipeline.store.path("documents").iterdir())) == (0 if params else 1)
+
+
+def test_a_translation_of_a_transcript_follows_the_transcript(tmp_path):
+    app, (source, transcript, translation) = recording(tmp_path)
+    ok(trash(app, source))
+    assert statuses(app, transcript) == statuses(app, translation) == ["active"]
+    ok(trash(app, transcript))
+    assert statuses(app, translation) == ["trashed"]
+
+
+# --- What is translated, and into what ---
+
+
+def test_indented_code_is_not_sent(tmp_path):
+    content = (
+        b"Run the following to install the package.\n\n    pip install warehouse\n\n    make all\n\n"
+        b"- first step of the list\n\n    this paragraph belongs to the list item\n"
+    )
+    app = world(tmp_path, content)
+    found = text(app, translated(app))
+    assert "\n\n    pip install warehouse\n\n    make all\n\n" in found
+    sent = json.dumps(app.fake.batches)
+    assert "pip install" not in sent and "make all" not in sent and "belongs to the list" in sent
+
+
+def test_a_pipe_in_a_translated_cell_stays_in_its_cell(tmp_path):
+    app = world(tmp_path, b"| Name | Note |\n|---|---|\n| Blue pen | red\\|green ink |\n")
+    real = app.fake.__call__
+
+    def piped(request):
+        response = real(request)
+        if request.url.path == "/v1/translation/translate":
+            data = response.json()
+            for unit in data["data"]["translations"]:
+                unit["targetText"] = unit["targetText"].replace("Blue pen", "Bút | xanh")
+            response = httpx.Response(200, json=data)
+        return response
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(piped)
+    found = text(app, translated(app))
+    assert "| «vi» Bút \\| xanh | «vi» red\\|green ink |" in found
+
+
+def test_whether_a_file_is_a_translation_does_not_rest_on_its_tags(tmp_path):
+    app = world(tmp_path)
+    file = translated(app)
+    ok(app.patch(f"/drive/files/{file['id']}", json={"tags": []}, headers=app.owner))
+    assert not status(app, file)["translatable"] and status(app, file)["source"]["file_id"] == app.doc["id"]
+    assert start(app, doc=file).status_code == 422 and move(app, file, folder(app, "Khác")).status_code == 409
+    mine = add(app, "mine.md", b"My own notes on the delivery to the warehouse next week.", tags="bản dịch")
+    assert [j["job_type"] for j in work(app)] == ["analyze"]
+    assert status(app, mine)["translatable"] and status(app, mine)["source"] is None
+
+
+def test_sources_of_different_types_get_names_that_tell_them_apart(tmp_path):
+    app = build(tmp_path, FakeTranslator())
+    names = []
+    for name in ("report.md", "report.txt"):
+        app.doc = add(app, name, f"The report from the warehouse, kept as {name}.".encode())
+        work(app)
+        names.append(translated(app)["filename"])
+    assert names == ["report.vi.md", "report.txt.vi.md"]
 
 
 def test_without_swift_ml_there_is_no_translation(tmp_path):

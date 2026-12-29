@@ -19,7 +19,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.drive import access, activity, insights, translate
+from memory_lab.drive import access, activity, derived, insights, translate
 from memory_lab.drive.access import Forbidden, Level, chain, person, subtree
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.knowledge.service import KnowledgeService
@@ -269,6 +269,9 @@ class DriveService:
             ),
             "my_access": view.level(doc),
             "shared": doc.access is not None,
+            "has_translation": any(
+                d.status == "active" for d in view.documents.get(translate.output_id(doc.id), [])
+            ),
         }
 
     def _search_state(self, view: View, doc: Document, folder_id: str | None) -> dict[str, Any]:
@@ -321,6 +324,8 @@ class DriveService:
                     raise ValueError("Thư mục thuộc không gian khác")
                 source = self.view().folder_of(current)
                 if folder_id != source:
+                    if translate.is_translation(self.store, identity):
+                        raise Conflict("Bản dịch luôn nằm cùng thư mục với tệp gốc: hãy chuyển tệp gốc")
                     self._require_leaving(current.bank_id, source)
                     access.current(self.store).require_place(current.bank_id, folder_id)
                     update["folder_id"] = folder_id
@@ -334,7 +339,7 @@ class DriveService:
                 if changed != doc:
                     self.store.save_document(changed, keep_order=True)
             if "folder_id" in update:
-                translate.move_translation(self.store, identity, update["folder_id"])
+                derived.move_derived(self.store, identity, update["folder_id"])
         self._record_changes(identity, current, update)
         return self.resolve_file(identity)
 
@@ -375,7 +380,7 @@ class DriveService:
         """A trashed file uploaded again leaves the trash, into the folder it was uploaded to."""
         was_gone = not self.versions(doc.id)
         self.pipeline.restore_document(doc.id, doc.version)
-        if was_gone:
+        if was_gone and not translate.is_translation(self.store, doc.id):  # that stays with its source
             try:
                 self.update_file(doc.id, {"folder_id": folder_id})
             except Forbidden:  # it may not leave the folder it was trashed from, so it is restored there
@@ -708,7 +713,8 @@ class DriveService:
         for row in self.knowledge.documents_with_status("trashed"):
             docs = view.documents.get(row["id"])
             if docs and (level := view.level(docs[-1])):
-                rows.append({**row, "my_access": level})
+                has_translation = translate.output_id(row["id"]) in view.documents
+                rows.append({**row, "my_access": level, "has_translation": has_translation})
         for row in rows:
             _latest, completed = view.runs.get((row["id"], row["version"]), (None, None))
             row["chunk_count"] = completed.get("chunk_count", 0) if completed else 0
