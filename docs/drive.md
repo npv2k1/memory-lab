@@ -32,7 +32,7 @@ Quy tắc:
 - Chủ sở hữu tệp luôn có `edit` với tệp của mình. Vai trò `admin` luôn có `edit`. Vai trò `viewer` tối đa `view`.
 - Không có quyền xem: mọi API trả 404 như tệp không tồn tại, và tệp biến mất khỏi danh sách, tìm kiếm, đoạn trích, thực thể, đồ thị, chủ đề, atlas, run và công cụ MCP. Có `view` mà thử sửa: 403.
 - `index_enabled = false` (thư mục hoặc không gian): tệp vẫn xem được nhưng không xuất hiện trong tìm kiếm và Tri thức. `null` ở thư mục là thừa hưởng. Bật lại có hiệu lực ngay, không cần xử lý lại.
-- Bản chép lời đi theo quyền của bản ghi: đổi chia sẻ của bản ghi thì bản chép lời đổi theo.
+- Bản chép lời đi theo quyền của bản ghi: đổi chia sẻ hoặc chuyển thư mục của bản ghi thì bản chép lời đổi theo, và bản dịch của bản chép lời đổi theo tiếp.
 - Xoá thư mục có chia sẻ riêng: chính sách được chép sang từng tệp, nên tệp trong thùng rác hoặc được khôi phục không bị mở rộng quyền.
 - Người không phải admin chỉ thấy nhật ký hành động của chính mình.
 - `AUTH_MODE=disabled`: mọi người đều là admin, nên quyền được lưu nhưng chưa có tác dụng.
@@ -192,7 +192,7 @@ Mỗi phiên bản tệp đã xử lý có thể được phân tích một lầ
 
 ### Khi nào chạy
 
-- Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt, và chỉ cho tài liệu, bảng tính, ảnh do người dùng tải lên. Trang web, mã nguồn và tệp do hệ thống tạo (bản chép lời, nhận theo nhãn “chép lời”) không tự chạy; vẫn phân tích tay được mọi tệp đã lập chỉ mục. Phân tích thất bại thì lần xử lý sau xếp lại.
+- Tự động sau khi lập chỉ mục thành công, khi đã đặt `SWIFT_ML_BASE_URL` và `SWIFT_ML_INSIGHTS` không tắt, và chỉ cho tài liệu, bảng tính, ảnh do người dùng tải lên. Trang web, mã nguồn và tệp do hệ thống tạo (bản chép lời, nhận theo nhãn “chép lời”; bản dịch, nhận theo bản ghi dịch) không tự chạy; vẫn phân tích tay được mọi tệp đã lập chỉ mục. Phân tích thất bại thì lần xử lý sau xếp lại.
 - Xử lý lại ra cùng run id thì không chạy lại. Ra run id khác (đổi trình đọc hay tham số) thì bản phân tích thành cũ: tệp được tự phân tích sẽ chạy lại (kể cả khi lần xử lý đó xảy ra trong lúc đang phân tích), tệp khác hiện “Kết quả cũ” (`outdated: true`).
 - `POST /drive/files/{id}/insights` (nút “Phân tích”, “Thử lại”, “Phân tích lại”) luôn chạy lại, trừ khi đang có job cho phiên bản đó. Tệp chưa từng xử lý: 409.
 - Tệp cũ không tự được phân tích.
@@ -283,16 +283,17 @@ Cả bản cài đặt chỉ có một sổ, nên chỉ tenant mặc định đ�
 |---|---|
 | `GET /drive/files/{id}/expense` | `{available, version, record}`; không gọi tới sổ |
 | `GET /drive/files/{id}/expense/draft` | giá trị điền sẵn, giá trị trong tài liệu, lý do phải xem lại, tài khoản, danh mục chi, giao dịch của phiên bản khác |
-| `POST /drive/files/{id}/expense` | body `{version, amount, date, seller, note, account_id, category_id, confirmed_amount?, acknowledge_previous?}` |
+| `POST /drive/files/{id}/expense` | body `{version, amount, date, seller, note, account_id, category_id, confirmed_amount?, acknowledge_previous?, acknowledge_similar?}` → `{record}`, hoặc `{record: null, similar: [{file_id, filename, state}]}` khi chưa ghi gì vì tệp khác có vẻ là cùng hóa đơn |
 | `POST /drive/files/{id}/expense/resolve` | body `{version, attempt, action: "recorded" \| "resend"}` cho bản ghi chưa rõ |
 
 ### Quy tắc
 
 - Máy chủ kiểm lại mọi giá trị. Số tiền là số nguyên đồng (gửi đi theo đơn vị phần trăm của ezBookkeeping), chỉ tài khoản VND. Ngày ghi lúc 12:00 giờ Việt Nam (UTC+7). Người bán và ghi chú vào ô ghi chú, tối đa 255 ký tự.
 - `confirmed_amount` phải bằng `amount` khi bản ghi có `needs_review`, không có tổng tiền, hoặc loại tiền không phải VND. Ngoại tệ không được quy đổi và không điền sẵn.
-- Mỗi phiên bản tệp nhiều nhất một giao dịch. Bản ghi `drive/expenses/{id}-{version}.json` được viết trước khi gọi và hoàn tất sau đó; bấm hai lần, hai tab, hai tiến trình hay khởi động lại không gửi lần hai.
-- Gửi rồi mà không biết kết quả (quá giờ, đứt kết nối, tiến trình chết, lỗi 5xx): trạng thái “Chưa rõ đã ghi hay chưa”, không tự gửi lại. Người dùng mở sổ kiểm tra rồi chọn “Đã ghi” hoặc “Gửi lại”. Mỗi phiên bản gửi cùng một `clientSessionId`, nhưng ezBookkeeping chỉ nhớ nó trong bộ nhớ, mặc định 5 phút, nên “Gửi lại” sau đó có thể ghi trùng.
-- Phiên bản mới của tệp đã ghi: phải xác nhận vẫn muốn ghi thêm. Cùng một hóa đơn tải lên thành hai tệp khác nhau thì không được phát hiện.
+- Máy chủ không tự gửi một phiên bản tệp hai lần: bản ghi `drive/expenses/{id}-{version}.json` được viết trước khi gọi và hoàn tất sau đó, nên bấm hai lần, hai tab, hai tiến trình hay khởi động lại không gửi lại. Đây không phải bảo đảm “nhiều nhất một giao dịch trong sổ”: khi người dùng chọn “Gửi lại” mà lần trước thật ra đã ghi, sổ có thể có hai giao dịch.
+- Gửi rồi mà không biết kết quả (quá giờ, đứt kết nối, tiến trình chết, lỗi 5xx): trạng thái “Chưa rõ đã ghi hay chưa”, không tự gửi lại. Người dùng mở sổ kiểm tra rồi chọn “Đã ghi” hoặc “Gửi lại”. Đã một lần không rõ kết quả thì mọi lần gửi sau không thành công (kể cả bị sổ từ chối) vẫn để trạng thái chưa rõ; chỉ một lần thành công hoặc nút “Đã ghi” mới kết thúc. Mỗi phiên bản gửi cùng một `clientSessionId`, nhưng ezBookkeeping chỉ nhớ nó trong bộ nhớ, mặc định 5 phút, nên “Gửi lại” sau đó có thể ghi trùng.
+- Phiên bản mới của tệp đã ghi: phải xác nhận vẫn muốn ghi thêm. 
+- Trước khi ghi, máy chủ cảnh báo khi một tệp khác người gọi được xem đã có giao dịch (hoặc chưa rõ) cùng số tiền, ngày và cùng người bán (hoặc một bên không ghi người bán); ghi tiếp cần `acknowledge_similar`. Tệp người gọi không được xem không được nhắc tới, và giao dịch nhập tay trong sổ hay tệp đã xoá hẳn thì không phát hiện được.
 - Xoá hẳn tệp hoặc phiên bản chỉ xoá bản ghi cục bộ, **không bao giờ xoá hay sửa giao dịch trong sổ**.
 
 ## Ngôn ngữ và bản dịch tiếng Việt
@@ -304,9 +305,14 @@ Bước phân tích ghi `language` (mã BCP-47, `null` khi quá ít chữ) vào 
 | `GET /drive/files/{id}/translation` | viewer | `{available, language, translatable, job, translation: {file_id, outdated} \| null, source: {file_id, outdated} \| null}` |
 | `POST /drive/files/{id}/translation` | editor | 202 job; phải sửa được tệp. Chưa cấu hình hoặc chưa xử lý: 409; tệp là bản dịch, tiếng Việt hay ngôn ngữ không hỗ trợ: 422 |
 
-- Job `translate` dịch theo đoạn, giữ thứ tự, tiêu đề, danh sách, bảng; khối mã giữ nguyên. Tạo `<tên>.vi.md` cạnh tệp gốc, đầu tệp ghi đây là bản dịch máy của tệp và phiên bản nào. Lỗi giữa chừng thì không tạo tệp; bấm “Thử lại”.
+- Job `translate` dịch theo đoạn, giữ thứ tự, tiêu đề, danh sách, bảng; khối mã giữ nguyên. Tạo tệp `.vi.md` cạnh tệp gốc, đầu tệp ghi đây là bản dịch máy của tệp và phiên bản nào. Lỗi giữa chừng thì không tạo tệp; bấm “Thử lại”.
 - Mỗi tệp gốc một tệp dịch: dịch lại cùng phiên bản không tạo thêm; phiên bản mới của tệp gốc làm bản dịch thành cũ, dịch lại ra phiên bản mới của tệp dịch.
-- Bản dịch theo quyền, chia sẻ và thư mục của tệp gốc. Như bản chép lời, đưa tệp gốc vào thùng rác hoặc xoá hẳn **không** đưa bản dịch đi theo.
+- Bản dịch luôn nằm cùng thư mục với tệp gốc và dùng quyền của tệp gốc; chuyển hoặc chia sẻ riêng bản dịch bị từ chối (409). Đổi quyền hay chuyển tệp gốc đi hết chuỗi bản ghi → bản chép lời → bản dịch. Dịch lại thì thư mục và quyền được đặt đúng trước khi ghi nội dung mới.
+- Bản dịch theo thùng rác của tệp gốc: khi mọi phiên bản của tệp gốc vào thùng rác thì bản dịch vào theo; khôi phục tệp gốc đưa về bản dịch đã đi theo cách đó (bản dịch bạn tự bỏ vào thùng rác thì ở lại). Không khôi phục riêng bản dịch khi tệp gốc còn trong thùng rác. Xoá hẳn tệp gốc xoá hẳn bản dịch cùng chỉ mục và bản ghi của nó. Bản dịch có thể được bỏ vào thùng rác một mình.
+- Bản chép lời thì **không** theo thùng rác của bản ghi; bản dịch của bản chép lời theo bản chép lời.
+- Tệp gốc vào thùng rác trong lúc job dịch đang chạy thì job thất bại và không tạo tệp.
+- Tên tệp dịch: `ten.md` → `ten.vi.md`; loại khác giữ phần mở rộng, ví dụ `report.pdf.vi.md`. Tệp là bản dịch hay không dựa trên bản ghi `drive/translations/`, không dựa trên nhãn “bản dịch”.
+- Khối mã thụt lề trong Markdown cũng được giữ nguyên.
 - Bản dịch không tự được phân tích hay dịch tiếp. Tài liệu dài hơn 200.000 ký tự chưa dịch được.
 - Mã, số, URL, e-mail và mã trong dòng được che bằng ký hiệu giữ chỗ trước khi dịch. Số viết bằng chữ, số dưới bốn chữ số đứng một mình và tên riêng vẫn do bộ dịch quyết định. Luôn đối chiếu bản gốc.
 - Chỉ dịch được cặp ngôn ngữ đã cài trên máy Mac; máy chủ không bao giờ yêu cầu tự tải (`autoDownload`). Thiếu cặp thì job báo cách cài (System Settings → General → Language & Region → Translation Languages). Ngày 29/12/2026 chỉ có Anh → Việt được cài.

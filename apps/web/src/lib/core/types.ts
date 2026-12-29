@@ -45,6 +45,7 @@ export type DriveFile = {
   auto_index: boolean;
   my_access: Access;
   shared: boolean;
+  has_translation?: boolean; // a Vietnamese translation that goes to the trash with it
 };
 export type FileVersion = { version: string; number: number; size_bytes: number; created_at: string; created_by: Person; current: boolean };
 export type DriveFileDetail = DriveFile & { versions: FileVersion[] };

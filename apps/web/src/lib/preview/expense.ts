@@ -1,5 +1,5 @@
 /** "Sổ chi tiêu" in the side panel: an invoice draft, written only on the confirm button (UC8). */
-import { apiFetch, jsonBody } from '../core/api';
+import { apiFetch, ApiError, jsonBody } from '../core/api';
 import { esc } from '../core/dom';
 import { formatNumber } from '../core/format';
 import type { FieldValue } from '../core/types';
@@ -21,8 +21,10 @@ type Record_ = {
 };
 type State = { available: boolean; version: string; record: Record_ | null };
 type Option = { id: string; name: string };
+type Similar = { file_id: string; filename: string; state: string };
 type Draft = {
   version: string;
+  filename: string;
   values: { amount: number | null; date: string; seller: string; note: string; account_id: string; category_id: string };
   source: { total: FieldValue | null; date: FieldValue | null; seller: FieldValue | null };
   needs_review: string[];
@@ -36,6 +38,7 @@ export type ExpenseHost = { fileId: string; isCurrent: () => boolean };
 
 const day = (iso: string) => iso.split('-').reverse().join('/');
 const money = (amount: number) => `${formatNumber(amount)} đ`;
+const RESEND_WARNING = 'Sổ chỉ tự chặn giao dịch trùng trong vài phút: hãy mở sổ kiểm tra trước khi gửi lại.';
 
 /** What the document itself says, under the input it fills. */
 function said(field: FieldValue | null): string {
@@ -62,7 +65,7 @@ function input(name: string, type: string, value: string, extra = ''): string {
   return `<input id="expense-${name}" name="${name}" class="ds-input" type="${type}" value="${esc(value)}" autocomplete="off" ${extra} />`;
 }
 
-async function draftDialog(url: string, draft: Draft, done: () => void): Promise<void> {
+async function draftDialog(url: string, draft: Draft): Promise<void> {
   const { values, source } = draft;
   const form = document.createElement('form');
   form.className = 'ds-field';
@@ -86,13 +89,27 @@ async function draftDialog(url: string, draft: Draft, done: () => void): Promise
     ${row('account', 'Tài khoản', `<select id="expense-account" name="account" class="ds-select">${options(draft.accounts, values.account_id)}</select>`)}
     ${row('category', 'Danh mục chi', `<select id="expense-category" name="category" class="ds-select">${options(draft.categories, values.category_id)}</select>`)}
     ${row('note', 'Ghi chú', input('note', 'text', values.note, 'maxlength="255"'))}
+    <div data-similar></div>
     <p class="ds-text-callout fp-danger" role="alert" data-error hidden></p>`;
   form.addEventListener('submit', (ev) => ev.preventDefault()); // Enter must not write anything
   const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement | null;
+  const likeness = form.querySelector<HTMLElement>('[data-similar]')!;
   field('amount')!.addEventListener('input', () => {
     const box = field('confirmed');
     if (box) box.checked = false; // it was for the amount that stood here
   });
+  for (const name of ['amount', 'date', 'seller']) {
+    field(name)!.addEventListener('input', () => likeness.replaceChildren()); // about the values that stood here
+  }
+  const warn = (similar: Similar[]) => {
+    const files = similar.map(
+      (s) => `<li>${esc(s.filename)}${s.state === 'recorded' ? '' : ' (chưa rõ đã ghi hay chưa)'}</li>`,
+    );
+    likeness.innerHTML = `<div class="fp-review ds-text-callout" role="alert"><span class="ds-text-callout-em">Có vẻ hóa đơn này đã được ghi từ tệp khác (cùng số tiền, ngày và người bán)</span>
+        <ul>${files.join('')}</ul></div>
+      <label class="ds-check ds-text-body"><input type="checkbox" class="ds-checkbox" name="similar" /> Vẫn ghi thêm giao dịch này</label>`;
+    field('similar')!.focus();
+  };
   const problem = form.querySelector<HTMLElement>('[data-error]')!;
   const fail = (text: string) => {
     problem.textContent = text;
@@ -102,7 +119,7 @@ async function draftDialog(url: string, draft: Draft, done: () => void): Promise
   const send = dialogButton('Ghi vào sổ chi tiêu', { variant: 'primary', onClick: submit });
   const dialog = openDialog({
     title: 'Bản nháp giao dịch chi',
-    subtitle: 'Chưa ghi gì cả. Đối chiếu từng giá trị rồi bấm ghi.',
+    subtitle: `Từ tệp “${draft.filename}”. Chưa ghi gì cả: đối chiếu từng giá trị rồi bấm ghi.`,
     body: form,
     footer: [dialogButton('Huỷ', { onClick: () => dialog.close() }), send],
   });
@@ -116,10 +133,12 @@ async function draftDialog(url: string, draft: Draft, done: () => void): Promise
     if (confirmed && !confirmed.checked) return fail('Đánh dấu xác nhận số tiền trước khi ghi.');
     const again = field('again');
     if (again && !again.checked) return fail('Đánh dấu nếu vẫn muốn ghi thêm một giao dịch.');
+    const similar = field('similar');
+    if (similar && !similar.checked) return fail('Đánh dấu nếu vẫn muốn ghi thêm giao dịch này.');
     send.disabled = true;
     problem.hidden = true;
     try {
-      const { record } = await apiFetch<{ record: Record_ }>(
+      const answer = await apiFetch<{ record: Record_ | null; similar?: Similar[] }>(
         url,
         jsonBody('POST', {
           version: draft.version,
@@ -131,15 +150,19 @@ async function draftDialog(url: string, draft: Draft, done: () => void): Promise
           category_id: field('category')!.value,
           confirmed_amount: confirmed ? amount : null,
           acknowledge_previous: Boolean(again),
+          acknowledge_similar: Boolean(similar),
         }),
       );
+      if (!answer.record) {
+        send.disabled = false;
+        return warn(answer.similar ?? []); // nothing was written
+      }
       dialog.close('ok');
-      if (record.state === 'recorded') toast('Đã ghi vào sổ chi tiêu', 'ok');
+      if (answer.record.state === 'recorded') toast('Đã ghi vào sổ chi tiêu', 'ok');
     } catch (err) {
       send.disabled = false;
       fail((err as Error).message);
     }
-    done(); // whatever happened, show what the server now holds
   }
   await dialog.closed;
 }
@@ -150,6 +173,7 @@ export function createExpense(host: ExpenseHost) {
   el.className = 'fp-section fp-expense';
   el.hidden = true;
   let state: State | null = null;
+  let failure = ''; // of the last state request; what was known before stays on the page
   let busy = false;
   let dead = false;
   let timer = 0;
@@ -170,7 +194,8 @@ export function createExpense(host: ExpenseHost) {
       case 'unknown':
         return `<p class="ds-text-callout fp-danger" role="alert">Chưa rõ đã ghi hay chưa: ${what}.</p>${reason}
           <span class="ds-text-callout ds-fg-secondary">Mở sổ chi tiêu kiểm tra. Có giao dịch này thì chọn “Đã ghi”; chỉ “Gửi lại” khi không thấy.</span>
-          <div class="ds-cluster">${button('recorded', 'Đã ghi')}${button('resend', 'Gửi lại')}</div>`;
+          <div class="ds-cluster">${button('recorded', 'Đã ghi')}${button('resend', 'Gửi lại')}</div>
+          <span class="ds-text-callout ds-fg-secondary">${RESEND_WARNING}</span>`;
       case 'failed':
         return `<p class="ds-text-callout fp-danger" role="alert">Chưa ghi được.</p>${reason}${button('draft', 'Soạn lại…')}`;
       default:
@@ -178,19 +203,38 @@ export function createExpense(host: ExpenseHost) {
     }
   }
 
+  /** The first button of the section, else the section, so that focus is not lost when it is redrawn. */
+  function focus() {
+    el.tabIndex = -1;
+    (el.querySelector<HTMLElement>('[data-expense]:not(:disabled)') ?? el).focus({ preventScroll: true });
+  }
+
   function draw() {
-    const show = Boolean(state?.available) && host.isCurrent();
+    const show = host.isCurrent() && (state ? state.available : Boolean(failure));
+    const held = el.contains(document.activeElement);
     el.hidden = !show;
-    el.innerHTML = show ? `<h3 class="ml-section-label">Sổ chi tiêu</h3>${body(state!.record)}` : '';
+    const problem = failure
+      ? `<p class="ds-text-callout fp-danger" role="alert">Không tải được trạng thái sổ chi tiêu: ${esc(failure)}</p>${button('reload', 'Tải lại')}`
+      : '';
+    el.innerHTML = show ? `<h3 class="ml-section-label">Sổ chi tiêu</h3>${state ? body(state.record) : ''}${problem}` : '';
+    if (held) focus();
   }
 
   async function load() {
     const request = ++seq;
     window.clearTimeout(timer);
-    // An older server has no such endpoint: show nothing.
-    const next = await apiFetch<State>(url).catch(() => null);
+    let next: State | null = state;
+    let problem = '';
+    try {
+      next = await apiFetch<State>(url);
+    } catch (err) {
+      // 404: an older server, or the file is no longer there for the caller.
+      if ((err as ApiError).status === 404) next = null;
+      else problem = (err as Error).message;
+    }
     if (dead || request !== seq) return;
     state = next;
+    failure = problem;
     draw();
     if (state?.record?.state === 'sending') timer = window.setTimeout(load, POLL_MS);
   }
@@ -198,11 +242,12 @@ export function createExpense(host: ExpenseHost) {
   el.addEventListener('click', async (ev) => {
     const action = (ev.target as Element).closest<HTMLElement>('[data-expense]')?.dataset.expense;
     if (!action || busy) return;
+    if (action === 'reload') return load();
     const record = state!.record;
     if (action === 'resend') {
       const sure = await confirmDialog({
         title: 'Gửi lại giao dịch?',
-        message: 'Chỉ gửi lại khi bạn đã mở sổ chi tiêu và không thấy giao dịch này, nếu không sổ có thể bị ghi hai lần.',
+        message: `${RESEND_WARNING} Chỉ gửi lại khi không thấy giao dịch này, nếu không sổ có thể bị ghi hai lần.`,
         confirmLabel: 'Gửi lại',
         destructive: true,
       });
@@ -214,8 +259,11 @@ export function createExpense(host: ExpenseHost) {
       if (action === 'draft') {
         const draft = await apiFetch<Draft>(`${url}/draft`);
         busy = false;
+        if (dead || !host.isCurrent()) return; // the user is looking at another file by now
         draw();
-        await draftDialog(url, draft, load);
+        await draftDialog(url, draft);
+        await load(); // whatever happened in there, show what the server now holds
+        if (!dead) focus();
         return;
       }
       await apiFetch(`${url}/resolve`, jsonBody('POST', { version: state!.version, attempt: record!.attempt, action }));
@@ -224,6 +272,7 @@ export function createExpense(host: ExpenseHost) {
     }
     busy = false;
     await load();
+    if (!dead) focus();
   });
 
   load();

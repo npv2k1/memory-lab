@@ -87,9 +87,11 @@ export function uploadVersion(file: DriveFileDetail, status: (text: string, canc
 }
 
 export async function trash(file: DriveFileDetail): Promise<void> {
+  // Read again: a translation may have been made since the page was drawn.
+  const { has_translation: translated } = await driveApi.file(file.id).catch(() => file);
   const sure = await confirmDialog({
     title: 'Chuyển vào thùng rác?',
-    message: `“${file.filename}” và mọi phiên bản sẽ vào thùng rác. Bạn khôi phục được từ đó.`,
+    message: `“${file.filename}” và mọi phiên bản sẽ vào thùng rác. Bạn khôi phục được từ đó.${translated ? ' Bản dịch tiếng Việt của tệp cũng vào theo.' : ''}`,
     confirmLabel: 'Chuyển vào thùng rác',
     destructive: true,
   });

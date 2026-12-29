@@ -391,7 +391,7 @@ async function reprocess(targets: DriveFile[], withOptions: boolean): Promise<vo
 async function trash(f: DriveFile): Promise<void> {
   const confirmed = await confirmDialog({
     title: 'Chuyển vào thùng rác?',
-    message: `Chuyển “${f.filename}” vào thùng rác? Tệp bị ẩn khỏi Tệp, chỉ mục và tìm kiếm cho đến khi khôi phục.`,
+    message: `Chuyển “${f.filename}” vào thùng rác? Tệp bị ẩn khỏi Tệp, chỉ mục và tìm kiếm cho đến khi khôi phục.${f.has_translation ? ' Bản dịch tiếng Việt của tệp cũng vào thùng rác.' : ''}`,
     confirmLabel: 'Chuyển vào thùng rác',
     destructive: true,
   });

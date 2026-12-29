@@ -12,7 +12,7 @@ import { icon } from '../ui/icons';
 import { emptyState, errorState, skeleton } from '../ui/states';
 import { toast } from '../ui/toast';
 
-type Trashed = Awaited<ReturnType<typeof driveApi.trashed>>[number] & { my_access?: 'edit' | 'view' };
+type Trashed = Awaited<ReturnType<typeof driveApi.trashed>>[number] & { my_access?: 'edit' | 'view'; has_translation?: boolean };
 /** One file of the trash with every version of it that is there. */
 type Entry = { id: string; filename: string; bank_id: string; versions: Trashed[] };
 
@@ -171,10 +171,13 @@ function restore(entry: Entry): Promise<void> {
   }, `Không khôi phục được “${entry.filename}”`);
 }
 
+/** The server purges the translation with a file that goes for good. */
+const translated = (entry: Entry) => entry.versions.some((v) => v.has_translation);
+
 async function purge(entry: Entry): Promise<void> {
   const confirmed = await confirmDialog({
     title: 'Xoá hẳn?',
-    message: `Xoá hẳn “${entry.filename}”? Không khôi phục lại được.`,
+    message: `Xoá hẳn “${entry.filename}”? Không khôi phục lại được.${translated(entry) ? ' Bản dịch tiếng Việt của tệp cũng bị xoá hẳn.' : ''}`,
     confirmLabel: 'Xoá hẳn',
     destructive: true,
   });
@@ -191,10 +194,11 @@ async function purge(entry: Entry): Promise<void> {
 async function emptyTrash(): Promise<void> {
   const mine = entries.filter(editable).length;
   const others = entries.length - mine;
+  const along = entries.some((e) => editable(e) && translated(e)) ? ' Bản dịch của những tệp này cũng bị xoá hẳn.' : '';
   const kept = others ? ` ${formatNumber(others)} tệp bạn chỉ được xem vẫn ở lại.` : '';
   const confirmed = await confirmDialog({
     title: 'Dọn sạch thùng rác?',
-    message: `Xoá hẳn ${formatNumber(mine)} tệp trong thùng rác mà bạn được sửa? Không khôi phục lại được.${kept}`,
+    message: `Xoá hẳn ${formatNumber(mine)} tệp trong thùng rác mà bạn được sửa? Không khôi phục lại được.${along}${kept}`,
     confirmLabel: 'Dọn sạch',
     destructive: true,
   });
