@@ -8,6 +8,7 @@ import { download } from '../preview/fallback';
 import { mountViewer } from '../preview';
 import { createInsights } from '../preview/insights';
 import { createPanel, type Tab } from '../preview/panel';
+import { createPhoto } from '../preview/photo';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
 import { fileTile } from '../ui/fileTile';
@@ -30,6 +31,7 @@ type Session = {
   viewer: Viewer | null;
   panel: ReturnType<typeof createPanel> | null;
   insights: ReturnType<typeof createInsights> | null;
+  photo: ReturnType<typeof createPhoto> | null;
   settings: Promise<DriveSettings>;
   meta: string[]; // the viewer's words under the file name
   siblings: { prev?: string; next?: string };
@@ -52,6 +54,7 @@ function dispose() {
   session.viewer?.destroy?.();
   session.panel?.destroy();
   session.insights?.destroy();
+  session.photo?.destroy();
   session = null;
 }
 
@@ -75,7 +78,7 @@ function reset() {
 async function load(id: string, wanted: string, doan: number | null, keepFocus = false) {
   dispose();
   const s: Session = (session = {
-    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null,
+    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null, photo: null,
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
   s.settings.catch(() => {}); // reported where it is used
@@ -119,6 +122,14 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
         return added;
       },
     });
+    if (file.kind === 'image') {
+      s.photo = createPhoto({
+        fileId: id,
+        filename: file.filename,
+        version: () => s.version,
+        canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
+      });
+    }
     s.settings.then((settings) => {
       myRole = settings.my_role;
       if (alive(s)) s.insights?.reload();
@@ -260,6 +271,7 @@ function drawPanel(s: Session) {
     detail: s.file!.search.state === 'storage_only' ? { chunks: [], top_entities: [] } : s.detail,
     selected: s.doan,
     insights: s.insights!.el,
+    photo: s.photo?.el ?? null,
     images: s.images,
   });
 }
@@ -325,6 +337,7 @@ async function refresh(s: Session) {
     drawHeader(s);
     drawPanel(s);
     s.insights?.reload(); // processing queues an analysis, and tags decide what is still suggested
+    s.photo?.reload();
     watchProcessing(s);
     await loadDetail(s);
   } catch (err) {
