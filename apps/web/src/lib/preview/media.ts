@@ -110,12 +110,14 @@ function wavePlayer(box: HTMLElement, audio: HTMLAudioElement, levels: number[])
   update();
 }
 
-/** Job progress under the player. Returns stop(). */
-function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSettings>): () => void {
+/** Job progress under the player. */
+function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSettings>) {
   let stopped = false;
   let timer = 0;
   let choice: SpeechOptions | null = null; // only when swift-ml adds languages to choose from
   let picked: string | undefined; // undefined: the server decides, as without swift-ml
+  let offering = false; // the box says whether the file can be searched
+  let indexed = false; // it became searchable while this preview was open
 
   const chooser = () =>
     choice
@@ -126,6 +128,7 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
       : '';
 
   function paint(text: string, { button = '', disabled = false, progress = -1, link = '', alert = false, retry = false } = {}) {
+    offering = false;
     const pick = button && !disabled ? chooser() : '';
     box.innerHTML = `<div class="fp-transcribe__text ds-text-callout ${alert ? 'fp-danger' : 'ds-fg-secondary'}" role="${alert ? 'alert' : 'status'}">${esc(text)}
         ${progress >= 0 ? `<progress max="100" value="${progress}" aria-label="Tiến độ chép lời">${progress}%</progress>` : ''}
@@ -140,14 +143,15 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
       box.querySelector<HTMLButtonElement>('[data-start]')!.disabled = false;
     });
   }
-  const offer = () =>
-    paint(
-      [
-        host.file.search.state === 'searchable' ? 'Chép lời sẽ đưa cả lời nói vào tìm kiếm.' : 'Chưa tìm theo nội dung được. Chép lời sẽ đưa bản ghi này vào tìm kiếm.',
-        choice?.note ? `Chưa hỏi được ngôn ngữ của swift-ml: ${choice.note}` : '',
-      ].join(' ').trim(),
-      { button: 'Chép lời' },
-    );
+  const hint = () =>
+    [
+      indexed || host.file.search.state === 'searchable' ? 'Chép lời sẽ đưa cả lời nói vào tìm kiếm.' : 'Chưa tìm theo nội dung được. Chép lời sẽ đưa bản ghi này vào tìm kiếm.',
+      choice?.note ? `Chưa hỏi được ngôn ngữ của swift-ml: ${choice.note}` : '',
+    ].join(' ').trim();
+  const offer = () => {
+    paint(hint(), { button: 'Chép lời' });
+    offering = true;
+  };
 
   function follow(job: Job) {
     const progress = Number(job.progress) || 0;
@@ -224,14 +228,21 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
     (err) => !stopped && paint(`Không đọc được cài đặt chép lời: ${err.message}`, { alert: true }),
   );
 
-  return () => {
-    stopped = true;
-    window.clearTimeout(timer);
+  return {
+    searchable() {
+      indexed = true;
+      // Only the words change: the language picked and the focus stay.
+      if (offering) box.querySelector('.fp-transcribe__text')!.textContent = hint();
+    },
+    stop() {
+      stopped = true;
+      window.clearTimeout(timer);
+    },
   };
 }
 
 /** The key frame and highlights of a video (UC17), as times that start playback there. */
-function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement) {
+function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement, searchable: () => void) {
   let stopped = false;
   let timer = 0;
   let found: VideoState | null = null;
@@ -333,7 +344,10 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement) {
       timer = window.setTimeout(load, POLL_MS);
     } else if (following && job?.id === following) {
       following = '';
-      if (job.status === 'completed') host.changed?.(); // the file became searchable
+      if (job.status === 'completed') {
+        if (found?.indexed) searchable();
+        host.changed?.(); // the header and side panel
+      }
     }
   }
 
@@ -393,8 +407,10 @@ export function mediaViewer(host: Host, kind: 'video' | 'audio', settings: Promi
   </div>`;
   const box = host.stage.querySelector<HTMLElement>('.fp-media__player')!;
   const error = host.stage.querySelector<HTMLElement>('.fp-media__error')!;
-  const stopTranscribe = transcribeBox(host.stage.querySelector<HTMLElement>('.fp-transcribe')!, host, settings);
-  const times = player instanceof HTMLVideoElement ? videoBox(host.stage.querySelector<HTMLElement>('.fp-video')!, host, player) : null;
+  const transcribe = transcribeBox(host.stage.querySelector<HTMLElement>('.fp-transcribe')!, host, settings);
+  const times = player instanceof HTMLVideoElement
+    ? videoBox(host.stage.querySelector<HTMLElement>('.fp-video')!, host, player, transcribe.searchable)
+    : null;
 
   const fail = (reason: string) => {
     if (dead) return;
@@ -434,7 +450,7 @@ export function mediaViewer(host: Host, kind: 'video' | 'audio', settings: Promi
     destroy() {
       dead = true;
       times?.stop();
-      stopTranscribe();
+      transcribe.stop();
       player.pause();
       player.removeAttribute('src');
       player.load(); // stops the download

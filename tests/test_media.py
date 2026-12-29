@@ -5,6 +5,7 @@ import json
 
 import threading
 import time
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -478,7 +479,18 @@ def test_a_short_piece_is_not_left_before_a_long_sentence():
 
 def test_headings_and_list_items_end_like_sentences_and_wrapped_lines_do_not():
     blocks = [{"type": "text", "text": "# Plan\nThe first line is\nwrapped here.\n- apples\n- pears\n  from the north\n1. done:"}]
-    assert speech.speakable(blocks) == "Plan.\nThe first line is wrapped here.\napples.\npears from the north.\ndone:"
+    assert speech.speakable(blocks) == "Plan.\nThe first line is wrapped here.\napples.\npears from the north.\n1. done:"
+
+
+@pytest.mark.parametrize(("text", "spoken"), [
+    ("Công ty sẽ tuyển thêm\n250. Trong đó có kỹ sư.", "Công ty sẽ tuyển thêm 250. Trong đó có kỹ sư."),
+    ("Phòng họp nằm ở\n12) tầng hai", "Phòng họp nằm ở 12) tầng hai."),
+    ("Các bước:\n1. Mở tệp\n2. Lưu lại\n3) Đóng.", "Các bước:\n1. Mở tệp.\n2. Lưu lại.\n3) Đóng."),
+    ("Xong phần một.\n2. Phần hai", "Xong phần một.\n2. Phần hai."),
+    ("Ghi chú\n\n7. Hết", "Ghi chú.\n7. Hết."),
+])
+def test_numbers_are_always_spoken_and_only_a_list_starts_a_new_line(text, spoken):
+    assert speech.speakable([{"type": "text", "text": text}]) == spoken
 
 
 def test_a_url_is_read_as_its_site():
@@ -498,18 +510,48 @@ def test_marks_codes_and_placeholders_are_not_read():
     assert speech.speakable(blocks) == "The plan.\nItem, Price.\nPen, 5.\nSee the page now.\nSpoken words."
 
 
-def test_a_voice_the_mac_no_longer_takes_is_looked_up_again(tmp_path):
+@pytest.mark.parametrize(("status", "dropped"), [(422, True), (404, True), (429, False), (500, False), (503, False)])
+def test_only_a_refusal_of_the_request_drops_the_kept_voice(tmp_path, status, dropped):
     app = media_app(tmp_path)
     app.fake.language = "en"
     doc = add(app, "report.md", LONG)
     work(app)
     speech_info(app, doc)
-    real = app.pipeline.swift_ml._transport
-    app.pipeline.swift_ml._transport = httpx.MockTransport(lambda r: httpx.Response(422, json={"success": False}))
+    app.pipeline.swift_ml._transport = httpx.MockTransport(lambda r: httpx.Response(status, json={"success": False}))
     assert piece(app, doc, 0).status_code == 502
+    assert bool(list(app.pipeline.store.path("drive/speech-voices").iterdir())) != dropped
+
+
+@pytest.mark.parametrize("stale", ["old", "other text"])
+def test_the_kept_voice_is_asked_again_when_stale_and_still_used_while_the_mac_is_off(tmp_path, monkeypatch, stale):
+    app = media_app(tmp_path)
+    app.fake.language = "en"
+    doc = add(app, "report.md", LONG)
+    work(app)
+    first = speech_info(app, doc)
+    assert first["language"] == "en"
+
+    def make_stale():
+        if stale == "old":
+            monkeypatch.setattr(speech, "VOICE_MAX_AGE", timedelta(0))
+        else:
+            monkeypatch.setattr(speech, "_text_of", lambda services, doc: f"{len(asked)} Lịch giao hàng.")
+
+    asked: list[str] = []
+
+    def off(request):
+        asked.append(request.url.path)
+        raise httpx.ConnectError("off")
+
+    real = app.pipeline.swift_ml._transport
+    app.pipeline.swift_ml._transport = httpx.MockTransport(off)
+    make_stale()
+    assert speech_info(app, doc)["voice"] == first["voice"] and asked == ["/v1/text/detect-language"]
+    assert speech_info(app, doc)["voice"] == first["voice"] and len(asked) == 1  # not at once again
     app.pipeline.swift_ml._transport = real
-    assert not list(app.pipeline.store.path("drive/speech-voices").iterdir())
-    assert piece(app, doc, 0).status_code == 200
+    monkeypatch.setattr(speech, "RETRY_AFTER", timedelta(0))
+    app.fake.language = "vi"
+    assert speech_info(app, doc)["voice"]["name"] == "Linh"
 
 
 def test_a_long_document_is_read_piece_by_piece_and_cached(tmp_path):
@@ -685,6 +727,11 @@ class VideoCapture:
             os.abort()
         if MODE == "huge":
             raise AssertionError("decoded")
+        if MODE == "noisy":
+            for _ in range(2000):
+                os.write(2, b"moov atom not found " * 250)
+            os.write(2, b"\\n/srv/data/secret folder/x: v.mp4: Invalid data END")
+            return False, None
         return True, None
 
     def release(self):
@@ -693,6 +740,8 @@ class VideoCapture:
 
 class _Buffer:
     def tobytes(self):
+        if MODE == "env":
+            return ",".join(sorted(os.environ)).encode()
         return b"\\xff\\xd8\\xff frame"
 
 
@@ -727,3 +776,19 @@ def test_a_hostile_video_only_loses_its_frame(fake_cv2, monkeypatch, mode):
     monkeypatch.setattr(video, "FRAME_TIMEOUT_S", 3)
     with pytest.raises(video.FrameError, match="Không đọc được khung hình"):
         fake_cv2(mode)
+
+
+def test_the_decoding_process_gets_no_secrets(fake_cv2, monkeypatch):
+    for name in ("TRANSCRIBE_API_KEY", "OPENAI_API_KEY", "DATABASE_URL", "MEMORY_LAB_TOKEN"):
+        monkeypatch.setenv(name, "secret")
+    names = set(fake_cv2("env")[0].decode().split(","))
+    assert {"PATH", "PYTHONPATH"} <= names
+    assert names <= set(video.CHILD_ENV) | {"LC_CTYPE"}  # Python adds it itself
+
+
+def test_only_a_short_tail_of_the_decoder_output_is_logged_without_paths(fake_cv2, caplog):
+    with pytest.raises(video.FrameError):
+        fake_cv2("noisy")
+    [message] = [r.getMessage() for r in caplog.records if r.name == video.__name__]
+    assert message.endswith("Invalid data END") and len(message) < 700
+    assert "v.mp4" not in message and "secret" not in message and "/" not in message

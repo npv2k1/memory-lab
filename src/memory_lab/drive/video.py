@@ -9,8 +9,11 @@ again needs no further analysis. A failure leaves the file as it was.
 from __future__ import annotations
 
 import logging
+import os
+import re
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -37,6 +40,13 @@ MAX_HIGHLIGHTS = 50
 _BOXES = {b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"}  # how an MP4 or MOV file may start
 FRAME_TIMEOUT_S = 60
 _FRAME_READER = Path(__file__).with_name("frame_reader.py")
+# All that Python and OpenCV need: the decoder of a hostile file gets no keys or connection strings.
+CHILD_ENV = (
+    "PATH", "PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS", "OPENCV_LOG_LEVEL", "SYSTEMROOT",
+)
+_STDERR_KEPT = 4096
+_STDERR_LOGGED = 500
 
 
 class FrameError(Exception):
@@ -85,19 +95,53 @@ def extract_frame(path: Path, at_ms: int) -> tuple[bytes, int]:
     failed = FrameError("Không đọc được khung hình của video")
     if not container:
         raise failed
-    try:  # -P: nothing next to the script is imported
-        done = subprocess.run(
-            [sys.executable, "-P", str(_FRAME_READER), str(path), str(at_ms)],
-            capture_output=True, timeout=FRAME_TIMEOUT_S, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise failed from None
-    if done.returncode == frame_reader.NO_OPENCV:
+    returncode, output, errors = _run_reader(path, at_ms)
+    if returncode == frame_reader.NO_OPENCV:
         raise FrameError("Máy chủ không có công cụ đọc khung hình video (OpenCV)")
-    time_ms, _, jpeg = done.stdout.partition(b"\n")
-    if done.returncode or not jpeg:
+    time_ms, _, jpeg = output.partition(b"\n")
+    if returncode or not jpeg:
+        logger.warning("video_frame_failed returncode=%s stderr=%s", returncode, _tail(errors, path))
         raise failed
     return jpeg, int(time_ms)
+
+
+def _run_reader(path: Path, at_ms: int) -> tuple[int | None, bytes, bytes]:
+    """(exit code, stdout, the end of stderr) of frame_reader; no exit code when it did not finish."""
+    errors = bytearray()
+    try:  # -P: nothing next to the script is imported
+        process = subprocess.Popen(
+            [sys.executable, "-P", str(_FRAME_READER), str(path), str(at_ms)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={name: os.environ[name] for name in CHILD_ENV if name in os.environ},
+        )
+    except OSError:
+        return None, b"", b""
+    stream, process.stderr = process.stderr, None
+
+    def drain() -> None:  # a broken file can make FFmpeg write without end
+        with stream:
+            while chunk := stream.read1(65536):
+                errors.extend(chunk)
+                del errors[:-_STDERR_KEPT]
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    try:
+        output, _ = process.communicate(timeout=FRAME_TIMEOUT_S)
+        returncode = process.returncode
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        output, returncode = b"", None
+    reader.join()
+    return returncode, output, bytes(errors)
+
+
+def _tail(errors: bytes, path: Path) -> str:
+    """The last words of the decoder, without the names and paths of files."""
+    text = errors.decode("utf-8", "replace").replace(str(path), "[path]").replace(path.name, "[file]")
+    text = re.sub(r"\S*[/\\]\S*", "[path]", text)
+    return " ".join(text.split())[-_STDERR_LOGGED:]
 
 
 def _time(value: Any) -> int:

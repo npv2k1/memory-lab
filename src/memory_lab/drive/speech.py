@@ -3,13 +3,15 @@
 The text is what the newest completed run of the version read, so what was redacted there stays redacted.
 It is cut at sentence ends and each piece is spoken only when it is asked for. The audio is a
 size-limited cache in ``drive/speech``, keyed by content hash, language, voice and text. The language and
-voice found for a content hash are kept in ``drive/speech-voices``, so cached audio plays without swift-ml.
+voice found for a content hash are kept in ``drive/speech-voices`` and asked again when the text read changes
+or they get old; while swift-ml does not answer the kept ones are used, so cached audio still plays.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document
@@ -25,12 +27,17 @@ if TYPE_CHECKING:
 
 PIECE_CHARS = 1500  # well under the 5000 the server takes, so that the first piece starts soon
 DETECT_CHARS = 2000
+VOICE_MAX_AGE = timedelta(days=7)
+RETRY_AFTER = timedelta(minutes=10)  # a Mac that is off answers only when the timeout ends
 _SENTENCE_END = re.compile(r"(?<=[.!?…。])\s+|\n+")
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _URL = re.compile(r"\b(?:https?://|www\.)[^\s<>()\[\]\"']+")
-# Headings, quotes, list and emphasis marks, and the start times of a transcript.
-_MARKS = re.compile(r"^\s*(?:#{1,6}\s+|>\s?|[-*+•]\s+|\d{1,3}[.)]\s+|\[(?:\d+:)?\d\d:\d\d\]\s*)|\*\*|__|`|<br>")
-_OWN_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+•]\s|\d{1,3}[.)]\s|\||\[(?:\d+:)?\d\d:\d\d\])")
+# Headings, quotes, list and emphasis marks, and the start times of a transcript. Numbers are always spoken.
+_MARKS = re.compile(r"^\s*(?:#{1,6}\s+|>\s?|[-*+•]\s+|\[(?:\d+:)?\d\d:\d\d\]\s*)|\*\*|__|`|<br>")
+_OWN_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+•]\s|\||\[(?:\d+:)?\d\d:\d\d\])")
+_BULLET = re.compile(r"^\s*[-*+•]\s")
+_NUMBERED = re.compile(r"^\s*\d{1,3}[.)]\s")  # also how a wrapped sentence may go on: "250. Trong đó"
+_ENDS = (".", "!", "?", "…", "。", ":")
 _TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]*-{3}[\s:|-]*$")
 
 
@@ -44,12 +51,13 @@ def _site(found: re.Match) -> str:
 def _paragraphs(text: str) -> list[str]:
     """Wrapped lines joined; a heading, list item, table row or timed paragraph stands on its own."""
     found: list[str] = []
-    open_ = False  # whether the next line may continue the last one
+    open_ = item = False  # whether the next line may continue the last one, which is a list item
     for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("```") or _TABLE_RULE.match(line):
             open_ = False
             continue
-        starts = bool(_OWN_LINE.match(line))
+        numbered = bool(_NUMBERED.match(line)) and (not open_ or item or found[-1].endswith(_ENDS))
+        starts = numbered or bool(_OWN_LINE.match(line))
         words = _URL.sub(_site, _MARKS.sub("", _LINK.sub(r"\1", line))).strip()
         if words.startswith("|"):
             words = ", ".join(cell.strip() for cell in words.strip("|").split("|") if cell.strip())
@@ -59,9 +67,10 @@ def _paragraphs(text: str) -> list[str]:
             found[-1] = f"{found[-1]} {words}"
         else:
             found.append(words)
+            item = numbered or bool(_BULLET.match(line))
         open_ = not line.lstrip().startswith(("#", "|"))
     # Without an end a heading or list item is read into what follows it.
-    return [words if words.endswith((".", "!", "?", "…", "。", ":", ";", ",")) else f"{words}." for words in found]
+    return [words if words.endswith((*_ENDS, ";", ",")) else f"{words}." for words in found]
 
 
 def speakable(blocks: list[dict]) -> str:
@@ -146,19 +155,40 @@ def _voice_key(doc: Document) -> str:
 def _spoken_by(
     services: TenantServices, doc: Document, client: SwiftMLClient, text: str
 ) -> tuple[str, dict] | None:
-    """(language, voice), asked once per content: the answer sends the start of the text to swift-ml."""
+    """(language, voice). Asking sends the start of the text to swift-ml, so the answer is kept."""
     store = services.store
+    start = text[:DETECT_CHARS]
+    now = datetime.now(UTC)
     try:
         kept = store.get(_voice_key(doc))
-        return kept["language"], kept["voice"]
+        old = (kept["language"], kept["voice"])
     except (FileNotFoundError, KeyError, ValueError):
-        pass
-    language = client.detect_language(text[:DETECT_CHARS])
-    if not language or not (voice := pick_voice(client.voices(language), language)):
+        kept = old = None
+
+    def keep(record: dict) -> None:
+        with store.lock(doc.id):
+            store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
+            store.put(_voice_key(doc), record)
+
+    if kept:
+        fresh = kept.get("text") == digest(start.encode()) and (
+            now - datetime.fromisoformat(kept["at"]) < VOICE_MAX_AGE
+        )
+        failed = kept.get("failed_at")
+        if fresh or (failed and now - datetime.fromisoformat(failed) < RETRY_AFTER):
+            return old
+    try:
+        language = client.detect_language(start)
+        voice = pick_voice(client.voices(language), language) if language else None
+    except SwiftMLError:
+        if not kept:
+            raise
+        keep({**kept, "failed_at": now.isoformat()})
+        return old
+    if not voice:
+        store.path(_voice_key(doc)).unlink(missing_ok=True)
         return None
-    with store.lock(doc.id):
-        store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
-        store.put(_voice_key(doc), {"language": language, "voice": voice})
+    keep({"language": language, "voice": voice, "text": digest(start.encode()), "at": now.isoformat()})
     return language, voice
 
 
@@ -194,7 +224,7 @@ def audio(services: TenantServices, doc: Document, number: int, cache_max: int) 
         try:
             content = services.pipeline.swift_ml.synthesize(pieces[number], voice=voice["identifier"])
         except SwiftMLError as exc:
-            if exc.status is not None:  # refused: the voice may be gone, so it is looked up again
+            if exc.status and 400 <= exc.status < 500 and exc.status != 429:  # the voice may be gone
                 store.path(_voice_key(doc)).unlink(missing_ok=True)
             raise
         with store.lock(doc.id):
