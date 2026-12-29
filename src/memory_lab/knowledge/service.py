@@ -159,20 +159,31 @@ class KnowledgeService:
             return {}
         try:
             norm = NormalizedDocument.model_validate(self.store.get(norm_key))
-            return {
-                b.id: {
+            meta, start = {}, 0
+            for b in norm.blocks:
+                meta[b.id] = {
                     "heading": " › ".join(b.heading_hierarchy) if b.heading_hierarchy else "",
                     "page": b.page,
                     "type": b.type,
                     "bbox": b.bbox,
+                    "span": (start, start + len(b.text)),  # in the normalized text, as chunk offsets are
                 }
-                for b in norm.blocks
-            }
+                start += len(b.text) + 2
+            return meta
         except Exception:
             return {}
 
     def _block_boxes(self, run_id: str, block_meta: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Where each block sits on its page, for runs of the apple parser. Sizes share the box's unit."""
+        """Where each block sits on its page, for runs of the apple parser. Sizes share the box's unit.
+
+        Unreadable positions give no boxes: the text is still worth showing.
+        """
+        try:
+            return self._apple_boxes(run_id, block_meta)
+        except Exception:
+            return {}
+
+    def _apple_boxes(self, run_id: str, block_meta: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         placed = {
             bid: meta for bid, meta in block_meta.items() if (meta.get("bbox") or {}).get("coord_origin") == "TOPLEFT"
         }
@@ -190,6 +201,20 @@ class KnowledgeService:
                 edges = {edge: meta["bbox"][edge] for edge in "ltrb"}
                 boxes[bid] = {"page": meta["page"], **edges, "width": width, "height": height}
         return boxes
+
+    @staticmethod
+    def _main_block(chunk: Chunk, previous: Chunk | None, block_meta: dict[str, dict[str, Any]]) -> str | None:
+        """The block holding most of the chunk's text once the overlap with the previous chunk is left out."""
+        if chunk.char_start is None or chunk.char_end is None:
+            return None
+        start = max(chunk.char_start, (previous.char_end or 0) if previous else 0)
+
+        def shared(bid: str) -> int:
+            first, last = block_meta[bid]["span"]
+            return min(last, chunk.char_end) - max(first, start)
+
+        found = [bid for bid in chunk.block_ids if bid in block_meta and shared(bid) > 0]
+        return max(found, key=shared, default=None)
 
     def storage_usage(self) -> dict[str, Any]:
         """Bytes, documents and searchable chunks, in total and by bank, type and source.
@@ -355,6 +380,14 @@ class KnowledgeService:
                         ent_counter[e.normalized_name] += 1
                         ent_meta.setdefault(e.normalized_name, {"id": e.normalized_name, "name": e.name, "type": e.type})
 
+                boxes = [{**block_boxes[bid], "bid": bid} for bid in chunk.block_ids if bid in block_boxes]
+                # Where to scroll to: a chunk may open with the end of the one before it.
+                main = self._main_block(chunk, raw_chunks[idx - 1] if idx else None, block_meta) if block_boxes else None
+                for box in boxes:
+                    if box.pop("bid") == main:
+                        box["main"] = True
+                main_page = block_meta[main]["page"] if main else None
+
                 phrase_counter.update(extract_topic_phrases(chunk.text))
                 chunks_out.append(
                     {
@@ -364,7 +397,8 @@ class KnowledgeService:
                         "heading": heading,
                         "page": page,
                         "block_ids": chunk.block_ids,
-                        "boxes": [block_boxes[bid] for bid in chunk.block_ids if bid in block_boxes],
+                        "boxes": boxes,
+                        **({"main_page": main_page} if main_page else {}),
                         "element_type": chunk.element_type,
                         "symbol": chunk.symbol,
                         "line_start": chunk.line_start,

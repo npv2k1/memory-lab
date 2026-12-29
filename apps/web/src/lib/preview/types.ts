@@ -2,7 +2,7 @@
 import type { DriveFileDetail, Preview } from '../core/types';
 
 /** A block's place on its page, from the top left; `width` and `height` are the page in the same unit. */
-export type BlockBox = { page: number; l: number; t: number; r: number; b: number; width: number; height: number };
+export type BlockBox = { page: number; l: number; t: number; r: number; b: number; width: number; height: number; main?: boolean };
 
 /** One chunk of GET /documents/{id}/versions/{v}/detail. */
 export type Chunk = {
@@ -15,6 +15,7 @@ export type Chunk = {
   element_type: string;
   symbol: string | null;
   boxes?: BlockBox[]; // apple parser only; older servers omit it
+  main_page?: number; // where most of the chunk is, past its overlap; apple parser only
   entities: { id: string; name: string }[];
 };
 

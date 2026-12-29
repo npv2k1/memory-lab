@@ -186,18 +186,24 @@ export function pdfViewer(host: Host): Viewer {
     const boxed = chunk.boxes?.filter((box) => box.page === index + 1) ?? [];
     const found = page.size ? fractions(boxed, page.size) : [];
     if (found.length) {
+      // Screen readers hear the chunk's place once, on its main page when that one has a frame.
+      const spoken = chunk.boxes!.some((box) => box.page === chunk!.main_page) ? chunk.main_page : chunk.boxes![0].page;
+      const main = Math.max(0, found.findIndex((box) => box.main));
       found.forEach((box, i) => {
         const el = document.createElement('div');
         el.className = 'fp-mark';
-        el.setAttribute('role', 'img');
-        el.setAttribute('aria-label', `Vị trí đoạn ${chunk!.index + 1} trên trang ${index + 1}`);
+        if (spoken === index + 1 && i === main) {
+          el.setAttribute('role', 'img');
+          el.setAttribute('aria-label', `Vị trí đoạn ${chunk!.index + 1} trên trang ${index + 1}`);
+        } else el.setAttribute('aria-hidden', 'true');
+        if (box.main) el.dataset.main = '';
         placeBox(el, box);
         if (i === 0 && index === chunkPage) el.innerHTML = badge;
         page.el.append(el);
       });
       return;
     }
-    if (index < chunkPage || index > chunkPage + 1) return;
+    if (index < chunkPage || index > Math.max(chunkPage + 1, (chunk.main_page ?? 0) - 1)) return;
     const { width, height } = page.el.getBoundingClientRect();
     blocks(chunkRects(page, fold(chunk.text).text)).forEach((box, i) => {
       const el = document.createElement('div');
@@ -210,6 +216,9 @@ export function pdfViewer(host: Host): Viewer {
       page.el.append(el);
     });
   }
+
+  /** Pages already on screen do not draw again, so they are framed from here. */
+  const markDrawn = () => pages.forEach((page, index) => page.drawn && mark(index));
 
   /** For chunks without a page number: the first page whose text holds the chunk. */
   async function findPage(needle: string, seq: number): Promise<number> {
@@ -235,17 +244,20 @@ export function pdfViewer(host: Host): Viewer {
     if (dead || seq !== selectSeq) return;
     if (index < 0) return say(`Không tìm thấy nguyên văn đoạn ${next.index + 1} trong tệp.`);
     chunkPage = index;
-    goTo(index);
+    // Open where most of the chunk is, not where its overlap starts.
+    const target = next.main_page && next.main_page <= pages.length ? next.main_page - 1 : index;
+    markDrawn();
+    goTo(target);
     // The pane may refit while the page is being drawn, which starts that page again: wait for the drawing that stays.
     let drawnAt: number;
     do {
       drawnAt = zoom;
-      await draw(index);
+      await draw(target);
       if (dead || seq !== selectSeq) return;
     } while (drawnAt !== zoom);
-    mark(index);
-    const box = pages[index].el.querySelector<HTMLElement>('.fp-mark');
-    if (!box) return say(`Không tìm thấy nguyên văn đoạn ${next.index + 1} trên trang ${index + 1}; đã mở trang này.`);
+    markDrawn();
+    const box = pages[target].el.querySelector<HTMLElement>('.fp-mark[data-main]') ?? pages[target].el.querySelector<HTMLElement>('.fp-mark');
+    if (!box) return say(`Không tìm thấy nguyên văn đoạn ${next.index + 1} trên trang ${target + 1}; đã mở trang này.`);
     const offset = box.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
     scroller.scrollTop += offset - Math.max(24, (scroller.clientHeight - box.offsetHeight) / 3);
   }

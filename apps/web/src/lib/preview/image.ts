@@ -13,6 +13,7 @@ export function imageViewer(host: Host): Viewer {
   let zoom: number | null = null; // null = fit
   let turns = 0;
   let chunk: Chunk | null = null;
+  let revealed: string | null = null; // the chunk already scrolled to
   let resize: ResizeObserver | null = null;
   const source = mediaSource(host);
 
@@ -35,10 +36,10 @@ export function imageViewer(host: Host): Viewer {
   image.draggable = false;
   const overlay = document.createElement('div');
   overlay.className = 'fp-image__marks';
-  const told = document.createElement('p'); // the frames in words
+  const told = document.createElement('p'); // the frames in words, on screen only when there are none
   told.className = 'ds-sr-only';
   told.setAttribute('role', 'status');
-  host.stage.querySelector('.fp-image')!.append(told);
+  host.stage.querySelector('.fp-image')!.prepend(told);
 
   const quarter = () => turns % 2 === 1;
   const fitScale = () => {
@@ -64,21 +65,31 @@ export function imageViewer(host: Host): Viewer {
     label.textContent = zoom === null ? 'Vừa khung' : `${formatNumber(Math.round(s * 100))}%`;
   }
 
-  /** Frame the selected chunk and bring the first frame into view. */
+  /** Frame the selected chunk; when the selection changes, bring its main part into view. */
   function mark() {
     if (!image.naturalWidth) return; // applied once the image is loaded
     const size = { width: image.naturalWidth, height: image.naturalHeight };
-    const frames = fractions(chunk?.boxes ?? [], size).map((box) => {
+    const found = fractions(chunk?.boxes ?? [], size);
+    const frames = found.map((box) => {
       const el = document.createElement('div');
       el.className = 'fp-mark';
       placeBox(el, box);
       return el;
     });
     overlay.replaceChildren(...frames);
-    told.textContent = frames.length ? `Đã khoanh đoạn ${chunk!.index + 1} trên ảnh: ${chunk!.text.slice(0, 200)}` : '';
-    if (!frames.length) return;
+    const missing = chunk?.boxes && !frames.length;
+    told.className = missing ? 'fp-pdf__note' : 'ds-sr-only';
+    const words = missing
+      ? `Không khoanh được đoạn ${chunk!.index + 1} trên ảnh.`
+      : frames.length
+        ? `Đã khoanh đoạn ${chunk!.index + 1} trên ảnh: ${chunk!.text.slice(0, 200)}`
+        : '';
+    if (told.textContent !== words) told.textContent = words; // a repeat would be read out again
+    if (!chunk) revealed = null;
+    if (!frames.length || revealed === chunk!.id) return; // a refresh of the file leaves the view alone
+    revealed = chunk!.id;
     const view = scroller.getBoundingClientRect();
-    const at = frames[0].getBoundingClientRect();
+    const at = frames[Math.max(0, found.findIndex((box) => box.main))].getBoundingClientRect();
     scroller.scrollLeft += at.left + at.width / 2 - (view.left + view.width / 2);
     scroller.scrollTop += at.top + at.height / 2 - (view.top + view.height / 2);
   }

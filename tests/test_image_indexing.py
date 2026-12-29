@@ -1,7 +1,10 @@
+import io
+
 import httpx
 import pytest
 from apple_fixtures import SCAN, TYPED, FakeSwiftML, note, pdf, png
 from fastapi.testclient import TestClient
+from PIL import Image
 from qdrant_client import QdrantClient
 
 from apps.api.main import create_app
@@ -224,7 +227,7 @@ def test_chunk_detail_carries_the_boxes_of_an_apple_run(tmp_path):
         return [box for chunk in detail["chunks"] for box in chunk["boxes"]]
 
     assert boxes(image) == [
-        {"page": 1, "l": 20.0, "t": 10.0, "r": 120.0, "b": 20.0, "width": 200, "height": 100},
+        {"page": 1, "l": 20.0, "t": 10.0, "r": 120.0, "b": 20.0, "width": 200, "height": 100, "main": True},
         {"page": 1, "l": 40.0, "t": 50.0, "r": 90.0, "b": 70.0, "width": 200, "height": 100},
     ]
     # The page with a text layer has no positions; the scanned one is measured in points.
@@ -244,3 +247,58 @@ def test_chunk_detail_ignores_boxes_of_other_parsers(tmp_path):
     pipeline.store.put(f"{prefix}/normalized.json", normalized)
     detail = api.get(f"/documents/{doc.id}/versions/{doc.version}/detail").json()
     assert [chunk["boxes"] for chunk in detail["chunks"]] == [[]]
+
+
+SMALL = AUTO.model_copy(update={"chunk_size": 200, "overlap": 100})
+LONG = "Câu dài để lấp đầy đoạn này. " * 5  # about 150 characters, so two of them make overlapping chunks
+
+
+def detail_of(tmp_path, content, name, documents, config=SMALL):
+    pipeline = make_pipeline(tmp_path, FakeSwiftML(documents=documents))
+    api = TestClient(create_app(Settings(_env_file=None, data_dir=tmp_path), pipeline))
+    doc = add(pipeline, name, content)
+    run_id = pipeline.process(doc.id, doc.version, config)["pipeline_run_id"]
+
+    def read():
+        response = api.get(f"/documents/{doc.id}/versions/{doc.version}/detail")
+        assert response.status_code == 200
+        return response.json()["chunks"]
+
+    return pipeline.store, f"runs/{run_id}", read
+
+
+def test_the_main_block_of_a_chunk_is_past_the_overlap(tmp_path):
+    def by_page(request):  # the pages differ in width
+        first = Image.open(io.BytesIO(request.content)).width < 600
+        return [note("a", "paragraph", ("Một. " if first else "Hai. ") + LONG, at=(0.1, 0.1, 0.5, 0.1))]
+
+    content = pdf({"image": True, "size": (200, 300)}, {"image": True, "size": (300, 300)})
+    *_, read = detail_of(tmp_path, content, "a.pdf", by_page)
+    second = read()[1]
+    assert second["page"] == 1  # it opens with the overlap
+    assert [box["page"] for box in second["boxes"]] == [1, 2]
+    assert second["main_page"] == 2
+    assert [box.get("main", False) for box in second["boxes"]] == [False, True]
+
+
+def test_the_main_block_may_be_on_a_page_without_boxes(tmp_path):
+    typed = {"text": ["This page has a real text layer, line one.", "And a second line of the same page."] * 3}
+    documents = [note("a", "paragraph", "Ngắn.", at=(0.1, 0.1, 0.5, 0.1))]
+    *_, read = detail_of(tmp_path, pdf(typed, SCAN), "a.pdf", documents, AUTO)
+    (chunk,) = read()
+    assert chunk["main_page"] == 1
+    assert [(box["page"], box.get("main", False)) for box in chunk["boxes"]] == [(2, False)]
+
+
+@pytest.mark.parametrize("damage", ["parsed.json", "bbox"])
+def test_unreadable_positions_give_no_boxes(tmp_path, damage):
+    documents = [note("a", "paragraph", "Dòng", at=(0.1, 0.1, 0.5, 0.1))]
+    store, prefix, read = detail_of(tmp_path, png(), "a.png", documents, AUTO)
+    assert read()[0]["boxes"]
+    if damage == "bbox":
+        normalized = store.get(f"{prefix}/normalized.json")
+        del normalized["blocks"][0]["bbox"]["r"]
+        store.put(f"{prefix}/normalized.json", normalized)
+    else:
+        store.path(f"{prefix}/parsed.json").write_text("{damaged")
+    assert [chunk["boxes"] for chunk in read()] == [[]]

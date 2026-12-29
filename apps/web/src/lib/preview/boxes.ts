@@ -1,7 +1,7 @@
 /** Block boxes as fractions of the page that is on screen. */
 import type { BlockBox } from './types';
 
-export type Fraction = { left: number; top: number; width: number; height: number };
+export type Fraction = { left: number; top: number; width: number; height: number; main?: boolean };
 
 const SLACK = 0.01; // rounding of boxes and page sizes
 
@@ -10,13 +10,13 @@ const SLACK = 0.01; // rounding of boxes and page sizes
  * reaching outside its page, would be drawn in the wrong place, so it is left out.
  */
 export function fractions(boxes: BlockBox[], shown: { width: number; height: number }): Fraction[] {
-  return boxes.flatMap(({ l, t, r, b, width, height }) => {
+  return boxes.flatMap(({ l, t, r, b, width, height, main }) => {
     if (Math.abs((width * shown.height) / (height * shown.width) - 1) > 0.02) return [];
     const [left, top, right, bottom] = [l / width, t / height, r / width, b / height];
     if (!(left >= -SLACK && top >= -SLACK && right <= 1 + SLACK && bottom <= 1 + SLACK && right > left && bottom > top)) return [];
     const x = Math.max(0, left);
     const y = Math.max(0, top);
-    return [{ left: x, top: y, width: Math.min(1, right) - x, height: Math.min(1, bottom) - y }];
+    return [{ left: x, top: y, width: Math.min(1, right) - x, height: Math.min(1, bottom) - y, main }];
   });
 }
 
