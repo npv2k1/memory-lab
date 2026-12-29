@@ -137,3 +137,23 @@ def test_too_many_pixels_is_rejected(monkeypatch, side):
         warnings.simplefilter("ignore", Image.DecompressionBombWarning)
         with pytest.raises(ValueError, match="điểm ảnh"):
             prepare_image(content, "image/png")
+
+
+def test_unreadable_exif_is_ignored():
+    content = encode(Image.new("RGB", (40, 20), "green"), "WEBP", exif=b"Exif\x00\x00garbage-not-tiff")
+    result_bytes, mime = prepare_image(content, "image/webp")
+    assert mime == "image/png"
+    assert decode(result_bytes).size == (40, 20)
+
+
+@pytest.mark.parametrize("step", ["_flatten", "_encode", "_shrink_to_jpeg"])
+def test_a_failing_conversion_step_reports_a_damaged_image(monkeypatch, step):
+    def broken(*args, **options):
+        raise SyntaxError("broken")
+
+    content = encode(noise(64, 64), "WEBP")
+    monkeypatch.setattr(images, step, broken)
+    if step == "_shrink_to_jpeg":
+        monkeypatch.setattr(images, "MAX_BYTES", 100)
+    with pytest.raises(ValueError, match="Không đọc được ảnh"):
+        prepare_image(content, "image/webp")

@@ -12,6 +12,7 @@ MAX_LONG_EDGE = 6000
 _PASS_THROUGH = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", "TIFF": "image/tiff"}
 _OPENABLE = ("JPEG", "PNG", "TIFF", "WEBP", "GIF", "BMP", "AVIF")
 _HEIC_MIMES = {"image/heic", "image/heif"}
+_DAMAGED = "Không đọc được ảnh: tệp hỏng hoặc định dạng không được hỗ trợ"
 
 
 def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
@@ -27,12 +28,15 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
     fits = len(content) <= MAX_BYTES
     if fits and image.format in _PASS_THROUGH:
         return content, _PASS_THROUGH[image.format]
-    image = _flatten(ImageOps.exif_transpose(image))
-    if fits:
-        png = _encode(image, "PNG")
-        if len(png) <= MAX_BYTES:
-            return png, "image/png"
-    return _shrink_to_jpeg(image), "image/jpeg"
+    try:
+        image = _flatten(_upright(image))
+        if fits:
+            png = _encode(image, "PNG")
+            if len(png) <= MAX_BYTES:
+                return png, "image/png"
+        return _shrink_to_jpeg(image), "image/jpeg"
+    except Exception as exc:
+        raise ValueError(_DAMAGED) from exc
 
 
 def _decode(content: bytes) -> Image.Image:
@@ -47,10 +51,19 @@ def _decode(content: bytes) -> Image.Image:
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ValueError(too_many) from exc
     except Exception as exc:  # damaged files make Pillow's decoders raise many different types
-        raise ValueError("Không đọc được ảnh: tệp hỏng hoặc định dạng không được hỗ trợ") from exc
+        raise ValueError(_DAMAGED) from exc
     if oversized:
         raise ValueError(too_many)
     return image
+
+
+def _upright(image: Image.Image) -> Image.Image:
+    """Apply the EXIF orientation; unreadable EXIF is dropped and the image is not rotated."""
+    try:
+        return ImageOps.exif_transpose(image)
+    except Exception:
+        image.info.pop("exif", None)
+        return image
 
 
 def _flatten(image: Image.Image) -> Image.Image:

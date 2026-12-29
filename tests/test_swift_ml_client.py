@@ -360,3 +360,17 @@ def test_settings():
     for value in (0, 17):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, swift_ml_max_parallel=value)
+
+
+@pytest.mark.parametrize("value", [0, -1])
+def test_a_parallel_limit_below_one_is_rejected(value):
+    with pytest.raises(ValueError):
+        SwiftMLClient("http://zero.test", max_parallel=value)
+    assert SwiftMLClient("http://zero.test", max_parallel=1).max_parallel == 1
+
+
+@pytest.mark.parametrize("unit", [{"sourceText": "a", "targetText": None}, {"sourceText": "a"}, "a"])
+def test_translate_without_target_text_fails(unit):
+    api, _ = client(envelope({"translations": [unit]}))
+    with pytest.raises(SwiftMLError):
+        api.translate(["a"], "en")

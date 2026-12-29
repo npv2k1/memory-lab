@@ -49,6 +49,8 @@ class SwiftMLClient:
         max_parallel: int = 4,
         transport: httpx.BaseTransport | None = None,
     ):
+        if max_parallel < 1:  # a semaphore of 0 would block every request for good
+            raise ValueError("max_parallel phải từ 1 trở lên")
         self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
         self.languages = languages
@@ -167,9 +169,11 @@ class SwiftMLClient:
                 body["source"] = source
             data = self._json("translate", "/v1/translation/translate", body=body)
             try:
-                results = [str(unit["targetText"]) for unit in data["translations"]]
+                results = [unit["targetText"] for unit in data["translations"]]
             except (KeyError, TypeError) as exc:
                 raise SwiftMLError("swift-ml trả về bản dịch không đúng định dạng") from exc
+            if not all(isinstance(result, str) for result in results):
+                raise SwiftMLError("swift-ml trả về bản dịch không đúng định dạng")
             if len(results) != len(batch):
                 raise SwiftMLError("swift-ml trả về thiếu bản dịch")
             translated.extend(results)
