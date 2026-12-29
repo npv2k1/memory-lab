@@ -1,10 +1,12 @@
 """HEIC on a server that cannot decode it (no pillow-heif). Runs with the library installed too, by
 pretending it is missing; nothing here needs a real HEIC picture."""
 
+import io
 import subprocess
 import sys
 
 import pytest
+from PIL import Image
 
 from memory_lab.documents import images
 from memory_lab.documents.images import prepare_image, scaled
@@ -13,6 +15,27 @@ from memory_lab.drive import photos
 from tests.test_photos import CONFIG, FakePhotos, add, build, derived, ok, png, similar, state, work
 
 HEIC = b"\0\0\0\x18ftypheic" + bytes(32)
+
+
+def avif_typed_as_heic():
+    """A real AVIF under the generic brand ``mif1``, which the sniffer takes for HEIC."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 48), "teal").save(buffer, "AVIF")
+    content = bytearray(buffer.getvalue())
+    content[8:12] = b"mif1"
+    return bytes(content)
+
+
+def check_avif_answers(app, doc, name):
+    """What the server says about such a file, with or without pillow-heif."""
+    shown = ok(app.get(f"/drive/files/{doc['id']}/preview", headers=app.owner))
+    if name.endswith(".avif"):  # the browser shows it, and boxes can be drawn on it
+        assert (shown["type"], shown["mime_type"]) == ("image", "image/avif") and "converted" not in shown
+    else:
+        assert shown["type"] == "none" and "HEIC" not in shown["reason"]
+    for operation in ("thumbnail", "preview"):
+        response = derived(app, doc, operation)
+        assert response.status_code == 422 and "không đọc được ảnh HEIC" not in response.json()["detail"]
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +71,7 @@ def test_a_heic_photo_needs_no_fingerprint(app):
     doc = add(app, "a.heic", HEIC)
     assert queued(app) == ["photo"]
     shown = state(app, doc)
-    assert (shown["analyzed"], shown["comparable"]) == (True, False)
+    assert (shown["analyzed"], shown["comparable"], shown["heic_unreadable"]) == (True, False, True)
     assert app.fake.count("featureprint") == 0
     assert similar(app, doc) == {"ready": False, "items": [], "best": False}
 
@@ -106,3 +129,18 @@ def test_a_library_that_cannot_load_is_reported_as_missing():
 def test_the_library_is_loaded_only_when_a_heic_picture_arrives():
     code = "import sys; import memory_lab.documents.images; assert 'pillow_heif' not in sys.modules"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("name", ["a.avif", "a.heic"])
+def test_an_avif_typed_as_heic_is_not_called_unreadable(app, name, monkeypatch):
+    doc = add(app, name, avif_typed_as_heic())
+    assert app.pipeline.store.document(doc["id"], doc["version"]).mime_type == "image/heic"
+    assert [job["status"] for job in work(app)] == ["completed"]
+    shown = state(app, doc)
+    assert (shown["comparable"], shown["heic_unreadable"]) == (False, False)
+    check_avif_answers(app, doc, name)
+    monkeypatch.setattr(images, "MAX_BYTES", 10)
+    with pytest.raises(ValueError) as failed:
+        prepare_image(avif_typed_as_heic(), "image/heic")
+    assert "không đọc được ảnh HEIC" not in str(failed.value)
+

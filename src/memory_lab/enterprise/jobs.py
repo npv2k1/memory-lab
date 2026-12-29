@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import Document, PipelineConfig
+from memory_lab.documents.images import background_decoding
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
@@ -110,6 +111,7 @@ class JobQueue:
             except Exception:
                 logger.warning("redis_job_push_failed", extra={"job_id": job_id})
 
+    @background_decoding()
     def execute_job(
         self,
         job: dict[str, Any],

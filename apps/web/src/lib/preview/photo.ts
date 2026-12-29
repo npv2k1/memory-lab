@@ -18,7 +18,8 @@ const VIEWS = [
 type State = {
   available: boolean;
   applicable: boolean;
-  comparable: boolean; // false: this server cannot read HEIC
+  comparable: boolean; // false: it gets no fingerprint here
+  heic_unreadable?: boolean; // the reason is that this server cannot read HEIC
   analyzed: boolean;
   hints: string[];
   job: Job | null;
@@ -80,7 +81,8 @@ export function createPhoto(host: PhotoHost) {
   function search(): string {
     if (!state!.comparable) {
       const analyze = !state!.analyzed && !running() && state!.job?.status !== 'failed' && host.canEdit();
-      return `<p class="ds-text-callout ds-fg-secondary">Máy chủ này không đọc được ảnh HEIC nên chưa so sánh và xem trước được.</p>${analyze ? button('data-photo-retry', 'Phân tích ảnh') : ''}`;
+      const why = state!.heic_unreadable ? 'Máy chủ này không đọc được ảnh HEIC nên chưa so sánh và xem trước được.' : 'Chưa so sánh được ảnh này.';
+      return `<p class="ds-text-callout ds-fg-secondary">${why}</p>${analyze ? button('data-photo-retry', 'Phân tích ảnh') : ''}`;
     }
     return `${button('data-photo-similar', 'Tìm ảnh giống', running())}${found()}`;
   }

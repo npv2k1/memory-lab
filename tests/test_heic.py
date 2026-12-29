@@ -2,6 +2,7 @@
 
 import io
 import struct
+import threading
 import warnings
 
 import pytest
@@ -15,6 +16,7 @@ pillow_heif = pytest.importorskip(
     "pillow_heif", reason="pillow-heif is not installed: HEIC cannot be made or decoded", exc_type=ImportError
 )
 
+from tests.test_heic_unavailable import avif_typed_as_heic, check_avif_answers
 from tests.test_photos import CONFIG, FakePhotos, add, build, derived, ok, picture, png, share, similar, state, work
 
 GPS = {1: "N", 2: (21.0, 1.0, 2.0), 3: "E", 4: (105.0, 51.0, 0.0)}
@@ -216,18 +218,38 @@ def test_a_broken_file_is_not_converted_again(conversions):
     assert len(conversions) == 1
 
 
-def test_running_out_of_memory_is_not_remembered(conversions, monkeypatch):
-    content = heic(corner())
+@pytest.mark.parametrize("where", ["opening", "decoding"])
+def test_a_passing_failure_is_forgotten_after_a_while(conversions, monkeypatch, where):
+    content, now = heic(corner()), [1000.0]
+    monkeypatch.setattr(images, "_clock", lambda: now[0])
 
-    def no_memory(_image):
+    def hiccup(*_args, **_kwargs):
         with images._readable():
-            raise MemoryError
+            raise RuntimeError("resource temporarily unavailable")
 
     with monkeypatch.context() as patch:
-        patch.setattr(images, "_load", no_memory)
-        with pytest.raises(ValueError):
+        if where == "opening":
+            patch.setattr(images.Image, "open", hiccup)
+        else:
+            patch.setattr(images, "_load", hiccup)
+        with pytest.raises(ValueError, match="Không đọc được ảnh"):
             prepare_image(content, "image/heic")
+    now[0] += images.HEIC_FAILED_FOR_S - 1
+    with pytest.raises(ValueError, match="Không đọc được ảnh"):
+        prepare_image(content, "image/heic")
+    assert len(conversions) == 1
+    now[0] += 2
     assert prepare_image(content, "image/heic")[1] == "image/jpeg"
+    assert len(conversions) == 2 and not images._broken
+
+
+def test_only_so_many_failures_are_remembered(monkeypatch):
+    images._broken.clear()
+    monkeypatch.setattr(images, "_MAX_BROKEN", 2)
+    for size in (40, 60, 80):
+        with pytest.raises(ValueError):
+            prepare_image(b"\0\0\0\x18ftypheic" + bytes(size), "image/heic")
+    assert len(images._broken) == 2
 
 
 def test_avif_behaves_as_before():
@@ -373,3 +395,27 @@ def test_views_of_a_broken_file_convert_it_once(app, conversions):
     for operation in ("preview", "preview", "thumbnail", "cutout"):
         assert derived(app, doc, operation).status_code == 422
     assert len(conversions) == 1
+
+
+def test_a_background_job_waits_longer_than_a_request(app, monkeypatch):
+    doc = add(app, "a.heic", heic(corner()), process=False)
+    ok(app.post(f"/drive/files/{doc['id']}/photo", headers=app.owner), 202)
+    assert images.HEIC_WAIT_S <= 5 < images.HEIC_JOB_WAIT_S
+    monkeypatch.setattr(images, "HEIC_WAIT_S", 0.05)
+    images._heic_slot.acquire()
+    release = threading.Timer(1.0, images._heic_slot.release)
+    release.start()
+    try:
+        assert derived(app, doc, "preview").status_code == 503
+        assert [job["status"] for job in work(app)] == ["completed"]
+    finally:
+        release.join()
+
+
+@pytest.mark.parametrize("name", ["a.avif", "a.heic"])
+def test_an_avif_typed_as_heic_is_not_called_unreadable(app, name):
+    doc = add(app, name, avif_typed_as_heic())
+    work(app)
+    shown = state(app, doc)
+    assert (shown["comparable"], shown["heic_unreadable"]) == (False, False)
+    check_avif_answers(app, doc, name)

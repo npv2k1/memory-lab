@@ -25,7 +25,7 @@ from memory_lab.drive.insights import (
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.drive.preview import build_preview, preview_without_content, read_text
 from memory_lab.drive.transcribe import choose_locale, speech_options, transcript_job
-from memory_lab.drive import translate
+from memory_lab.drive import photos, translate
 from memory_lab.drive import speech, video
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantServices
@@ -81,17 +81,22 @@ def _latest_blocks(svc: TenantServices, doc: Document) -> list[dict] | None:
 
 
 def _preview_part(svc: TenantServices, doc: Document) -> dict[str, Any]:
-    # No browser shows HEIC: the viewer asks for the JPEG at derived/preview instead of the original.
-    # ".avif": an AVIF under a generic brand is typed as HEIC, and the browser shows it.
-    if doc.mime_type == "image/heic" and svc.pipeline.reads_images and not doc.filename.lower().endswith(".avif"):
-        if images.can_decode_heic():
-            return {"type": "image", "converted": True}
-        return {"type": "none", "reason": f"{images.NO_HEIC} nên chưa xem trước được"}
     described = {
         "filename": doc.filename,
         "mime_type": doc.mime_type,
         "kind": file_kind(doc.filename, doc.mime_type),
     }
+    if doc.mime_type == "image/heic":
+        # An AVIF under a generic brand is typed as HEIC, and the browser shows it as before.
+        if photos.holds_avif(svc.store, doc):
+            shown = preview_without_content(**described)
+            if shown and shown["type"] == "image":
+                return {**shown, "mime_type": "image/avif"}
+        # No browser shows HEIC: the viewer asks for the JPEG at derived/preview instead of the original.
+        elif svc.pipeline.reads_images:
+            if images.can_decode_heic():
+                return {"type": "image", "converted": True}
+            return {"type": "none", "reason": f"{images.NO_HEIC} nên chưa xem trước được"}
     blocks = _latest_blocks(svc, doc) if doc.filename.lower().endswith(".docx") else None
     # Asked first so that a video in S3 is not downloaded just to say that it is a video.
     return (

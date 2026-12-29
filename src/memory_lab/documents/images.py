@@ -9,9 +9,11 @@ import hashlib
 import io
 import logging
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 
@@ -38,14 +40,30 @@ NO_HEIC = "Máy chủ này không đọc được ảnh HEIC (chưa có pillow-h
 _BUSY = "Máy chủ đang giải mã ảnh HEIC khác: hãy thử lại sau ít phút"
 
 # A tiny HEIC can take over a gigabyte while it is decoded, so one at a time in the whole process.
-HEIC_WAIT_S = 30.0
+HEIC_WAIT_S = 3.0  # a request waits briefly, so that waiting ones do not hold the API's threads
+HEIC_JOB_WAIT_S = 60.0
 _heic_slot = threading.BoundedSemaphore(1)
-_broken: OrderedDict[bytes, None] = OrderedDict()  # hashes of files that failed, so no view tries again
+_background: ContextVar[bool] = ContextVar("heic_background", default=False)
+# Hashes of files that did not decode, with when they may be tried again: a failure can be passing (memory),
+# and libheif does not say so reliably.
+HEIC_FAILED_FOR_S = 300.0
+_broken: OrderedDict[bytes, float] = OrderedDict()
 _MAX_BROKEN = 256
+_clock = time.monotonic
 
 
 class ImageBusy(RuntimeError):
     """Too many HEIC pictures at once; the same file works later. Not a ValueError: the file is fine."""
+
+
+@contextmanager
+def background_decoding() -> Iterator[None]:
+    """For work nobody waits at: it may queue longer for the HEIC decoder."""
+    token = _background.set(True)
+    try:
+        yield
+    finally:
+        _background.reset(token)
 
 
 @cache
@@ -70,7 +88,7 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
             return _heic_to_jpeg(content), "image/jpeg"
         if len(content) > MAX_BYTES:
             hint = "hãy chuyển sang JPEG hoặc giảm kích thước"
-            if can_decode_heic():
+            if can_decode_heic() or _lists_avif(content):
                 raise ValueError(f"Ảnh HEIC lớn hơn 20 MB: {hint}")
             raise ValueError(f"{NO_HEIC} nên không thu nhỏ được ảnh lớn hơn 20 MB: {hint}")
         return content, "image/heic"
@@ -178,6 +196,11 @@ def _lists_avif(content: bytes) -> bool:
     return any(content[at:at + 4] in (b"avif", b"avis") for at in range(16, end, 4))
 
 
+def holds_avif(content: bytes) -> bool:
+    """Whether the start of a file says AVIF, whatever type the file was given."""
+    return content[4:8] == b"ftyp" and (content[8:12] in (b"avif", b"avis") or _lists_avif(content))
+
+
 def _boxes(content: bytes, at: int, end: int) -> Iterator[tuple[bytes, int, int]]:
     """(type, start of the body, end) of each ISO media box between ``at`` and ``end``."""
     while at + 8 <= end:
@@ -236,26 +259,31 @@ def _read_associations(data: bytes, found: dict[int, list[int]]) -> None:
 
 
 def _heic_to_jpeg(content: bytes) -> bytes:
-    """``_convert_heic``, one at a time, and never twice for a file that does not decode."""
+    """``_convert_heic``, one at a time, and not again for a while for a file that did not decode."""
     digest = hashlib.sha256(content).digest()
-    if digest in _broken:
-        raise ValueError(_DAMAGED)
-    if not _heic_slot.acquire(timeout=HEIC_WAIT_S):
+    _refuse_if_broken(digest)
+    if not _heic_slot.acquire(timeout=HEIC_JOB_WAIT_S if _background.get() else HEIC_WAIT_S):
         raise ImageBusy(_BUSY)
     try:
-        if digest in _broken:  # failed while this one was waiting
-            raise ValueError(_DAMAGED)
+        _refuse_if_broken(digest)  # it may have failed while this one was waiting
         return _convert_heic(content)
     except ValueError as exc:
-        cause = exc.__cause__
-        # Running out of memory says nothing about the file.
-        if str(exc) == _DAMAGED and not (isinstance(cause, MemoryError) or "emory" in str(cause)):
-            _broken[digest] = None
+        if str(exc) == _DAMAGED:
+            _broken[digest] = _clock() + HEIC_FAILED_FOR_S
             while len(_broken) > _MAX_BROKEN:
                 _broken.popitem(last=False)
         raise
     finally:
         _heic_slot.release()
+
+
+def _refuse_if_broken(digest: bytes) -> None:
+    until = _broken.get(digest)
+    if until is None:
+        return
+    if _clock() < until:
+        raise ValueError(_DAMAGED)
+    _broken.pop(digest, None)
 
 
 def _convert_heic(content: bytes) -> bytes:

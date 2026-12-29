@@ -81,6 +81,17 @@ def comparable(doc: Document, record: dict[str, Any] | None = None) -> bool:
     return images.can_decode_heic() and not record.get("not_comparable")
 
 
+def holds_avif(store: FileStore, doc: Document) -> bool:
+    """An AVIF under a generic brand is typed as HEIC. Reads the start of the file."""
+    with store.raw_path(doc).open("rb") as handle:
+        return images.holds_avif(handle.read(4096))
+
+
+def heic_unreadable(store: FileStore, doc: Document) -> bool:
+    """A real HEIC on a server that cannot decode it."""
+    return doc.mime_type == "image/heic" and not images.can_decode_heic() and not holds_avif(store, doc)
+
+
 def record_key(identity: str, version: str) -> str:
     return f"drive/photos/{identity}-{version}.json"
 
@@ -459,9 +470,9 @@ def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str)
     if operation == PREVIEW:
         made, mime = prepare_image(content, mime_type)  # the very picture swift-ml reads, so boxes fit
         if mime != "image/jpeg":
-            if not images.can_decode_heic():
+            if not (images.can_decode_heic() or images.holds_avif(content)):
                 raise Refused(f"{images.NO_HEIC} nên chưa xem trước được")
-            raise Refused("Chưa xem trước được ảnh HEIC này")
+            raise Refused("Chưa xem trước được ảnh này")
         return made, mime
     if operation == "scan":
         return client.document_scan(content, mime_type)
@@ -469,6 +480,8 @@ def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str)
         return client.foreground(content, mime_type)
     small, small_mime = scaled(content, mime_type, 4 * THUMBNAIL_EDGE)
     if small_mime == "image/heic":
+        if images.can_decode_heic() or images.holds_avif(content):
+            raise Refused("Chưa cắt được ảnh thu nhỏ cho ảnh này")
         raise Refused(f"{images.NO_HEIC} nên chưa cắt được ảnh thu nhỏ")
     annotations = client.saliency(small, small_mime).get("annotations") or []
     with Image.open(io.BytesIO(small)) as image:
