@@ -152,8 +152,8 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 | `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
 | `SWIFT_ML_INSIGHTS` | `true` | Tự phân tích tệp sau khi lập chỉ mục; chỉ có tác dụng khi đã đặt `SWIFT_ML_BASE_URL` |
 | `PHOTO_CACHE_MAX_BYTES` | 512 MB | Dung lượng tối đa của bản tạo thêm từ ảnh, mỗi tenant; vượt thì bỏ bản lâu không dùng nhất |
-| `SWIFT_ML_MEDIA_TIMEOUT_S` | `600` | Thời gian chờ của chép lời, phân tích video và tạo giọng đọc |
-| `SWIFT_ML_SPEECH_LOCALE` | trống | Ngôn ngữ (ví dụ `en-US`) chép lời bằng swift-ml khi người dùng không chọn gì |
+| `SWIFT_ML_MEDIA_TIMEOUT_S` | `600` | Thời gian chờ của chép lời và phân tích video (tạo giọng đọc dùng `SWIFT_ML_TIMEOUT_S`). Hai việc này chiếm nhiều nhất `SWIFT_ML_MAX_PARALLEL` − 1 lượt gọi cùng lúc |
+| `SWIFT_ML_SPEECH_LOCALE` | trống | Ngôn ngữ (ví dụ `en-US`) được chọn sẵn để chép lời bằng swift-ml; request không nêu ngôn ngữ chỉ dùng nó khi không có `TRANSCRIBE_*` |
 | `SWIFT_ML_VIDEO` | `true` | Tự đọc khung hình của video mới tải lên |
 | `SPEECH_CACHE_MAX_BYTES` | 200 MB | Dung lượng tối đa của giọng đọc đã tạo, mỗi tenant |
 
@@ -399,8 +399,8 @@ Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn ch
 
 - Có hai dịch vụ. `TRANSCRIBE_*` dùng cho tiếng Việt và mọi ngôn ngữ khác như trước. swift-ml chỉ được dùng cho ngôn ngữ người dùng chọn (hoặc đặt ở `SWIFT_ML_SPEECH_LOCALE`) trong số ngôn ngữ `/speech/locales` báo là `installed`, trừ tiếng Việt. Chỉ cấu hình một dịch vụ thì chỉ có ngôn ngữ của dịch vụ đó. Danh sách chọn ghi rõ dịch vụ sẽ dùng.
 - Không bao giờ tự chuyển sang dịch vụ kia khi một dịch vụ lỗi, vì bản ghi sẽ đi tới nơi khác.
-- `POST …/transcribe` không có `locale` thì dùng ngôn ngữ đã đặt, không đặt thì `TRANSCRIBE_*`; `locale=` (rỗng) hoặc `vi-*` là `TRANSCRIBE_*`.
-- Bản chép lời của hai dịch vụ giống nhau về tên, quyền, thư mục và phiên bản. Mỗi đoạn bắt đầu bằng mốc thời gian `[mm:ss]`. Với `TRANSCRIBE_*`, request giữ nguyên như trước (`response_format=json`), nên chỉ có mốc khi dịch vụ tự trả `segments`.
+- `POST …/transcribe` không có `locale` thì dùng `TRANSCRIBE_*` khi dịch vụ này đã cấu hình; chỉ khi không có nó mới dùng ngôn ngữ đã đặt. `locale=` (rỗng) hoặc `vi-*` là `TRANSCRIBE_*`. Web luôn gửi ngôn ngữ đang chọn (ngôn ngữ đã đặt được chọn sẵn); không hỏi được danh sách (trừ máy chủ cũ trả 404/405) thì chỉ báo lỗi kèm nút “Thử lại”, không có nút chép lời.
+- Bản chép lời của hai dịch vụ giống nhau về tên, quyền, thư mục và phiên bản. Với swift-ml, mỗi đoạn bắt đầu bằng mốc thời gian `[mm:ss]`. Với `TRANSCRIBE_*`, request và kết quả giữ nguyên như trước: chỉ lấy `text`, không có mốc thời gian.
 - Chép lại bằng ngôn ngữ khác tạo phiên bản mới của cùng bản chép lời.
 - Gửi tới swift-ml: đọc thẳng từ đĩa, tối đa 100 MB (lớn hơn bị từ chối trước khi gửi). Memory Lab không gửi `autoDownload`: ngôn ngữ chưa cài trên máy Mac thì job báo lỗi.
 - **Chưa kiểm chứng được trên máy thật (29/12/2026):** `/speech/locales` báo `en-US`, `en-GB` đã cài nhưng `/speech/transcribe` trả 422 `language_not_installed` với mọi `preset`. Phần này mới chỉ được thử với máy chủ giả theo tài liệu API.
@@ -408,17 +408,19 @@ Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn ch
 ### Video
 
 - Video MP4 hoặc MOV (xét theo nội dung) tải lên mới được job nền `video` đọc, khi đã đặt `SWIFT_ML_BASE_URL`, `SWIFT_ML_VIDEO` không tắt và thư mục không tắt tìm kiếm. Video cũ: bấm “Đọc khung hình để tìm kiếm”. Mỗi phiên bản tối đa một job đang chạy; job ảnh và video xếp sau lập chỉ mục và phân tích.
-- `/media/video/analyze` chỉ trả thời điểm khung hình đại diện và các đoạn nổi bật. Khung hình được lấy bằng OpenCV có sẵn trong image production (đi kèm Docling); cài đặt không có OpenCV thì vẫn có đoạn nổi bật, kèm thông báo, và video không tìm được theo nội dung.
+- `/media/video/analyze` chỉ trả thời điểm khung hình đại diện và các đoạn nổi bật. Khung hình được lấy bằng OpenCV có sẵn trong image production (đi kèm Docling); cài đặt không có OpenCV thì vẫn có đoạn nổi bật, kèm thông báo, và video không tìm được theo nội dung. Việc giải mã chạy trong tiến trình riêng, tối đa 60 giây và khung hình không quá 8192×4320 điểm ảnh, nên video hỏng chỉ mất khung hình.
 - Khung hình đi qua cùng đường đọc như ảnh (chữ, bảng, mã QR/mã vạch đã che, nhãn) và thành mục tìm kiếm của chính video, đầu đề “Khung hình lúc mm:ss”. Mở một kết quả tìm kiếm thì video nhảy tới thời điểm đó. Bản chép lời vẫn là tệp riêng.
-- Lỗi không đổi trạng thái của tệp. Kết quả đọc lưu ở `DATA_DIR/drive/videos`, nên “Xử lý lại” không gọi lại swift-ml; xóa hẳn thì xóa cả bản ghi.
-- `GET …/video` → `{available, applicable, video: {duration_ms, key_frame_ms, highlights: [{start_ms, duration_ms}], note} | null, job}`.
+- Lỗi không đổi trạng thái của tệp. Kết quả đọc lưu ở `DATA_DIR/drive/videos`, nên “Xử lý lại” không gọi lại swift-ml; xóa hẳn thì xóa cả bản ghi. Video bị đưa vào thùng rác trong lúc job chạy thì khôi phục xong vẫn chưa tìm được: bấm “Thử đọc lại video” để lập chỉ mục từ kết quả đã lưu.
+- `GET …/video` → `{available, applicable, video: {duration_ms, key_frame_ms, highlights: [{start_ms, duration_ms}], note} | null, indexed, job}`.
 
 ### Nghe tài liệu
 
-- Nút “Nghe” chỉ có ở tài liệu đã lập chỉ mục, khi có giọng cho ngôn ngữ nhận ra. Văn bản lấy từ lần xử lý mới nhất của phiên bản (bỏ dấu Markdown, mã QR/mã vạch và nhãn ảnh), nên nội dung đã che vẫn che.
+- Nút “Nghe” chỉ có ở tài liệu đã lập chỉ mục, khi có giọng cho ngôn ngữ nhận ra. Văn bản lấy từ lần xử lý mới nhất của phiên bản (bỏ dấu Markdown, mã QR/mã vạch và nhãn ảnh; dòng bị ngắt được nối lại, tiêu đề và mục danh sách đọc thành câu riêng, URL chỉ đọc tên trang), nên nội dung đã che vẫn che.
 - Cắt ở cuối câu thành các đoạn tối đa 1.500 ký tự; đoạn nào tới lượt mới tạo (đoạn kế được tạo khi đoạn trước bắt đầu phát), phát nối tiếp bằng Web Audio. Đóng xem trước hoặc đổi tệp thì dừng.
 - Giọng đọc lưu ở `DATA_DIR/drive/speech` theo hash nội dung, ngôn ngữ, giọng và đoạn văn, giới hạn `SPEECH_CACHE_MAX_BYTES`, gửi kèm `Cache-Control: private, no-store`, theo quyền của tệp và bị xóa khi xóa hẳn.
 
 ### Riêng tư
 
 Bản ghi, video và đoạn văn cần đọc được gửi tới máy chạy swift-ml; tạo giọng đọc chỉ cần quyền xem. Nhật ký không ghi lời nói hay nội dung.
+
+Mở xem trước một tài liệu đã lập chỉ mục là 2.000 ký tự đầu của nó được gửi tới máy đó để nhận ra ngôn ngữ, dù chưa bấm “Nghe”. Ngôn ngữ và giọng được nhớ theo hash nội dung (`DATA_DIR/drive/speech-voices`, xóa khi xóa hẳn tệp) nên chỉ hỏi một lần, và đoạn đã tạo vẫn phát được khi máy Mac tắt. Quyền xem vẫn được kiểm tra trước.

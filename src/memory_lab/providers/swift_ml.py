@@ -33,6 +33,7 @@ _FILE_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/heic": "heic
 _ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 _slots: dict[str, threading.BoundedSemaphore] = {}
+_media_slots: dict[str, threading.BoundedSemaphore] = {}  # long calls, so they never take every slot
 _slots_lock = threading.Lock()
 
 
@@ -60,13 +61,16 @@ class SwiftMLClient:
             raise ValueError("max_parallel phải từ 1 trở lên")
         self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
-        self.media_timeout = media_timeout  # transcription, video analysis and speech take far longer
+        self.media_timeout = media_timeout  # transcription and video analysis take far longer
         self.languages = languages
         self.max_parallel = max_parallel
         self._transport = transport
         # Shared by every client of this server, so that several clients do not multiply the limit.
         with _slots_lock:
             self._slot = _slots.setdefault(self.base_url, threading.BoundedSemaphore(max_parallel))
+            self._media_slot = _media_slots.setdefault(
+                self.base_url, threading.BoundedSemaphore(max(1, max_parallel - 1))
+            )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> SwiftMLClient:
@@ -226,7 +230,7 @@ class SwiftMLClient:
         payload = json.dumps(body).encode()
         response = self._send(
             "synthesize", "POST", "/v1/speech/synthesize", content=payload, size=len(payload),
-            content_type="application/json", timeout=self.media_timeout,
+            content_type="application/json",
         )
         return self._binary(response, "audio/")[0]
 
@@ -300,7 +304,7 @@ class SwiftMLClient:
         if size > MAX_MEDIA_BYTES:
             raise SwiftMLError(MEDIA_TOO_LARGE)
         mime = "audio/wav" if mime_type == "audio/x-wav" else mime_type
-        with path.open("rb") as handle:
+        with self._media_slot, path.open("rb") as handle:
             response = self._send(
                 action, "POST", endpoint, params=params, content=handle, size=size,
                 content_type=mime if mime in _MEDIA_TYPES else "application/octet-stream",

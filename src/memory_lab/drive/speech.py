@@ -2,7 +2,8 @@
 
 The text is what the newest completed run of the version read, so what was redacted there stays redacted.
 It is cut at sentence ends and each piece is spoken only when it is asked for. The audio is a
-size-limited cache in ``drive/speech``, keyed by content hash, language, voice and text.
+size-limited cache in ``drive/speech``, keyed by content hash, language, voice and text. The language and
+voice found for a content hash are kept in ``drive/speech-voices``, so cached audio plays without swift-ml.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from memory_lab.core.models import Document
 from memory_lab.documents.parsers.apple import LABELS_PREFIX, NOTHING_FOUND
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.photos import trim_cache
-from memory_lab.providers.swift_ml import SwiftMLClient
+from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import file_kind
 from memory_lab.storage.filesystem.store import FileStore, digest
 
@@ -26,32 +27,57 @@ PIECE_CHARS = 1500  # well under the 5000 the server takes, so that the first pi
 DETECT_CHARS = 2000
 _SENTENCE_END = re.compile(r"(?<=[.!?…。])\s+|\n+")
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_URL = re.compile(r"\b(?:https?://|www\.)[^\s<>()\[\]\"']+")
 # Headings, quotes, list and emphasis marks, and the start times of a transcript.
-_MARKS = re.compile(r"^\s*(?:#{1,6}\s+|>\s?|[-*+•]\s+|\[(?:\d+:)?\d\d:\d\d\]\s*)|\*\*|__|`|<br>")
+_MARKS = re.compile(r"^\s*(?:#{1,6}\s+|>\s?|[-*+•]\s+|\d{1,3}[.)]\s+|\[(?:\d+:)?\d\d:\d\d\]\s*)|\*\*|__|`|<br>")
+_OWN_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+•]\s|\d{1,3}[.)]\s|\||\[(?:\d+:)?\d\d:\d\d\])")
 _TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]*-{3}[\s:|-]*$")
+
+
+def _site(found: re.Match) -> str:
+    """A URL as the name of its site; the punctuation after it stays."""
+    url = found[0].rstrip(".,;:!?")
+    host = re.split(r"[/?#]", url.split("://", 1)[-1])[0].rsplit("@", 1)[-1]
+    return host.removeprefix("www.") + found[0][len(url):]
+
+
+def _paragraphs(text: str) -> list[str]:
+    """Wrapped lines joined; a heading, list item, table row or timed paragraph stands on its own."""
+    found: list[str] = []
+    open_ = False  # whether the next line may continue the last one
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("```") or _TABLE_RULE.match(line):
+            open_ = False
+            continue
+        starts = bool(_OWN_LINE.match(line))
+        words = _URL.sub(_site, _MARKS.sub("", _LINK.sub(r"\1", line))).strip()
+        if words.startswith("|"):
+            words = ", ".join(cell.strip() for cell in words.strip("|").split("|") if cell.strip())
+        if not words:
+            continue
+        if open_ and not starts:
+            found[-1] = f"{found[-1]} {words}"
+        else:
+            found.append(words)
+        open_ = not line.lstrip().startswith(("#", "|"))
+    # Without an end a heading or list item is read into what follows it.
+    return [words if words.endswith((".", "!", "?", "…", "。", ":", ";", ",")) else f"{words}." for words in found]
 
 
 def speakable(blocks: list[dict]) -> str:
     """The words of parsed blocks, without markup, codes and the placeholders of an empty image."""
-    lines = []
+    lines: list[str] = []
     for block in blocks:
         text = block.get("text") or ""
         if block.get("type") == "barcode" or text == NOTHING_FOUND or text.startswith(LABELS_PREFIX):
             continue
-        for line in text.splitlines():
-            if line.lstrip().startswith("```") or _TABLE_RULE.match(line):
-                continue
-            line = _MARKS.sub("", _LINK.sub(r"\1", line)).strip()
-            if line.startswith("|"):
-                line = ", ".join(cell.strip() for cell in line.strip("|").split("|") if cell.strip())
-            if line:
-                lines.append(line)
+        lines.extend(_paragraphs(text))
     return "\n".join(lines)
 
 
 def split_speech(text: str, limit: int = PIECE_CHARS) -> list[str]:
-    """Pieces of at most ``limit`` characters that end with a sentence; a longer sentence is cut
-    between words."""
+    """Pieces of at most ``limit`` characters that end with a sentence. A longer sentence is cut between
+    words, and so is one that would leave a very short piece before it."""
     units: list[str] = []
     for sentence in _SENTENCE_END.split(text):
         sentence = sentence.strip()
@@ -64,7 +90,13 @@ def split_speech(text: str, limit: int = PIECE_CHARS) -> list[str]:
     for unit in filter(None, units):
         if pieces and len(pieces[-1]) + 1 + len(unit) <= limit:
             pieces[-1] = f"{pieces[-1]} {unit}"
-        else:
+            continue
+        if pieces and len(pieces[-1]) < limit // 4:
+            words = unit.split()
+            while words and len(pieces[-1]) + 1 + len(words[0]) <= limit:
+                pieces[-1] = f"{pieces[-1]} {words.pop(0)}"
+            unit = " ".join(words)
+        if unit:
             pieces.append(unit)
     return pieces
 
@@ -107,15 +139,37 @@ def _text_of(services: TenantServices, doc: Document) -> str:
     return speakable(blocks)
 
 
+def _voice_key(doc: Document) -> str:
+    return f"drive/speech-voices/{doc.content_hash}.json"
+
+
+def _spoken_by(
+    services: TenantServices, doc: Document, client: SwiftMLClient, text: str
+) -> tuple[str, dict] | None:
+    """(language, voice), asked once per content: the answer sends the start of the text to swift-ml."""
+    store = services.store
+    try:
+        kept = store.get(_voice_key(doc))
+        return kept["language"], kept["voice"]
+    except (FileNotFoundError, KeyError, ValueError):
+        pass
+    language = client.detect_language(text[:DETECT_CHARS])
+    if not language or not (voice := pick_voice(client.voices(language), language)):
+        return None
+    with store.lock(doc.id):
+        store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
+        store.put(_voice_key(doc), {"language": language, "voice": voice})
+    return language, voice
+
+
 def reading(services: TenantServices, doc: Document) -> tuple[str, dict, list[str]] | None:
     """(language, voice, pieces) of a document that can be listened to."""
     client: SwiftMLClient | None = services.pipeline.swift_ml
     if client is None or not client.configured or not (text := _text_of(services, doc)):
         return None
-    language = client.detect_language(text[:DETECT_CHARS])
-    if not language or not (voice := pick_voice(client.voices(language), language)):
+    if not (spoken_by := _spoken_by(services, doc, client, text)):
         return None
-    return language, voice, split_speech(text)
+    return *spoken_by, split_speech(text)
 
 
 def audio(services: TenantServices, doc: Document, number: int, cache_max: int) -> bytes:
@@ -137,9 +191,14 @@ def audio(services: TenantServices, doc: Document, number: int, cache_max: int) 
             return content
         except FileNotFoundError:
             pass
-        content = services.pipeline.swift_ml.synthesize(pieces[number], voice=voice["identifier"])
+        try:
+            content = services.pipeline.swift_ml.synthesize(pieces[number], voice=voice["identifier"])
+        except SwiftMLError as exc:
+            if exc.status is not None:  # refused: the voice may be gone, so it is looked up again
+                store.path(_voice_key(doc)).unlink(missing_ok=True)
+            raise
         with store.lock(doc.id):
-            store.document(doc.id, doc.version)  # nothing is written for a version purged meanwhile
+            store.document(doc.id, doc.version)
             store.write(key, content)
     trim_cache(path.parent, cache_max)
     return content
@@ -158,5 +217,6 @@ def describe(found: tuple[str, dict, list[str]] | None) -> dict[str, Any]:
 def forget(store: FileStore, documents: list[Document]) -> None:
     """Purge."""
     for doc in documents:
+        store.path(_voice_key(doc)).unlink(missing_ok=True)
         for path in store.path("drive/speech").glob(f"{doc.content_hash}-*"):
             path.unlink(missing_ok=True)

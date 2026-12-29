@@ -98,7 +98,7 @@ class TranscriptionClient:
             if not text:
                 raise TranscriptionError("Không nhận được lời nào từ bản ghi")
             span["chars"] = len(text)
-            return _timed_answer(body) or text
+            return text
 
 
 def _clock(ms: int) -> str:
@@ -131,17 +131,6 @@ def _milliseconds(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value < 10**12:
         raise ValueError("time")
     return int(value)
-
-
-def _timed_answer(body: dict) -> str:
-    """The segments of an OpenAI-like answer (times in seconds), "" when it has none that can be used."""
-    try:
-        return timed_text(
-            (_milliseconds(s["start"] * 1000), _milliseconds((s["end"] - s["start"]) * 1000), str(s["text"]))
-            for s in body.get("segments") or []
-        )
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return ""
 
 
 class AppleTranscriber:
@@ -209,12 +198,14 @@ def speech_options(settings: Settings, client: SwiftMLClient | None) -> dict[str
 
 def choose_locale(settings: Settings, client: SwiftMLClient | None, asked: str | None) -> str:
     """The language to transcribe with, "" for the TRANSCRIBE_* service. ``asked`` None means that nothing
-    was picked, so the set language applies."""
+    was picked: the recording then never goes to swift-ml while the TRANSCRIBE_* service is there."""
     apple = client is not None and client.configured
-    locale = (settings.swift_ml_speech_locale if apple else "") if asked is None else asked
-    locale = locale.strip()
+    other = TranscriptionClient.from_settings(settings).configured
+    if asked is None:
+        asked = settings.swift_ml_speech_locale if apple and not other else ""
+    locale = asked.strip()
     if not locale or _vietnamese(locale):
-        if TranscriptionClient.from_settings(settings).configured:
+        if other:
             return ""
         raise Conflict("Hãy chọn một ngôn ngữ mà swift-ml chép lời được" if apple else NOT_CONFIGURED)
     if not apple:

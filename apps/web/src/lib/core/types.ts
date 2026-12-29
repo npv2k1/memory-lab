@@ -119,6 +119,7 @@ export type SpeechOptions = {
 export type VideoState = {
   available: boolean;
   applicable: boolean;
+  indexed: boolean; // what the key frame shows is in search
   video: { duration_ms: number; key_frame_ms: number; highlights: { start_ms: number; duration_ms: number }[]; note: string | null } | null;
   job: Job | null;
 };
@@ -266,7 +267,7 @@ export const driveApi = {
   citations: (fileId: string) => apiFetch<Citation[]>(`/drive/files/${id(fileId)}/citations`),
   extract: (fileId: string) => apiFetch<ExtractResult>(`/drive/files/${id(fileId)}/extract`, { method: 'POST' }),
   transcribeOptions: (fileId: string) => apiFetch<SpeechOptions>(`/drive/files/${id(fileId)}/transcribe`),
-  // `locale` "" is the TRANSCRIBE_* service; left out, the server's set language applies.
+  // `locale` "" is the TRANSCRIBE_* service; it is left out only when there is nothing to choose.
   transcribe: (fileId: string, locale?: string) =>
     apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe${locale === undefined ? '' : `?locale=${encodeURIComponent(locale)}`}`, { method: 'POST' }),
   videoInfo: (fileId: string, version: string) => apiFetch<VideoState>(`/drive/files/${id(fileId)}/video${query({ version })}`),

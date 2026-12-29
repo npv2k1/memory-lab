@@ -13,6 +13,7 @@ const WAVE_LIMIT = 20 * 1024 * 1024; // decoding holds the whole recording in me
 const BARS = 64;
 const RATES = [1, 1.25, 1.5, 2, 0.75];
 const POLL_MS = 1500;
+const POLL_RETRIES = 4; // a failed poll is asked again this often, each time after a longer wait
 
 /** The reason of a failed job, without the name of the exception. */
 const reasonOf = (job: Job) => String(job.error ?? '').replace(/^\w+(Error|Exception|Conflict): /, '') || 'lỗi không xác định';
@@ -124,14 +125,16 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
             .join('')}</select></label>`
       : '';
 
-  function paint(text: string, { button = '', disabled = false, progress = -1, link = '', alert = false } = {}) {
+  function paint(text: string, { button = '', disabled = false, progress = -1, link = '', alert = false, retry = false } = {}) {
     const pick = button && !disabled ? chooser() : '';
     box.innerHTML = `<div class="fp-transcribe__text ds-text-callout ${alert ? 'fp-danger' : 'ds-fg-secondary'}" role="${alert ? 'alert' : 'status'}">${esc(text)}
         ${progress >= 0 ? `<progress max="100" value="${progress}" aria-label="Tiến độ chép lời">${progress}%</progress>` : ''}
         ${link ? `<a href="${esc(link)}">Mở bản chép lời</a>` : ''}</div>
       ${pick}
-      ${button ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-start ${disabled || (pick && picked === undefined) ? 'disabled' : ''}>${esc(button)}</button>` : ''}`;
+      ${button ? `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-start ${disabled || (pick && picked === undefined) ? 'disabled' : ''}>${esc(button)}</button>` : ''}
+      ${retry ? '<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-retry>Thử lại</button>' : ''}`;
     box.querySelector('[data-start]')?.addEventListener('click', start);
+    box.querySelector('[data-retry]')?.addEventListener('click', () => void ask());
     box.querySelector<HTMLSelectElement>('[data-locale]')?.addEventListener('change', (ev) => {
       picked = (ev.target as HTMLSelectElement).value;
       box.querySelector<HTMLButtonElement>('[data-start]')!.disabled = false;
@@ -156,7 +159,10 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
       return;
     }
     if (job.status === 'failed') return paint(`Chép lời thất bại: ${reasonOf(job)}`, { button: 'Thử lại', alert: true });
-    paint(job.status === 'queued' ? 'Đang chờ chép lời…' : `Đang chép lời… ${progress}%`, { progress });
+    // The job under way may be another one than what was just picked, so its own language is named.
+    const locale = (job.payload as { locale?: string } | undefined)?.locale ?? '';
+    const by = locale || choice ? ` bằng ${serviceLabel({ locale, service: locale ? 'swift_ml' : 'transcribe' })}` : '';
+    paint(job.status === 'queued' ? `Đang chờ chép lời${by}…` : `Đang chép lời${by}… ${progress}%`, { progress });
     timer = window.setTimeout(async () => {
       try {
         const next = await apiFetch<Job>(`/jobs/${encodeURIComponent(job.id)}`);
@@ -182,23 +188,37 @@ function transcribeBox(box: HTMLElement, host: Host, settings: Promise<DriveSett
   }
 
   const unavailable = (text: string) => paint(text, { button: 'Chép lời', disabled: true });
+  const off = 'Chưa bật chép lời trên máy chủ: quản trị viên cần đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL.';
+  let transcription = false;
+
+  /** The languages to choose from. Without knowing them nothing is offered: the server must not pick. */
+  async function ask() {
+    paint('Đang hỏi dịch vụ chép lời…');
+    let found: SpeechOptions | null = null;
+    try {
+      found = await driveApi.transcribeOptions(host.file.id);
+    } catch (err) {
+      if (stopped) return;
+      const older = err instanceof ApiError && (err.status === 404 || err.status === 405);
+      if (!older) return paint(`Không hỏi được dịch vụ chép lời: ${(err as Error).message}`, { alert: true, retry: true });
+    }
+    if (stopped) return;
+    if (found) {
+      if (!found.options.length) return unavailable(found.note ? `Không hỏi được ngôn ngữ của swift-ml: ${found.note}` : off);
+      choice = found;
+      picked = found.default ?? undefined;
+    } else if (!transcription) return unavailable(off);
+    offer();
+  }
 
   settings.then(
-    async ({ transcription, swift_ml }) => {
+    (state) => {
       if (stopped) return;
-      const off = 'Chưa bật chép lời trên máy chủ: quản trị viên cần đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL.';
-      if (!transcription && !swift_ml) return unavailable(off);
+      transcription = Boolean(state.transcription);
+      if (!state.transcription && !state.swift_ml) return unavailable(off);
       if (host.file.my_access !== 'edit') return unavailable('Bạn chỉ có quyền xem nên không chép lời được tệp này.');
       if (host.version !== host.file.version) return unavailable('Chỉ chép lời được phiên bản mới nhất.');
-      if (swift_ml) {
-        const found = await driveApi.transcribeOptions(host.file.id).catch(() => null); // an older server
-        if (stopped) return;
-        if (found) {
-          if (!found.options.length) return unavailable(found.note ? `Không hỏi được ngôn ngữ của swift-ml: ${found.note}` : off);
-          choice = found;
-          picked = found.default ?? undefined;
-        } else if (!transcription) return unavailable(off);
-      }
+      if (state.swift_ml) return void ask();
       offer();
     },
     (err) => !stopped && paint(`Không đọc được cài đặt chép lời: ${err.message}`, { alert: true }),
@@ -235,35 +255,76 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement) {
   const time = (ms: number, label: string) =>
     `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-seek="${ms}">${esc(label)}</button>`;
 
+  // Built once and filled in place: redrawing would drop the focus and announce the status again.
+  box.hidden = true;
+  box.innerHTML = `<div class="fp-video__times" role="group" aria-label="Mốc thời gian trong video" hidden></div>
+    <p class="ds-text-callout fp-danger" data-note></p>
+    <p class="ds-text-callout ds-fg-secondary" role="status" data-status></p>
+    <p class="ds-text-callout fp-danger" role="alert" data-error></p>
+    <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-read hidden></button>
+    <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-retry hidden>Thử lại</button>`;
+  const part = <T extends HTMLElement = HTMLElement>(selector: string) => box.querySelector<T>(selector)!;
+  const times = part('.fp-video__times');
+  const read = part<HTMLButtonElement>('[data-read]');
+  const retry = part<HTMLButtonElement>('[data-retry]');
+  const say = (selector: string, text: string) => {
+    const el = part(selector);
+    if (el.textContent !== text) el.textContent = text;
+  };
+  let drawn = ''; // the time buttons on screen
+  let failures = 0;
+
   function draw() {
     const video = found?.video;
     const job = found?.job;
-    const parts: string[] = [];
-    if (video) {
-      const times = [time(video.key_frame_ms, `Khung hình ${clock(video.key_frame_ms / 1000)}`)].concat(
-        video.highlights.map((h) => time(h.start_ms, `Nổi bật ${clock(h.start_ms / 1000)}–${clock((h.start_ms + h.duration_ms) / 1000)}`)),
-      );
-      parts.push(`<div class="fp-video__times" role="group" aria-label="Mốc thời gian trong video">${times.join('')}</div>`);
-      if (video.note) parts.push(`<p class="ds-text-callout fp-danger" role="status">${esc(video.note)}</p>`);
-    }
-    if (job?.status === 'queued' || job?.status === 'running') {
-      parts.push('<p class="ds-text-callout ds-fg-secondary" role="status">Đang đọc khung hình của video…</p>');
-    } else {
-      if (job?.status === 'failed') parts.push(`<p class="ds-text-callout fp-danger" role="alert">Không đọc được video: ${esc(reasonOf(job))}</p>`);
-      const wantsRead = !video || video.note || job?.status === 'failed' || host.file.search.state === 'storage_only';
-      if (wantsRead && found?.available && host.file.my_access === 'edit' && host.version === host.file.version) {
-        parts.push(`<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" data-read>${job ? 'Thử đọc lại video' : 'Đọc khung hình để tìm kiếm'}</button>`);
-      }
-    }
-    box.innerHTML = parts.join('');
+    const running = job?.status === 'queued' || job?.status === 'running';
+    const html = video
+      ? [time(video.key_frame_ms, `Khung hình ${clock(video.key_frame_ms / 1000)}`)]
+          .concat(video.highlights.map((h) => time(h.start_ms, `Nổi bật ${clock(h.start_ms / 1000)}–${clock((h.start_ms + h.duration_ms) / 1000)}`)))
+          .join('')
+      : '';
+    if (html !== drawn) times.innerHTML = drawn = html;
+    times.hidden = !html;
+    say('[data-note]', video?.note ?? '');
+    say('[data-status]', running ? 'Đang đọc khung hình của video…' : '');
+    say('[data-error]', job?.status === 'failed' ? `Không đọc được video: ${reasonOf(job)}` : '');
+    const wantsRead = Boolean(
+      found && (running || !found.indexed || video?.note || job?.status === 'failed') &&
+      found.available && host.file.my_access === 'edit' && host.version === host.file.version,
+    );
+    // While the job runs the button stays only where it was, so that the focus is not lost.
+    const shownNow = wantsRead && (!running || !read.hidden);
+    if (!shownNow && document.activeElement === read) times.querySelector('button')?.focus();
+    read.hidden = !shownNow;
+    read.setAttribute('aria-disabled', String(running));
+    const label = job ? 'Thử đọc lại video' : 'Đọc khung hình để tìm kiếm';
+    if (read.textContent !== label) read.textContent = label;
+    retry.hidden = true;
+    box.hidden = !found;
   }
 
   async function load() {
     window.clearTimeout(timer);
-    // An older server has no such endpoint: show nothing.
-    const next = await driveApi.videoInfo(host.file.id, host.version).catch(() => null);
+    let next: VideoState;
+    try {
+      next = await driveApi.videoInfo(host.file.id, host.version);
+    } catch (err) {
+      if (stopped) return;
+      // An older server has no such endpoint: show nothing.
+      if (!found && err instanceof ApiError && (err.status === 404 || err.status === 405)) return;
+      if (failures < POLL_RETRIES) {
+        timer = window.setTimeout(load, POLL_MS * ++failures); // what is on screen stays
+        return;
+      }
+      box.hidden = false;
+      say('[data-status]', '');
+      say('[data-error]', `Không đọc được trạng thái video: ${(err as Error).message}`);
+      retry.hidden = false;
+      return;
+    }
     if (stopped) return;
-    found = next?.applicable ? next : null;
+    failures = 0;
+    found = next.applicable ? next : null;
     draw();
     jump();
     const job = found?.job;
@@ -284,12 +345,17 @@ function videoBox(box: HTMLElement, host: Host, player: HTMLVideoElement) {
       void player.play().catch(() => {});
       return;
     }
-    target.disabled = true;
+    if (target === retry) {
+      failures = 0;
+      return void load();
+    }
+    if (target.getAttribute('aria-disabled') === 'true') return;
+    target.setAttribute('aria-disabled', 'true');
     try {
       following = (await driveApi.analyzeVideo(host.file.id)).id;
     } catch (err) {
-      if (!stopped) box.insertAdjacentHTML('beforeend', `<p class="ds-text-callout fp-danger" role="alert">${esc((err as Error).message)}</p>`);
-      target.disabled = false;
+      if (!stopped) say('[data-error]', (err as Error).message);
+      target.setAttribute('aria-disabled', 'false');
       return;
     }
     if (!stopped) await load();

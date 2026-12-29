@@ -1,7 +1,7 @@
 """The key frame and highlights of a video (UC17).
 
 The ``video`` job asks swift-ml for the time of the key frame and the highlights, takes the frame with
-OpenCV (part of the Docling install) and reads it like an image. What it read is kept in
+OpenCV (part of the Docling install), in a process of its own, and reads it like an image. What it read is kept in
 ``drive/videos/{id}-{version}.json`` and indexed as the video's own search entry, so processing the file
 again needs no further analysis. A failure leaves the file as it was.
 """
@@ -9,6 +9,8 @@ again needs no further analysis. A failure leaves the file as it was.
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from memory_lab.core.config import Settings
 from memory_lab.core.models import Block, Document, ParsedDocument
 from memory_lab.documents.parsers.apple import AppleParser
+from memory_lab.drive import frame_reader
 from memory_lab.providers.swift_ml import SwiftMLError
 from memory_lab.storage.filesystem.mime import file_kind
 from memory_lab.storage.filesystem.store import FileStore
@@ -32,6 +35,8 @@ VIDEO_TYPES = {"video/mp4", "video/quicktime"}
 STALE_AFTER = timedelta(hours=1)
 MAX_HIGHLIGHTS = 50
 _BOXES = {b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"}  # how an MP4 or MOV file may start
+FRAME_TIMEOUT_S = 60
+_FRAME_READER = Path(__file__).with_name("frame_reader.py")
 
 
 class FrameError(Exception):
@@ -77,24 +82,22 @@ def extract_frame(path: Path, at_ms: int) -> tuple[bytes, int]:
             container = handle.read(8)[4:8] in _BOXES
     except OSError:
         container = False
+    failed = FrameError("Không đọc được khung hình của video")
     if not container:
-        raise FrameError("Không đọc được khung hình của video")
-    try:
-        import cv2  # comes with the docling extra of the deployed image
-    except ImportError:
-        raise FrameError("Máy chủ không có công cụ đọc khung hình video (OpenCV)") from None
-    capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
-    try:
-        for time_ms in dict.fromkeys((at_ms, 0)):
-            capture.set(cv2.CAP_PROP_POS_MSEC, time_ms)
-            found, frame = capture.read()
-            if found:
-                encoded, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                if encoded:
-                    return buffer.tobytes(), time_ms
-    finally:
-        capture.release()
-    raise FrameError("Không đọc được khung hình của video")
+        raise failed
+    try:  # -P: nothing next to the script is imported
+        done = subprocess.run(
+            [sys.executable, "-P", str(_FRAME_READER), str(path), str(at_ms)],
+            capture_output=True, timeout=FRAME_TIMEOUT_S, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise failed from None
+    if done.returncode == frame_reader.NO_OPENCV:
+        raise FrameError("Máy chủ không có công cụ đọc khung hình video (OpenCV)")
+    time_ms, _, jpeg = done.stdout.partition(b"\n")
+    if done.returncode or not jpeg:
+        raise failed
+    return jpeg, int(time_ms)
 
 
 def _time(value: Any) -> int:
@@ -118,7 +121,7 @@ def _analysis(data: dict) -> tuple[int, int, list[dict[str, int]]]:
         raise SwiftMLError("swift-ml trả về kết quả phân tích video không đúng định dạng") from None
 
 
-def _indexed(services: TenantServices, identity: str, version: str) -> bool:
+def indexed(services: TenantServices, identity: str, version: str) -> bool:
     return bool(services.drive.view().runs.get((identity, version), (None, None))[1])
 
 
@@ -142,7 +145,7 @@ def video_job(
             )
             if job["status"] in ("queued", "running") and not stale:
                 return job
-            if job["status"] == "completed" and record.get("blocks") and _indexed(services, doc.id, doc.version):
+            if job["status"] == "completed" and record.get("blocks") and indexed(services, doc.id, doc.version):
                 return job
         job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
         store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})

@@ -300,6 +300,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
             "available": svc.pipeline.reads_images,
             "applicable": video.is_video(doc),
             "video": {name: record[name] for name in fields} if "highlights" in record else None,
+            "indexed": video.indexed(svc, doc.id, doc.version),
             "job": shown_job(svc, job) if job else None,
         }
 

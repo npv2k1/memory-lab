@@ -3,11 +3,15 @@
 import io
 import json
 
+import threading
+import time
+
 import httpx
 import pytest
 from PIL import Image
 from test_insights import CONFIG, NOBODY, FakeLLM, add, build, ok, reprocess, work
 
+from memory_lab.core.config import Settings
 from memory_lab.drive import speech, video
 from memory_lab.drive.transcribe import TranscriptionClient, timed_text
 from memory_lab.observability import action_log
@@ -195,13 +199,23 @@ def test_without_a_picked_language_the_transcription_service_is_used_as_before(t
     assert ok(transcribe(app, doc, locale="en-US"), 202)["id"] == again["id"] and work(app) == []
 
 
-def test_the_set_language_is_the_default_and_only_installed_ones_are_accepted(tmp_path, stt):
+def test_the_set_language_is_preselected_but_only_sent_when_asked_for(tmp_path, stt):
     app = media_app(tmp_path, swift_ml_speech_locale="en-GB", **STT)
     doc = upload(app, "a.wav", WAV)
     assert options(app, doc)["default"] == "en-GB"
     for locale in ("fr-FR", "xx-XX"):
         assert transcribe(app, doc, locale=locale).status_code == 422
-    ok(transcribe(app, doc), 202)
+    ok(transcribe(app, doc), 202)  # nothing picked: the recording stays with TRANSCRIBE_*
+    work(app)
+    assert stt == ["a.wav"] and app.fake.media == []
+    ok(transcribe(app, doc, locale="en-GB"), 202)
+    work(app)
+    assert app.fake.sent("transcribe")[0].url.params["locale"] == "en-GB"
+
+
+def test_with_swift_ml_alone_the_set_language_applies_when_nothing_is_picked(tmp_path, stt):
+    app = media_app(tmp_path, swift_ml_speech_locale="en-GB")
+    ok(transcribe(app, upload(app, "a.wav", WAV)), 202)
     work(app)
     assert stt == [] and app.fake.sent("transcribe")[0].url.params["locale"] == "en-GB"
 
@@ -233,14 +247,15 @@ def test_segments_become_paragraphs_with_their_start_times():
     )
 
 
-def test_the_transcription_service_keeps_times_when_it_gives_them(tmp_path):
-    answer = {"text": "a b", "segments": [{"start": 2.0, "end": 3.0, "text": " a b."}]}
-    client = TranscriptionClient(
-        "https://stt.example/v1", "m", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=answer))
-    )
+@pytest.mark.parametrize("swift_ml_url", ["", "http://swift.test"])
+def test_the_transcription_service_text_is_returned_as_before(tmp_path, swift_ml_url):
+    answer = {"text": " a b ", "segments": [{"start": 2.0, "end": 3.0, "text": " a b."}]}
+    settings = Settings(_env_file=None, swift_ml_base_url=swift_ml_url, **STT)
+    client = TranscriptionClient.from_settings(settings)
+    client._transport = httpx.MockTransport(lambda r: httpx.Response(200, json=answer))
     audio = tmp_path / "a"
     audio.write_bytes(b"x")
-    assert client.transcribe(audio, filename="a.wav", mime_type="audio/wav") == "[00:02] a b."
+    assert client.transcribe(audio, filename="a.wav", mime_type="audio/wav") == "a b"
 
 
 # --- UC17 ---
@@ -326,7 +341,7 @@ def test_an_uploaded_video_becomes_searchable_by_its_key_frame(tmp_path, frames)
         "duration_ms": 20_000, "key_frame_ms": 5000, "highlights": [{"start_ms": 4000, "duration_ms": 3000}],
         "note": None,
     }
-    assert view(app, doc)["applicable"]
+    assert view(app, doc)["applicable"] and view(app, doc)["indexed"]
 
     # Once per version, and processing it again reads the stored frame without another analysis.
     assert ok(analyze_video(app, doc), 202)["status"] == "completed" and work(app) == []
@@ -386,7 +401,7 @@ def test_without_a_frame_the_highlights_stay_and_nothing_is_indexed(tmp_path, mo
     assert work(app)[0]["status"] == "completed"
     found = view(app, doc)["video"]
     assert found["highlights"] and found["note"] == "Không đọc được khung hình của video"
-    assert state(app, doc) == "storage_only"
+    assert state(app, doc) == "storage_only" and not view(app, doc)["indexed"]
 
 
 @pytest.mark.parametrize("off", ["switch", "folder", "swift"])
@@ -454,6 +469,23 @@ def test_text_is_split_at_sentence_ends():
     assert speech.split_speech("  \n ", 10) == []
 
 
+def test_a_short_piece_is_not_left_before_a_long_sentence():
+    long = " ".join(["word"] * 40) + "."  # fits a piece, but not after the heading
+    pieces = speech.split_speech(f"Report.\n{long}", 200)
+    assert len(pieces) == 2 and pieces[0].startswith("Report. word") and len(pieces[0]) > 190
+    assert " ".join(pieces) == f"Report. {long}" and all(len(p) <= 200 for p in pieces)
+
+
+def test_headings_and_list_items_end_like_sentences_and_wrapped_lines_do_not():
+    blocks = [{"type": "text", "text": "# Plan\nThe first line is\nwrapped here.\n- apples\n- pears\n  from the north\n1. done:"}]
+    assert speech.speakable(blocks) == "Plan.\nThe first line is wrapped here.\napples.\npears from the north.\ndone:"
+
+
+def test_a_url_is_read_as_its_site():
+    blocks = [{"type": "text", "text": "Open https://www.example.com/a/b?x=1&y=2, or www.example.org/z."}]
+    assert speech.speakable(blocks) == "Open example.com, or example.org."
+
+
 def test_marks_codes_and_placeholders_are_not_read():
     blocks = [
         {"type": "title", "text": "## The **plan**"},
@@ -463,7 +495,21 @@ def test_marks_codes_and_placeholders_are_not_read():
         {"type": "barcode", "text": "Mã qr: otpauth://[đã che]"},
         {"type": "text", "text": "Ảnh không nhận diện được nội dung"},
     ]
-    assert speech.speakable(blocks) == "The plan\nItem, Price\nPen, 5\nSee the page now.\nSpoken words."
+    assert speech.speakable(blocks) == "The plan.\nItem, Price.\nPen, 5.\nSee the page now.\nSpoken words."
+
+
+def test_a_voice_the_mac_no_longer_takes_is_looked_up_again(tmp_path):
+    app = media_app(tmp_path)
+    app.fake.language = "en"
+    doc = add(app, "report.md", LONG)
+    work(app)
+    speech_info(app, doc)
+    real = app.pipeline.swift_ml._transport
+    app.pipeline.swift_ml._transport = httpx.MockTransport(lambda r: httpx.Response(422, json={"success": False}))
+    assert piece(app, doc, 0).status_code == 502
+    app.pipeline.swift_ml._transport = real
+    assert not list(app.pipeline.store.path("drive/speech-voices").iterdir())
+    assert piece(app, doc, 0).status_code == 200
 
 
 def test_a_long_document_is_read_piece_by_piece_and_cached(tmp_path):
@@ -511,8 +557,10 @@ def test_there_is_nothing_to_listen_to_without_a_voice_an_index_or_swift_ml(tmp_
     doc = add(app, "note.md", "Ghi chú về việc giao hàng cho kho trong tuần này.".encode())
     work(app)
     assert speech_info(app, doc)["voice"]["name"] == "Linh"
-    app.fake.voices = VOICES[:2]
-    assert not speech_info(app, doc)["available"] and piece(app, doc, 0).status_code == 409
+    app.fake.voices = VOICES[:2]  # asked again only for content not heard of before
+    other = add(app, "other.md", "Lịch giao hàng của kho đã đổi sang thứ Sáu.".encode())
+    work(app)
+    assert not speech_info(app, other)["available"] and piece(app, other, 0).status_code == 409
     app.fake.voices = VOICES
     later = add(app, "later.md", b"Not processed yet.", process=False)
     assert not speech_info(app, later)["available"]
@@ -536,3 +584,146 @@ def test_the_key_frame_time_is_not_cut_to_the_reported_duration(tmp_path, frames
     upload(app, "demo.mp4", MP4)
     work(app)
     assert frames == [5000]
+
+
+def test_the_language_is_asked_once_and_cached_audio_plays_while_the_mac_is_off(tmp_path):
+    app = media_app(tmp_path)
+    app.fake.language = "en"
+    doc = add(app, "report.md", LONG)
+    work(app)
+    detected: list[str] = []
+    real = app.pipeline.swift_ml._transport.handler
+
+    def counting(request):
+        if request.url.path in ("/v1/text/detect-language", "/v1/speech/voices"):
+            detected.append(request.url.path)
+        return real(request)
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(counting)
+    first = speech_info(app, doc)
+    assert piece(app, doc, 0).status_code == 200 and speech_info(app, doc) == first
+    assert detected == ["/v1/text/detect-language", "/v1/speech/voices"]
+
+    def off(request):
+        raise httpx.ConnectError("off")
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(off)
+    assert speech_info(app, doc) == first and piece(app, doc, 0).content == AUDIO
+    assert piece(app, doc, 1).status_code == 502
+    ok(app.put(f"/drive/files/{doc['id']}/access", json={"access": NOBODY}, headers=app.owner))
+    assert piece(app, doc, 0, app.other).status_code == 404
+    ok(app.delete(f"/documents/{doc['id']}", headers=app.owner))
+    ok(app.delete(f"/documents/{doc['id']}", params={"purge": True}, headers=app.owner))
+    assert not list(app.pipeline.store.path("drive/speech-voices").iterdir())
+
+
+def test_speech_has_a_short_timeout_and_long_calls_keep_the_long_one(tmp_path):
+    seen: dict[str, float] = {}
+
+    def handler(request):
+        seen[request.url.path] = request.extensions["timeout"]["read"]
+        if request.url.path == "/v1/speech/synthesize":
+            return httpx.Response(200, content=AUDIO, headers={"content-type": "audio/wav"})
+        return _ok({})
+
+    client = swift_ml.SwiftMLClient(
+        "http://timeouts.test", timeout=60, media_timeout=600, transport=httpx.MockTransport(handler)
+    )
+    path = tmp_path / "a.wav"
+    path.write_bytes(WAV)
+    client.transcribe(path, "audio/wav", "en-US")
+    client.analyze_video(path, "video/mp4")
+    client.synthesize("hello")
+    assert seen == {"/v1/speech/transcribe": 600, "/v1/media/video/analyze": 600, "/v1/speech/synthesize": 60}
+
+
+def test_long_media_calls_leave_a_slot_for_the_other_calls(tmp_path):
+    release = threading.Event()
+
+    def handler(request):
+        if request.url.path == "/v1/speech/transcribe":
+            release.wait(20)
+        return _ok({"locales": []})
+
+    client = swift_ml.SwiftMLClient("http://slots.test", max_parallel=2, transport=httpx.MockTransport(handler))
+    path = tmp_path / "a.wav"
+    path.write_bytes(WAV)
+    long = [threading.Thread(target=client.transcribe, args=(path, "audio/wav", "en-US")) for _ in range(2)]
+    other = threading.Thread(target=client.speech_locales)
+    for thread in long:
+        thread.start()
+    time.sleep(0.3)
+    other.start()
+    other.join(5)
+    answered = not other.is_alive()
+    release.set()
+    for thread in (*long, other):
+        thread.join(20)
+    assert answered
+
+
+FAKE_CV2 = """
+import os, time
+CAP_FFMPEG, CAP_PROP_POS_MSEC, CAP_PROP_FRAME_WIDTH, CAP_PROP_FRAME_HEIGHT, IMWRITE_JPEG_QUALITY = 1, 0, 3, 4, 1
+MODE = open(os.path.join(os.path.dirname(__file__), "mode")).read()
+
+
+class VideoCapture:
+    def __init__(self, path, backend):
+        assert os.path.isfile(path)
+
+    def get(self, prop):
+        return 100000.0 if MODE == "huge" else 64.0
+
+    def set(self, prop, value):
+        return True
+
+    def read(self):
+        if MODE == "hang":
+            time.sleep(60)
+        if MODE == "crash":
+            os.abort()
+        if MODE == "huge":
+            raise AssertionError("decoded")
+        return True, None
+
+    def release(self):
+        pass
+
+
+class _Buffer:
+    def tobytes(self):
+        return b"\\xff\\xd8\\xff frame"
+
+
+def imencode(extension, frame, options):
+    return True, _Buffer()
+"""
+
+
+@pytest.fixture
+def fake_cv2(tmp_path, monkeypatch):
+    """A stand-in for OpenCV that the real decoding process imports."""
+    folder = tmp_path / "fake"
+    folder.mkdir()
+    (folder / "cv2.py").write_text(FAKE_CV2)
+    monkeypatch.setenv("PYTHONPATH", str(folder))
+    path = tmp_path / "v.mp4"
+    path.write_bytes(MP4)
+
+    def read(mode):
+        (folder / "mode").write_text(mode)
+        return video.extract_frame(path, 2000)
+
+    return read
+
+
+def test_a_frame_is_decoded_in_its_own_process(fake_cv2):
+    assert fake_cv2("good") == (b"\xff\xd8\xff frame", 2000)
+
+
+@pytest.mark.parametrize("mode", ["huge", "hang", "crash"])
+def test_a_hostile_video_only_loses_its_frame(fake_cv2, monkeypatch, mode):
+    monkeypatch.setattr(video, "FRAME_TIMEOUT_S", 3)
+    with pytest.raises(video.FrameError, match="Không đọc được khung hình"):
+        fake_cv2(mode)
