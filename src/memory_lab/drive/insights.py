@@ -19,7 +19,17 @@ from typing import TYPE_CHECKING, Any
 from memory_lab.core.models import Document, utc_now_iso
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.drive.models import Conflict
-from memory_lab.drive.quick import claimed_numbers, dates_in, find_quick, money_in, nfc, numbers, parse_date, quick_data
+from memory_lab.drive.quick import (
+    claimed_numbers,
+    dates_in,
+    find_quick,
+    money_in,
+    named_currencies,
+    nfc,
+    numbers,
+    parse_date,
+    quick_data,
+)
 from memory_lab.drive.transcribe import TRANSCRIPT_TAG
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
 from memory_lab.storage.filesystem.mime import file_kind
@@ -97,7 +107,23 @@ ITEM_TYPES = ("hoa_don",)  # types with lines
 TOTALLED = ("hoa_don", "bien_lai")  # types that must state a total
 LAST_WINS = {"total", "tax", "discount"}  # stated at the end of a long document
 _JSON_TYPES = {"money": "number", "number": "number"}  # other currencies have decimals
-_TOTAL_ROW = re.compile(r"(?:tong|cong|thanh tien)\b")  # folded: a row that sums up, not a line
+# A row that sums up is not a line. With accents the first words settle it ("Công tơ" is not "Cộng");
+# without them only a whole name that is a total label.
+_TOTAL_ROW = re.compile(r"(?:tổng|cộng|thành tiền)(?!\w)")
+_TOTAL_LABELS = {
+    "tong", "cong", "tong cong", "tong tien", "tong so tien", "tong tien hang", "tong thanh toan",
+    "tong tien thanh toan", "cong tien hang", "thanh tien", "total", "subtotal", "sub total", "grand total",
+    "total amount",
+}
+# Parts of a date in a summary: (pattern, which parts of an ISO date they state).
+_DATE_PARTS = (
+    (r"(?<![\d/.,-])(\d{1,2})/(\d{1,2})(?![\d/])", (2, 1)),
+    (r"ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})(?!\d)(?!\s+năm)", (2, 1)),
+    (r"(?:tháng\s+|(?<![\w/.,-]))(\d{1,2})(?:/|\s+năm\s+)(\d{4})(?!\d)", (1, 0)),
+    (r"tháng\s+(\d{1,2})(?![\d/])", (1,)),
+    (r"năm\s+(\d{4})(?!\d)", (0,)),
+    (r"ngày\s+(\d{1,2})(?![\d/])", (2,)),
+)
 _TAX_INCLUDED = re.compile(
     r"\bda (?:bao )?gom (?:ca )?(?:thue|vat)\b|(?<!chua )(?<!khong )\bbao gom (?:ca )?(?:thue|vat)\b"
     r"|\b(?:vat|tax) inclu(?:ded|sive)\b|(?<!not )\binclud(?:es|ing) (?:vat|tax)\b"
@@ -319,7 +345,11 @@ class _Source:
         self._dong = {abs(number) for number, currency in money if currency == "VND" and number is not None}
         self._foreign = {abs(number): currency for number, currency in money if currency != "VND" and number is not None}
         found = {currency for _number, currency in money}
-        self._only = next(iter(found - {"VND"}), None) if "VND" not in found else None
+        # A currency named apart from the amounts ("Đơn vị tính: USD") speaks for those without their own.
+        named = named_currencies(self.text)
+        others = [*(currency for _number, currency in money if currency != "VND"), *named]
+        self._only = others[0] if others and "VND" not in found else None
+        self._mixed = bool(named) and "VND" in found
 
     @staticmethod
     def _read(text: str) -> tuple[str, set[float], set[str]]:
@@ -359,12 +389,13 @@ class _Source:
     def _money(self, value: float, in_source: bool, page: int | None) -> dict[str, Any]:
         """A whole number of đồng; an amount of another currency keeps its text and has no value."""
         number = abs(value)
-        currency = self._only
-        if number in self._foreign and number not in self._dong:
-            currency = self._foreign[number]
-        elif number in self._dong:
+        if number in self._dong:
             currency = None
-        if currency:
+        elif number in self._foreign:
+            currency = self._foreign[number]
+        else:
+            currency = "" if self._mixed else self._only  # "": đồng or not, nothing says
+        if currency is not None:
             empty = {"value": None, "raw": str(value), "currency": currency}
             return {**empty, "in_source": in_source, "page": page}
         if not isinstance(value, int):  # "12.5" đồng is a misread number
@@ -404,6 +435,12 @@ def _line(source: _Source, row: dict) -> dict[str, dict]:
     return item
 
 
+def _is_total_row(name: str) -> bool:
+    folded = _fold(name)
+    label = re.sub(r"\([^)]*\)", "", folded).strip(" :.-")
+    return bool(_TOTAL_ROW.match(folded)) or (label.isascii() and label in _TOTAL_LABELS)
+
+
 def _nearly_full(client: SwiftMLClient, answer: dict) -> bool:
     count = client.token_count(json.dumps(answer, ensure_ascii=False)).get("totalTokens")
     return isinstance(count, int) and count >= FIELD_TOKENS * NEARLY_FULL
@@ -437,7 +474,7 @@ def _extract(
             if not isinstance(row, dict):
                 continue
             name = row.get("name")
-            if isinstance(name, str) and _TOTAL_ROW.match(fold_ascii(_fold(name))):
+            if isinstance(name, str) and _is_total_row(name):
                 continue
             if item := _line(source, row):
                 items.append(item)
@@ -505,14 +542,24 @@ def _review(
 
 def _unverified(summary: str, source: _Source) -> bool:
     """Whether the summary states a number, date or phone number that the text does not."""
-    summary = _LIST_NUMBER.sub("", summary)
-    known = numbers(source.text) | {int(piece) for day in source.dates for piece in day.split("-")}
+    summary = _LIST_NUMBER.sub("", nfc(summary))
+    known = numbers(source.text)
     phones = {entry["value"] for entry in find_quick(source.text)["phones"]}
-    return (
-        not dates_in(summary) <= source.dates
-        or any(entry["value"] not in phones for entry in find_quick(summary)["phones"])
-        or any(number is None or number not in known for number in claimed_numbers(summary))
-    )
+    if not dates_in(summary) <= source.dates or any(
+        entry["value"] not in phones for entry in find_quick(summary)["phones"]
+    ):
+        return True
+    # "tháng 3" of a date in the source is fine; a bare 3 that only a date holds is not.
+    days = [[int(piece) for piece in day.split("-")] for day in source.dates]
+    for pattern, parts in _DATE_PARTS:
+        stated = {tuple(day[part] for part in parts) for day in days}
+        summary = re.sub(
+            pattern,
+            lambda match: " ; " if tuple(map(int, match.groups())) in stated else match[0],
+            summary,
+            flags=re.IGNORECASE,
+        )
+    return any(number is None or number not in known for number in claimed_numbers(summary))
 
 
 def _summarize(client: SwiftMLClient, parts: list[str]) -> str:
@@ -556,8 +603,9 @@ def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
         partial = cut_off or left_over or len(parts) > FIELD_PARTS
         values = [*fields.values(), *(field for item in items for field in item.values())]
         foreign = next((field["currency"] for field in values if "currency" in field), None)
+        currency = "VND" if foreign is None else foreign or None
         review = _review(doc_type, fields, items, source, blocks, partial)
-        result.update(fields=fields, items=items, needs_review=review, currency=foreign or "VND")
+        result.update(fields=fields, items=items, needs_review=review, currency=currency)
     summary = _summarize(client, parts)
     result.update(
         doc_type=doc_type, summary=summary or None, summary_partial=left_over,

@@ -699,3 +699,78 @@ def test_numbers_of_the_summary_are_checked_against_the_source(tmp_path, summary
     doc = add(app, "a.md", CONTRACT)
     work(app)
     assert read(app, doc)["insights"]["summary_unverified"] is unverified
+
+
+def bought(tmp_path, text, total=120, items=({"name": "Pen", "quantity": 1, "amount": 120},)):
+    fake = FakeLLM(doc_type="hoa_don", fields={"total": total, "items": list(items)})
+    app = build(tmp_path, fake)
+    doc = add(app, "inv.md", f"{text}\n\nThank you for your business, see you again.".encode())
+    work(app)
+    return read(app, doc)["insights"]
+
+
+@pytest.mark.parametrize("text", [
+    "Currency: USD\n\nPen 1 120\n\nTotal 120",
+    "Đơn vị tính: USD\n\n| Item | Qty | Amount |\n| --- | --- | --- |\n| Pen | 1 | 120 |\n\nTotal 120",
+    "Pen 1 120\n\nTotal (USD): 120",
+    "Prices in €\n\nPen 1 120\n\nTotal 120",
+])
+def test_a_currency_named_away_from_the_amounts_is_not_dong(tmp_path, text):
+    record = bought(tmp_path, text)
+    assert record["currency"] in ("USD", "EUR") and record["fields"]["total"]["value"] is None
+    assert record["items"][0]["amount"]["value"] is None and record["needs_review"] == ["foreign_currency"]
+
+
+def test_both_currencies_leave_an_unmarked_total_empty(tmp_path):
+    record = bought(tmp_path, "Currency: USD\n\nPen 1 120\n\nPhí ngân hàng 20.000 đ\n\nTotal 120")
+    total = record["fields"]["total"]
+    assert (total["value"], total["currency"], record["currency"]) == (None, "", None)
+    assert record["needs_review"] == ["foreign_currency"]
+
+
+def test_a_total_with_its_own_currency_keeps_it(tmp_path):
+    record = bought(
+        tmp_path, "Tài khoản USD của cửa hàng\n\nPen 1 120.000 đ\n\nTổng 120.000 đ", total=120000,
+        items=[{"name": "Pen", "quantity": 1, "amount": 120000}],
+    )
+    assert record["fields"]["total"]["value"] == 120000 and record["needs_review"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "Ngân hàng ABC, SGD Hà Nội", "Công ty EUROWINDOW và AUDIO Việt", "usd và eur viết thường trong câu",
+])
+def test_names_and_ordinary_words_are_no_currency(tmp_path, text):
+    record = bought(tmp_path, f"{text}\n\nPen 1 120\n\nTổng 120")
+    assert record["fields"]["total"]["value"] == 120 and record["currency"] == "VND"
+
+
+@pytest.mark.parametrize("name", [
+    "Công tơ điện", "Công tắc", "Cổng sắt", "Cống thoát nước", "Cong tac", "Tong do cat toc", "Total station",
+])
+def test_real_items_are_not_taken_for_total_rows(tmp_path, name):
+    fields = {**INVOICE_FIELDS, "items": [*LINES, {"name": name, "quantity": 0, "amount": 0}]}
+    record = invoice_app(tmp_path, fields=fields).record
+    assert name in [item["name"]["value"] for item in record["items"]]
+
+
+@pytest.mark.parametrize("name", [
+    "Cộng", "Tổng", "TỔNG CỘNG:", "Cộng tiền hàng", "Thành tiền", "Tong cong", "Cong", "Cong tien hang", "Total",
+])
+def test_total_labels_are_not_lines(tmp_path, name):
+    fields = {**INVOICE_FIELDS, "items": [*LINES, {"name": name, "quantity": 0, "amount": 125000}]}
+    record = invoice_app(tmp_path, fields=fields).record
+    assert [item["name"]["value"] for item in record["items"]] == ["Bút", "Vở"]
+
+
+@pytest.mark.parametrize(("summary", "unverified"), [
+    ("Hợp đồng có 15 mặt hàng.", True),
+    ("Có 3 bên tham gia.", True),
+    ("Ký ngày 15 tháng 3, tức tháng 3/2026.", False),
+    ("Ký vào tháng 3 năm 2026, ngày 15/03.", False),
+    ("Ký ngày 16 tháng 3.", True),
+])
+def test_parts_of_a_date_count_only_as_part_of_a_date(tmp_path, summary, unverified):
+    app = build(tmp_path, FakeLLM(summary=summary))
+    doc = add(app, "a.md", CONTRACT)
+    work(app)
+    assert read(app, doc)["insights"]["summary_unverified"] is unverified

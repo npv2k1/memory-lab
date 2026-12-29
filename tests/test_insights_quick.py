@@ -120,3 +120,47 @@ def test_a_long_unbroken_input_is_read_quickly(text):
     find_quick(text)
     numbers(text)
     assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize(("text", "values"), [
+    ("Giá 1tr5", [1500000]), ("1,5tr", [1500000]), ("phí 1tr/tháng", [1000000]), ("Cọc 500k", [500000]),
+    ("500K một suất", [500000]), ("lương 15tr", [15000000]), ("-500k", [-500000]),
+    # Sizes, product codes, other units and counts are no money.
+    ("TV 4K", []), ("Màn hình 8K", []), ("điện trở 10k Ω", []), ("10kΩ", []), ("mã A500k", []), ("500k-A", []),
+    ("SP-500k", []), ("100k người theo dõi", []), ("500kg gạo", []), ("tốc độ 500k/s", []), ("1tr200", []),
+    ("1tr 500k", [None, None]), ("xem 5tr. 12", []),
+])
+def test_short_vietnamese_amounts(text, values):
+    assert [entry["value"] for entry in find_quick(text)["money"]] == values
+
+
+def test_a_short_amount_counts_as_its_value():
+    assert numbers("Cọc 1tr5 và 500k") == {1500000, 500000}
+
+
+TABLE = "| Mặt hàng | SL | Thành tiền |\n| --- | --- | --- |\n"
+
+
+@pytest.mark.parametrize(("text", "values"), [
+    ("| 10 125 000 đ |", [None]), ("| Tổng đài | 10 125 000 đ |", [None]), ("| Bút | 10 125 000 đ |", [None]), ("| 1 | Bút | 10 125 000 đ |", [None]),
+    ("SL: 2 125 000 đ", [None]), ("Số lượng: 2 125 000 đ", [None]),
+    # Only one reading is possible, or the other cells of the table settle it.
+    ("| 125 000 đ |", [125000]), ("| 10 000 000 đ |", [10000000]), ("| Tổng cộng | 1 250 000 đ |", [1250000]),
+    (TABLE + "| Bút | 2 | 1 250 000 đ |", [1250000]), (TABLE + "| Bút |  | 10 125 000 đ |", [None]),
+])
+def test_a_quantity_is_never_merged_into_a_price(text, values):
+    assert [entry["value"] for entry in find_quick(text)["money"]] == values
+
+
+def test_an_ambiguous_table_cell_is_not_a_known_number():
+    assert 10125000 not in numbers("| Bút | 10 125 000 |")
+    assert 1250000 in numbers(TABLE + "| Bút | 2 | 1 250 000 |")
+
+
+@pytest.mark.parametrize(("text", "values"), [
+    ("5 triệu 10%", [5000000]), ("lương 10 triệu 13 tháng", [10000000]), ("giá 3 triệu 2 phòng", [3000000]),
+    ("thuê 4 triệu 1 căn", [4000000]), ("lãi 2 triệu 12,5 % một năm", [2000000]),
+    ("2 triệu 5", [None]), ("2 triệu 5 đồng", [None]), ("2 triệu 5 trăm", [None]),
+])
+def test_a_percentage_or_count_after_an_amount_is_not_part_of_it(text, values):
+    assert [entry["value"] for entry in find_quick(text)["money"]] == values
