@@ -15,7 +15,14 @@ const VIEWS = [
   ['thumbnail', 'Ảnh thu nhỏ', 'thu-nho'],
 ] as const;
 
-type State = { available: boolean; applicable: boolean; analyzed: boolean; hints: string[]; job: Job | null };
+type State = {
+  available: boolean;
+  applicable: boolean;
+  comparable: boolean; // false for HEIC: it has no fingerprint
+  analyzed: boolean;
+  hints: string[];
+  job: Job | null;
+};
 type Similar = {
   ready: boolean;
   best: boolean;
@@ -37,7 +44,11 @@ export function createPhoto(host: PhotoHost) {
   const el = document.createElement('div');
   el.className = 'fp-section fp-photo';
   el.hidden = true;
-  const thumbs = createThumbs(() => [el]);
+  // The heading and the live region stay; only the content below them is drawn again.
+  el.innerHTML = '<h3 class="ml-section-label">Ảnh</h3><p class="ds-sr-only" role="status"></p><div class="fp-section" tabindex="-1"></div>';
+  const live = el.querySelector<HTMLElement>('[role="status"]')!;
+  const content = el.querySelector<HTMLElement>(':scope > div')!;
+  const thumbs = createThumbs(() => [content]);
   const base = `/drive/files/${encodeURIComponent(host.fileId)}`;
   const at = () => `?version=${encodeURIComponent(host.version())}`;
   let state: State | null = null;
@@ -48,17 +59,30 @@ export function createPhoto(host: PhotoHost) {
   let dead = false;
   let timer = 0;
   let seq = 0;
+  let drawn = ''; // the markup now in ``content``
+  let news = ''; // what the last click led to, for the live region
 
   const running = () => state?.job?.status === 'queued' || state?.job?.status === 'running';
-  const button = (attribute: string, label: string, disabled = false) =>
-    `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" ${attribute} ${disabled ? 'disabled' : ''}>${esc(label)}</button>`;
+  // Never `disabled`: the button pressed would lose the keyboard focus.
+  const button = (attribute: string, label: string, off = false) =>
+    `<button type="button" class="ds-btn ds-btn--secondary ds-btn--sm" ${attribute} data-focus="${esc(attribute)}" ${off ? 'aria-disabled="true"' : ''}>${esc(label)}</button>`;
+
+  const failure = () =>
+    String(state?.job?.error ?? '').replace(/^\w+(Error|Exception): /, '') || 'lỗi không xác định';
 
   function status(): string {
-    if (running()) return '<p class="ds-text-callout ds-fg-secondary" role="status">Đang phân tích ảnh…</p>';
+    if (running()) return '<p class="ds-text-callout ds-fg-secondary">Đang phân tích ảnh…</p>';
     if (state!.job?.status !== 'failed') return '';
-    const reason = String(state!.job.error ?? '').replace(/^\w+(Error|Exception): /, '') || 'lỗi không xác định';
-    return `<p class="ds-text-callout fp-danger" role="alert">Phân tích ảnh thất bại: ${esc(reason)}</p>
+    return `<p class="ds-text-callout fp-danger">Phân tích ảnh thất bại: ${esc(failure())}</p>
       ${host.canEdit() ? button('data-photo-retry', 'Thử lại') : ''}`;
+  }
+
+  function search(): string {
+    if (!state!.comparable) {
+      const hints = !state!.analyzed && !running() && host.canEdit() ? button('data-photo-retry', 'Phân tích ảnh') : '';
+      return `<p class="ds-text-callout ds-fg-secondary">Chưa so sánh được ảnh HEIC</p>${state!.job?.status === 'failed' ? '' : hints}`;
+    }
+    return `${button('data-photo-similar', 'Tìm ảnh giống', running())}${found()}`;
   }
 
   function found(): string {
@@ -70,35 +94,50 @@ export function createPhoto(host: PhotoHost) {
     }
     if (!similar.items.length) return '<p class="ds-text-callout ds-fg-secondary">Không thấy ảnh giống trong số ảnh đã phân tích.</p>';
     const rows = similar.items.map(
-      (item) => `<li><a class="fp-similar__row" href="${esc(links.preview(item.id))}">
+      (item) => `<li><a class="fp-similar__row" href="${esc(links.preview(item.id))}" data-focus="${esc(item.id)}">
         <span class="fp-similar__thumb" data-thumb="${esc(item.id)}" data-version="${esc(item.version)}"></span>
         <span class="fp-similar__text"><span class="ds-text-body ds-truncate" title="${esc(item.filename)}">${esc(item.filename)}</span>
-          <span>${item.duplicate ? badge('blue', 'Có thể trùng') : ''} ${item.best ? badge('green', 'Đẹp nhất trong nhóm') : ''} ${hintBadges(item.hints)}</span></span>
+          <span>${item.duplicate ? badge('blue', 'Có thể trùng') : badge('neutral', 'Tương tự')} ${item.best ? badge('green', 'Đẹp nhất trong nhóm') : ''} ${hintBadges(item.hints)}</span></span>
       </a></li>`,
     );
     const note = similar.items.some((item) => item.duplicate)
-      ? `<p class="ds-text-callout ds-fg-secondary">${similar.best ? 'Ảnh đang xem được chấm là đẹp nhất trong nhóm trùng. ' : ''}Chỉ là gợi ý, không tệp nào bị tự xóa. Giấy tờ cùng mẫu cũng có thể bị coi là trùng: hãy mở cả hai để so sánh trước khi xóa.</p>`
+      ? `<p class="ds-text-callout ds-fg-secondary">${similar.best ? 'Ảnh đang xem được chấm là đẹp nhất trong nhóm trùng. ' : ''}Chỉ là gợi ý, không tệp nào bị tự xóa. Hãy mở cả hai để so sánh trước khi xóa.</p>`
       : '';
     return `<ul class="fp-similar">${rows.join('')}</ul>${note}`;
   }
 
   function view(): string {
     if (!made) return '';
-    if ('error' in made) return `<p class="ds-text-callout fp-danger" role="alert">${esc(made.label)}: ${esc(made.error)}</p>`;
+    if ('error' in made) return `<p class="ds-text-callout fp-danger">${esc(made.label)}: ${esc(made.error)}</p>`;
     return `<figure class="fp-derived"><img src="${esc(made.url)}" alt="${esc(`${made.label} của ${host.filename}`)}" />
-      <figcaption class="ds-text-callout">${esc(made.label)} · <a href="${esc(made.url)}" download="${esc(made.name)}">Tải xuống</a></figcaption></figure>`;
+      <figcaption class="ds-text-callout">${esc(made.label)} · <a href="${esc(made.url)}" download="${esc(made.name)}" data-focus="download">Tải xuống</a></figcaption></figure>`;
+  }
+
+  /** Written only when it changes, so that nothing is read out twice. */
+  function announce() {
+    const text = running() ? 'Đang phân tích ảnh…' : state?.job?.status === 'failed' ? `Phân tích ảnh thất bại: ${failure()}` : news;
+    if (live.textContent !== text) live.textContent = text;
   }
 
   function draw() {
     el.hidden = !state?.available || !state.applicable;
-    if (el.hidden) return void (el.innerHTML = '');
+    if (el.hidden) return;
     const hints = state!.hints.length ? `<p class="fp-hints">${hintBadges(state!.hints)}</p>` : '';
     const views = VIEWS.map(([op, label]) => button(`data-photo-view="${op}"`, busy === op ? 'Đang tạo…' : label, !!busy));
-    el.innerHTML = `<h3 class="ml-section-label">Ảnh</h3>${hints}${status()}
-      ${button('data-photo-similar', 'Tìm ảnh giống', running())}${found()}
+    const next = `${hints}${status()}${search()}
       <span class="ds-text-callout ds-fg-secondary">Bản tạo thêm, ảnh gốc giữ nguyên</span>
       <div class="ds-cluster fp-chips">${views.join('')}</div>${view()}`;
-    thumbs.sync();
+    if (next !== drawn) {
+      const active = document.activeElement as HTMLElement | null;
+      const focused = active && content.contains(active) ? active.dataset.focus : undefined;
+      content.innerHTML = drawn = next;
+      if (focused !== undefined) {
+        const again = [...content.querySelectorAll<HTMLElement>('[data-focus]')].find((node) => node.dataset.focus === focused);
+        (again ?? content).focus({ preventScroll: true }); // the button may be gone, e.g. "Thử lại"
+      }
+      thumbs.sync();
+    }
+    announce();
   }
 
   async function load() {
@@ -108,8 +147,11 @@ export function createPhoto(host: PhotoHost) {
       const next = await apiFetch<State>(`${base}/photo${at()}`);
       const list = wanted && next.available && next.applicable ? await apiFetch<Similar>(`${base}/similar${at()}`) : null;
       if (dead || request !== seq) return;
+      // Only when the result changed, so that a reload does not talk over another message.
+      const changed = list?.ready && list.items.length !== similar?.items.length;
       state = next;
       similar = list;
+      if (changed) news = list.items.length ? `Tìm thấy ${list.items.length} ảnh giống.` : 'Không thấy ảnh giống.';
     } catch (err) {
       if (dead || request !== seq) return;
       if (state) toast(`Không tải được phần ảnh: ${(err as Error).message}`, 'err');
@@ -135,15 +177,18 @@ export function createPhoto(host: PhotoHost) {
   async function make(op: string, label: string, short: string) {
     busy = op;
     forget();
+    news = `Đang tạo ${label.toLowerCase()}…`;
     draw();
     try {
       const blob = await apiBlob(`${base}/derived/${op}${at()}`);
       if (dead) return;
       const stem = host.filename.replace(/\.[^.]*$/, '');
       made = { op, label, url: URL.createObjectURL(blob), name: `${stem}-${short}.${blob.type === 'image/png' ? 'png' : 'jpg'}` };
+      news = `Đã tạo ${label.toLowerCase()}, có thể xem và tải xuống.`;
     } catch (err) {
       if (dead) return;
       made = { op, label, error: (err as Error).message };
+      news = `${label}: ${(err as Error).message}`;
     }
     busy = '';
     draw();
@@ -152,12 +197,14 @@ export function createPhoto(host: PhotoHost) {
   el.addEventListener('click', async (ev) => {
     const target = ev.target as Element;
     const op = target.closest<HTMLElement>('[data-photo-view]')?.dataset.photoView;
-    if (op && !busy) {
+    if (op) {
+      if (busy) return;
       const [, label, short] = VIEWS.find((entry) => entry[0] === op)!;
       return void make(op, label, short);
     }
     if (target.closest('[data-photo-retry]')) return void analyze();
-    if (!target.closest('[data-photo-similar]')) return;
+    const asked = target.closest('[data-photo-similar]');
+    if (!asked || asked.getAttribute('aria-disabled')) return;
     wanted = true;
     await load();
     // An image from before the feature is analysed when its owner asks.
