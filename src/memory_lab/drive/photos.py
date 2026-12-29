@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from PIL import Image
 
 from memory_lab.core.models import Document, utc_now_iso
+from memory_lab.documents import images
 from memory_lab.documents.images import prepare_image, scaled
 from memory_lab.documents.parsers.apple import LABELS_PREFIX, NOTHING_FOUND, REDACTED
 from memory_lab.drive.insights import shown_state
@@ -70,6 +71,14 @@ class Refused(Exception):
 
 def is_photo(doc: Document) -> bool:
     return doc.mime_type in READABLE_IMAGES and file_kind(doc.filename, doc.mime_type) == "image"
+
+
+def comparable(doc: Document, record: dict[str, Any] | None = None) -> bool:
+    """Whether this server can fingerprint the file: HEIC only when it can decode it, or already has."""
+    record = record or {}
+    if doc.mime_type != "image/heic" or record.get("vector"):
+        return True
+    return images.can_decode_heic() and not record.get("not_comparable")
 
 
 def record_key(identity: str, version: str) -> str:
@@ -159,8 +168,12 @@ def photo_job(services: TenantServices, queue: JobQueue, doc: Document, *, again
         if job and shown_state(job)["status"] in ("queued", "running"):
             return job
         # A HEIC analysed before it could be decoded has no fingerprint yet, and gets one now.
-        if record.get("analyzed_at") and record.get("vector") and not again:
-            return None
+        able = comparable(doc, record)
+        if record.get("analyzed_at") and (record.get("vector") or not able):
+            if not again:
+                return None
+            if job and not able:  # asking again would change nothing
+                return job
         job = queue.enqueue(services.tenant_id, JOB_TYPE, {"document_id": doc.id, "version": doc.version})
         store.put(record_key(doc.id, doc.version), {**record, "job_id": job["id"]})
         return job
@@ -198,8 +211,11 @@ def analyze_photo(services: TenantServices, identity: str, version: str) -> None
                 _upsert(services.store, services.pipeline.index, services.tenant_id, identity, version, vector)
 
     small = scaled(content, mime, FINGERPRINT_EDGE)
-    # Still HEIC when pillow-heif is missing: not brought to the size of the others, so not compared.
-    if small[1] != "image/heic":
+    # Still HEIC: not brought to the size of the others, so not compared.
+    if small[1] == "image/heic":
+        if images.can_decode_heic():  # an AVIF inside: no later try would do better
+            save({"not_comparable": True})
+    else:
         vector = client.featureprint(*small)
         if len(vector) != VECTOR_SIZE or not all(map(math.isfinite, vector)) or not any(vector):
             raise SwiftMLError("swift-ml không trả về vector đặc trưng hợp lệ")
@@ -443,6 +459,8 @@ def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str)
     if operation == PREVIEW:
         made, mime = prepare_image(content, mime_type)  # the very picture swift-ml reads, so boxes fit
         if mime != "image/jpeg":
+            if not images.can_decode_heic():
+                raise Refused(f"{images.NO_HEIC} nên chưa xem trước được")
             raise Refused("Chưa xem trước được ảnh HEIC này")
         return made, mime
     if operation == "scan":
@@ -451,7 +469,7 @@ def _make(client: SwiftMLClient, content: bytes, mime_type: str, operation: str)
         return client.foreground(content, mime_type)
     small, small_mime = scaled(content, mime_type, 4 * THUMBNAIL_EDGE)
     if small_mime == "image/heic":
-        raise Refused("Chưa cắt được ảnh thu nhỏ cho ảnh HEIC")
+        raise Refused(f"{images.NO_HEIC} nên chưa cắt được ảnh thu nhỏ")
     annotations = client.saliency(small, small_mime).get("annotations") or []
     with Image.open(io.BytesIO(small)) as image:
         crop = image.crop(_square(image.size, [a.get("box") for a in annotations if isinstance(a, dict)]))

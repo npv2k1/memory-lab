@@ -44,6 +44,7 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         return {
             "available": svc.pipeline.reads_images,
             "applicable": photos.is_photo(doc),
+            "comparable": photos.comparable(doc, record),
             "analyzed": bool(record and record.get("analyzed_at")),
             "hints": photos.hints(record),
             "job": shown_job(svc, shown_state(job)) if job else None,

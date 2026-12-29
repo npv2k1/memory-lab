@@ -30,6 +30,7 @@ type Session = {
   spaceName: string;
   comparable: boolean;
   images: boolean; // swift-ml is configured; assumed until the settings say otherwise
+  picture: boolean; // the preview shows a picture
   detail: DocDetail | Error | null;
   viewer: Viewer | null;
   panel: ReturnType<typeof createPanel> | null;
@@ -84,7 +85,7 @@ function reset() {
 async function load(id: string, wanted: string, doan: number | null, keepFocus = false) {
   dispose();
   const s: Session = (session = {
-    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null, photo: null,
+    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, picture: false, detail: null, viewer: null, panel: null, insights: null, photo: null,
     actions: [], extras: document.createElement('div'),
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
@@ -105,6 +106,8 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     if (!alive(s)) return;
     s.spaceName = spaces.find((space) => space.bank_id === file.bank_id)?.name ?? file.bank_id;
     s.comparable = preview.type === 'text';
+    // HEIC has a picture only as the server's converted copy.
+    s.picture = preview.type === 'image' && (preview.mime_type !== 'image/heic' || Boolean(preview.converted));
     s.images = settings ? Boolean(settings.swift_ml) : true;
 
     drawHeader(s);
@@ -290,6 +293,7 @@ function drawPanel(s: Session) {
     insights: s.extras,
     photo: s.photo?.el ?? null,
     images: s.images,
+    picture: s.picture,
   });
 }
 

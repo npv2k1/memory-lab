@@ -207,7 +207,7 @@ def test_without_swift_ml_there_is_no_photo_feature(tmp_path):
     doc = add(app, "a.png", png(1), process=False)
     assert work(app) == []
     assert state(app, doc) == {
-        "available": False, "applicable": True, "analyzed": False, "hints": [], "job": None,
+        "available": False, "applicable": True, "comparable": True, "analyzed": False, "hints": [], "job": None,
     }
     assert similar(app, doc) == {"ready": False, "items": [], "best": False}
     for response in (
@@ -225,7 +225,7 @@ def test_a_new_image_is_fingerprinted_after_indexing(app):
     doc = add(app, "a.png", png(1))
     assert [(j["job_type"], j["status"]) for j in work(app)] == [("photo", "completed")]
     assert state(app, doc) | {"job": None} == {
-        "available": True, "applicable": True, "analyzed": True, "hints": [], "job": None,
+        "available": True, "applicable": True, "comparable": True, "analyzed": True, "hints": [], "job": None,
     }
     [point] = points(app)
     assert point.payload == {"tenant_id": "default", "document_id": doc["id"], "version": doc["version"]}

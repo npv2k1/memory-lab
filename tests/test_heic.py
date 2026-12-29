@@ -2,17 +2,18 @@
 
 import io
 import struct
-import subprocess
-import sys
 import warnings
 
-import pillow_heif
 import pytest
 from PIL import Image, ImageCms, ImageDraw
 
 from memory_lab.documents import images
 from memory_lab.documents.images import prepare_image, scaled
 from memory_lab.drive import photos
+
+pillow_heif = pytest.importorskip(
+    "pillow_heif", reason="pillow-heif is not installed: HEIC cannot be made or decoded", exc_type=ImportError
+)
 
 from tests.test_photos import CONFIG, FakePhotos, add, build, derived, ok, picture, png, share, similar, state, work
 
@@ -149,6 +150,86 @@ def test_scaled_works_for_heic():
     assert mime == "image/jpeg" and decoded(content).size == (320, 240)
 
 
+def test_a_turn_of_another_item_does_not_count_for_the_primary_one():
+    """The second image carries a rotation in the container; the primary one has its orientation in EXIF only."""
+    pillow_heif.register_heif_opener()
+    main, other = corner(), corner((64, 64))
+    exif = Image.Exif()
+    exif[274] = 1
+    main.info["exif"] = exif.tobytes()
+    turned = Image.Exif()
+    turned[274] = 6
+    other.info["exif"] = turned.tobytes()
+    buffer = io.BytesIO()
+    main.save(buffer, "HEIF", quality=95, save_all=True, append_images=[other], primary_index=0)
+    content = buffer.getvalue()
+    assert b"irot" in content
+    tag = b"\x01\x12\x00\x03\x00\x00\x00\x01\x00"
+    assert content.count(tag + b"\x01") >= 1
+    result = decoded(prepare_image(content.replace(tag + b"\x01", tag + b"\x06", 1), "image/heic")[0])
+    assert result.size == (64, 96) and dark(result, 52, 12)
+
+
+def test_the_turn_of_the_primary_item_is_not_applied_twice_in_a_file_of_several():
+    content = heic(corner(), orientation=6, save_all=True, append_images=[Image.new("RGB", (32, 32), "red")],
+                   primary_index=0)
+    result = decoded(prepare_image(content, "image/heic")[0])
+    assert result.size == (64, 96) and dark(result, 52, 12)
+
+
+@pytest.fixture
+def conversions(monkeypatch):
+    calls = []
+    convert = images._convert_heic
+    monkeypatch.setattr(images, "_convert_heic", lambda content: calls.append(1) or convert(content))
+    images._broken.clear()
+    return calls
+
+
+def broken():
+    content = heic(Image.effect_noise((128, 128), 80).convert("RGB"))
+    return content[: len(content) // 2]
+
+
+def test_one_heic_is_decoded_at_a_time_and_waiting_is_bounded(monkeypatch):
+    content = heic(corner())
+    monkeypatch.setattr(images, "HEIC_WAIT_S", 0.05)
+    with images._heic_slot:
+        with pytest.raises(images.ImageBusy, match="thử lại"):
+            prepare_image(content, "image/heic")
+    assert prepare_image(content, "image/heic")[1] == "image/jpeg"  # the slot was given back
+
+
+def test_a_failed_conversion_gives_the_slot_back(monkeypatch):
+    images._broken.clear()
+    monkeypatch.setattr(images, "HEIC_WAIT_S", 0.05)
+    with pytest.raises(ValueError):
+        prepare_image(broken(), "image/heic")
+    assert prepare_image(heic(corner()), "image/heic")[1] == "image/jpeg"
+
+
+def test_a_broken_file_is_not_converted_again(conversions):
+    content = broken()
+    for _ in range(3):
+        with pytest.raises(ValueError, match="Không đọc được ảnh"):
+            prepare_image(content, "image/heic")
+    assert len(conversions) == 1
+
+
+def test_running_out_of_memory_is_not_remembered(conversions, monkeypatch):
+    content = heic(corner())
+
+    def no_memory(_image):
+        with images._readable():
+            raise MemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(images, "_load", no_memory)
+        with pytest.raises(ValueError):
+            prepare_image(content, "image/heic")
+    assert prepare_image(content, "image/heic")[1] == "image/jpeg"
+
+
 def test_avif_behaves_as_before():
     buffer = io.BytesIO()
     corner().save(buffer, "AVIF")
@@ -163,30 +244,6 @@ def test_avif_behaves_as_before():
 def test_heic_under_another_type_is_still_not_opened():
     with pytest.raises(ValueError, match="ảnh"):
         prepare_image(heic(corner()), "image/png")
-
-
-def test_without_the_library_heic_behaves_as_before(monkeypatch):
-    content = heic(corner())
-    monkeypatch.setattr(images, "can_decode_heic", lambda: False)
-    assert prepare_image(content, "image/heic") == (content, "image/heic")
-    assert scaled(content, "image/heic", 10) == (content, "image/heic")
-    monkeypatch.setattr(images, "MAX_BYTES", len(content) - 1)
-    with pytest.raises(ValueError, match="HEIC"):
-        prepare_image(content, "image/heic")
-
-
-def test_a_library_that_cannot_load_is_reported_as_missing():
-    code = (
-        "import sys; sys.modules['pillow_heif'] = None\n"
-        "from memory_lab.documents import images\n"
-        "assert images.can_decode_heic() is False\n"
-    )
-    subprocess.run([sys.executable, "-c", code], check=True)
-
-
-def test_the_library_is_loaded_only_when_a_heic_picture_arrives():
-    code = "import sys; import memory_lab.documents.images; assert 'pillow_heif' not in sys.modules"
-    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 # --- Drive ---
@@ -207,7 +264,7 @@ def test_a_heic_photo_is_compared_with_the_jpeg_copy_of_it(app):
     picture(1).save(buffer, "JPEG", quality=90)
     add(app, "a.jpg", buffer.getvalue())
     work(app)
-    assert state(app, doc)["analyzed"] and "comparable" not in state(app, doc)
+    assert state(app, doc)["analyzed"] and state(app, doc)["comparable"]
     [item] = similar(app, doc)["items"]
     assert item["filename"] == "a.jpg" and item["score"] > 0.99
 
@@ -301,12 +358,18 @@ def test_without_swift_ml_heic_has_no_preview_as_before(tmp_path):
     assert derived(app, doc, "preview").status_code == 409
 
 
-def test_without_the_library_the_drive_behaves_as_before(app, monkeypatch):
-    monkeypatch.setattr(images, "can_decode_heic", lambda: False)
-    doc = add(app, "a.heic", b"\0\0\0\x18ftypheic" + bytes(32))
-    work(app)
-    assert state(app, doc)["analyzed"] and app.fake.count("featureprint") == 0
-    assert preview(app, doc)["type"] == "none"
-    for operation in ("thumbnail", "preview"):
-        response = derived(app, doc, operation)
-        assert response.status_code == 422 and "HEIC" in response.json()["detail"]
+def test_a_busy_server_says_so_and_caches_nothing(app, monkeypatch):
+    doc = add(app, "a.heic", heic(corner()), process=False)
+    monkeypatch.setattr(images, "HEIC_WAIT_S", 0.05)
+    with images._heic_slot:
+        response = derived(app, doc, "preview")
+    assert response.status_code == 503 and "thử lại" in response.json()["detail"]
+    assert response.headers["retry-after"]
+    assert derived(app, doc, "preview").status_code == 200
+
+
+def test_views_of_a_broken_file_convert_it_once(app, conversions):
+    doc = add(app, "a.heic", broken(), process=False)
+    for operation in ("preview", "preview", "thumbnail", "cutout"):
+        assert derived(app, doc, operation).status_code == 422
+    assert len(conversions) == 1

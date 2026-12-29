@@ -5,8 +5,11 @@ HEIC is decoded here with pillow-heif and sent as the same JPEG the browser is s
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
+import threading
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cache
@@ -31,6 +34,18 @@ _OPENABLE = ("JPEG", "PNG", "TIFF", "WEBP", "GIF", "BMP", "AVIF")
 _HEIC_MIMES = {"image/heic", "image/heif"}
 _DAMAGED = "Không đọc được ảnh: tệp hỏng hoặc định dạng không được hỗ trợ"
 _TOO_MANY_PIXELS = "Ảnh có quá nhiều điểm ảnh để xử lý"
+NO_HEIC = "Máy chủ này không đọc được ảnh HEIC (chưa có pillow-heif)"
+_BUSY = "Máy chủ đang giải mã ảnh HEIC khác: hãy thử lại sau ít phút"
+
+# A tiny HEIC can take over a gigabyte while it is decoded, so one at a time in the whole process.
+HEIC_WAIT_S = 30.0
+_heic_slot = threading.BoundedSemaphore(1)
+_broken: OrderedDict[bytes, None] = OrderedDict()  # hashes of files that failed, so no view tries again
+_MAX_BROKEN = 256
+
+
+class ImageBusy(RuntimeError):
+    """Too many HEIC pictures at once; the same file works later. Not a ValueError: the file is fine."""
 
 
 @cache
@@ -54,7 +69,10 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
         if not _lists_avif(content) and can_decode_heic():
             return _heic_to_jpeg(content), "image/jpeg"
         if len(content) > MAX_BYTES:
-            raise ValueError("Ảnh HEIC lớn hơn 20 MB: hãy chuyển sang JPEG hoặc giảm kích thước")
+            hint = "hãy chuyển sang JPEG hoặc giảm kích thước"
+            if can_decode_heic():
+                raise ValueError(f"Ảnh HEIC lớn hơn 20 MB: {hint}")
+            raise ValueError(f"{NO_HEIC} nên không thu nhỏ được ảnh lớn hơn 20 MB: {hint}")
         return content, "image/heic"
 
     image = _decode(content)
@@ -160,37 +178,102 @@ def _lists_avif(content: bytes) -> bool:
     return any(content[at:at + 4] in (b"avif", b"avis") for at in range(16, end, 4))
 
 
-def _turned_by_container(content: bytes) -> bool:
-    """Whether the meta box rotates or mirrors the picture, which the decoder has then already done."""
-    at = 0
-    while at + 8 <= len(content):
-        size, kind, header = int.from_bytes(content[at:at + 4], "big"), content[at + 4:at + 8], 8
+def _boxes(content: bytes, at: int, end: int) -> Iterator[tuple[bytes, int, int]]:
+    """(type, start of the body, end) of each ISO media box between ``at`` and ``end``."""
+    while at + 8 <= end:
+        size, kind, body = int.from_bytes(content[at:at + 4], "big"), content[at + 4:at + 8], at + 8
         if size == 1:
-            size, header = int.from_bytes(content[at + 8:at + 16], "big"), 16
-        end = at + size if size >= header else len(content)
-        if kind == b"meta":
-            meta = content[at:end]
-            return b"irot" in meta or b"imir" in meta
-        at = end
-    return False
+            size, body = int.from_bytes(content[at + 8:at + 16], "big"), at + 16
+        elif size == 0:
+            size = end - at
+        if size < body - at or at + size > end:
+            return
+        yield kind, body, at + size
+        at += size
+
+
+def _turned_by_container(content: bytes) -> bool:
+    """Whether the primary item is rotated or mirrored by the container, which the decoder has then done.
+    True when that cannot be read, so that nothing is turned twice."""
+    primary, properties, associations = None, [], {}
+    for kind, body, end in _boxes(content, 0, len(content)):
+        if kind != b"meta":
+            continue
+        for child, start, stop in _boxes(content, body + 4, end):
+            if child == b"pitm":
+                primary = int.from_bytes(content[start + 4:start + (6 if content[start] == 0 else 8)], "big")
+            elif child == b"iprp":
+                for name, first, last in _boxes(content, start, stop):
+                    if name == b"ipco":
+                        properties = [prop for prop, _start, _end in _boxes(content, first, last)]
+                    elif name == b"ipma":
+                        _read_associations(content[first:last], associations)
+        break
+    if primary is None or not properties:
+        return True
+    return any(
+        0 < index <= len(properties) and properties[index - 1] in (b"irot", b"imir")
+        for index in associations.get(primary, ())
+    )
+
+
+def _read_associations(data: bytes, found: dict[int, list[int]]) -> None:
+    """An ``ipma`` box: for each item, the 1-based numbers of its properties."""
+    if len(data) < 8:
+        return
+    id_size, index_size, at = 2 if data[0] == 0 else 4, 2 if data[3] & 1 else 1, 8
+    for _ in range(int.from_bytes(data[4:8], "big")):
+        if at + id_size >= len(data):
+            return
+        item, count = int.from_bytes(data[at:at + id_size], "big"), data[at + id_size]
+        at += id_size + 1
+        essential = 1 << (8 * index_size - 1)
+        found.setdefault(item, []).extend(
+            int.from_bytes(data[at + i * index_size:at + (i + 1) * index_size], "big") & (essential - 1)
+            for i in range(count)
+        )
+        at += count * index_size
 
 
 def _heic_to_jpeg(content: bytes) -> bytes:
+    """``_convert_heic``, one at a time, and never twice for a file that does not decode."""
+    digest = hashlib.sha256(content).digest()
+    if digest in _broken:
+        raise ValueError(_DAMAGED)
+    if not _heic_slot.acquire(timeout=HEIC_WAIT_S):
+        raise ImageBusy(_BUSY)
+    try:
+        if digest in _broken:  # failed while this one was waiting
+            raise ValueError(_DAMAGED)
+        return _convert_heic(content)
+    except ValueError as exc:
+        cause = exc.__cause__
+        # Running out of memory says nothing about the file.
+        if str(exc) == _DAMAGED and not (isinstance(cause, MemoryError) or "emory" in str(cause)):
+            _broken[digest] = None
+            while len(_broken) > _MAX_BROKEN:
+                _broken.popitem(last=False)
+        raise
+    finally:
+        _heic_slot.release()
+
+
+def _convert_heic(content: bytes) -> bytes:
     """The primary image, upright, without EXIF or XMP (location), keeping its colour profile."""
     with _readable():
         image = Image.open(io.BytesIO(content), formats=("HEIF",))
-    _load(image)
-    with _readable():
-        # pillow-heif resets the EXIF orientation. It counts only when the container says nothing itself.
-        turn = _TRANSPOSE.get(image.info.get("original_orientation"))
-        if turn is not None and not _turned_by_container(content):
-            image = image.transpose(turn)
-        profile = image.info.get("icc_profile")
-        image = _flatten(image)
-        image.info.clear()
-        options = {"icc_profile": profile} if profile and image.mode == "RGB" else {}
-        jpeg = _encode(image, "JPEG", quality=95, subsampling=0, **options)
-        return jpeg if len(jpeg) <= MAX_BYTES else _shrink_to_jpeg(image, **options)
+    with image:  # the pixels are freed before the next one may start
+        _load(image)
+        with _readable():
+            # pillow-heif resets the EXIF orientation. It counts only when the container says nothing itself.
+            turn = _TRANSPOSE.get(image.info.get("original_orientation"))
+            upright = image if turn is None or _turned_by_container(content) else image.transpose(turn)
+            profile = image.info.get("icc_profile")
+            upright = _flatten(upright)
+            upright.info.clear()
+            options = {"icc_profile": profile} if profile and upright.mode == "RGB" else {}
+            jpeg = _encode(upright, "JPEG", quality=95, subsampling=0, **options)
+            return jpeg if len(jpeg) <= MAX_BYTES else _shrink_to_jpeg(upright, **options)
 
 
 def _upright(image: Image.Image) -> Image.Image:

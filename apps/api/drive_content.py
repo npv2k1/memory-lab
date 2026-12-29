@@ -82,8 +82,11 @@ def _latest_blocks(svc: TenantServices, doc: Document) -> list[dict] | None:
 
 def _preview_part(svc: TenantServices, doc: Document) -> dict[str, Any]:
     # No browser shows HEIC: the viewer asks for the JPEG at derived/preview instead of the original.
-    if doc.mime_type == "image/heic" and svc.pipeline.reads_images and images.can_decode_heic():
-        return {"type": "image", "converted": True}
+    # ".avif": an AVIF under a generic brand is typed as HEIC, and the browser shows it.
+    if doc.mime_type == "image/heic" and svc.pipeline.reads_images and not doc.filename.lower().endswith(".avif"):
+        if images.can_decode_heic():
+            return {"type": "image", "converted": True}
+        return {"type": "none", "reason": f"{images.NO_HEIC} nên chưa xem trước được"}
     described = {
         "filename": doc.filename,
         "mime_type": doc.mime_type,

@@ -30,6 +30,7 @@ from memory_lab.core.models import (
     StageInvalidationRequest,
     VersionScope,
 )
+from memory_lab.documents.images import ImageBusy
 from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.pipeline.service import DocumentPipeline
@@ -340,6 +341,10 @@ def create_app(
     @app.exception_handler(ValueError)
     async def invalid(_request, exc):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(ImageBusy)
+    async def busy(_request, exc):
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "10"})
 
     @app.exception_handler(SwiftMLError)
     async def swift_ml_failed(_request, exc):
