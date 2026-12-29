@@ -397,3 +397,49 @@ def test_a_pdf_with_bytes_before_its_header_is_read(tmp_path, prefix):
     parsed = parse(tmp_path, prefix + pdf(SCAN), FakeSwiftML(documents=[line("p", "ổn", 0, 0, 1, 1)]), name="a.pdf")
     assert is_scanned_pdf(tmp_path / "a.pdf")
     assert [b.text for b in parsed.blocks] == ["ổn"]
+
+
+def test_a_list_is_skipped_only_when_a_table_holds_each_item_as_whole_words(tmp_path):
+    def blocks(cell_text, *items):
+        fake = FakeSwiftML(documents=[
+            note("t", "table", kind="box", at=(0, 0, 1, 1)),
+            table_cell("c", cell_text, 0, 0, (0, 0, 1, 1)),
+            note("l", "list", kind="box", at=(0.1, 0.1, 0.5, 0.5)),
+            *(note(f"i{n}", "item", text, parent="l") for n, text in enumerate(items)),
+        ])
+        return [b.type for b in parse(tmp_path, png(), fake).blocks]
+
+    assert blocks("Tổng 125 bao", "12", "ba") == ["table", "list"]
+    assert blocks("ba", "ba", "ba") == ["table", "list"]
+    assert blocks("ba và ba", "ba", "ba") == ["table"]
+
+
+def test_a_list_overlapping_another_list_is_kept(tmp_path):
+    fake = FakeSwiftML(documents=[
+        note("a", "list", kind="box", at=(0, 0, 1, 1)),
+        note("i", "item", "Táo đỏ", parent="a"),
+        note("b", "list", kind="box", at=(0.1, 0.1, 0.5, 0.5)),
+        note("j", "item", "Táo", parent="b"),
+    ])
+    assert [b.text for b in parse(tmp_path, png(), fake).blocks] == ["- Táo đỏ", "- Táo"]
+
+
+def test_an_unknown_token_after_a_password_stays_hidden_past_known_fields():
+    assert redact_payload("WIFI:P:pa;H:x;rest") == "WIFI:P:[đã che];H:x;[đã che]"
+
+
+@pytest.mark.parametrize(
+    ("cell_text", "paragraph_text", "kept"),
+    [
+        ("1.500", "500", True), ("1.500", "1", True), ("2,75", "75", True), ("2,75", "2", True),
+        ("giá 500.", "500", False), ("1.500 đ", "1.500", False), ("loại A,5 cái", "5", False),
+    ],
+)
+def test_digits_of_a_formatted_number_are_not_a_word_of_their_own(tmp_path, cell_text, paragraph_text, kept):
+    at = (0.1, 0.5, 0.2, 0.02)
+    fake = FakeSwiftML(documents=[
+        line("p", paragraph_text, *at),
+        note("t", "table", kind="box"),
+        table_cell("c", cell_text, 0, 0, at),
+    ])
+    assert (paragraph_text in [b.text for b in parse(tmp_path, png(), fake).blocks]) is kept

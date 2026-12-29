@@ -49,7 +49,7 @@ Page = tuple[list[Block], dict[str, Any]]  # blocks and the artifact entry
 def redact_payload(payload: str) -> str:
     """Hide one-time-password secrets and Wi-Fi passwords of a QR or barcode payload.
 
-    It fails closed: after a password, whatever is not a known field is taken to be part of it.
+    It fails closed: after a password, whatever is not a known field is hidden too.
     """
     text = payload.strip().lstrip("\ufeff").strip()
     if otp := _OTP.match(text):
@@ -63,9 +63,7 @@ def redact_payload(payload: str) -> str:
             if secret := _WIFI_SECRET.fullmatch(token):
                 hidden = True
                 token = secret[1] + (REDACTED if secret[2] else "")
-            elif _WIFI_FIELD.match(token):
-                hidden = False
-            elif hidden:
+            elif hidden and not _WIFI_FIELD.match(token):
                 token = REDACTED
         fields.append(token)
     return text[:5] + "".join(fields)
@@ -318,13 +316,20 @@ def _normalised(item: dict) -> str:
 
 
 def _take(text: str, held: list[str]) -> bool:
-    """Whether a cell or item still holds ``text`` as whole words; that occurrence is then used up."""
-    pattern = re.compile(rf"(?<!\w){re.escape(text)}(?!\w)")
+    """Whether a cell or item still holds ``text`` as whole words; that occurrence is then used up.
+    A ``.`` or ``,`` between digits is part of the word, so 500 is not held by 1.500."""
+    pattern = re.compile(rf"(?<!\w)(?<!\d[.,](?=\d)){re.escape(text)}(?!\w)(?!(?<=\d)[.,]\d)")
     for index, value in enumerate(held):
         if found := pattern.search(value):
             held[index] = f"{value[:found.start()]}\0{value[found.end():]}"
             return True
     return False
+
+
+def _holds_all(cells: list[str], items: list[str]) -> bool:
+    """Whether the cells hold every item, each occurrence counted once. ``cells`` is not used up."""
+    left = list(cells)
+    return all(_take(item, left) for item in items if item)
 
 
 def _markdown_table(cells: list[dict]) -> str:
@@ -362,6 +367,7 @@ def _layout(annotations: list[dict], block: Callable[..., Block]) -> tuple[list[
         if item.get("parentId"):
             children.setdefault(item["parentId"], []).append(item)
     containers: list[tuple[dict | None, list[str], Block]] = []  # extent, texts it holds, block
+    tables: list[tuple[dict, list[str]]] = []  # extent, cell texts
     for kind, render in (("table", _markdown_table), ("list", _list_text)):
         for item in annotations:
             if item.get("kind") != "box" or item.get("label") != kind:
@@ -372,11 +378,11 @@ def _layout(annotations: list[dict], block: Callable[..., Block]) -> tuple[list[
             extent = _extent(item, inner)
             held = [_normalised(child) for child in inner]
             if kind == "list" and any(
-                extent and outer and _inside(extent, outer)
-                and all(any(value in cell for cell in cells) for value in held)
-                for outer, cells, _ in containers
+                _inside(extent, outer) and _holds_all(cells, held) for outer, cells in tables
             ):
                 continue  # already in the cells of a table
+            if kind == "table" and extent:
+                tables.append((extent, held))
             containers.append((extent, held, block(text, kind, extent)))
 
     texts = [item for item in annotations if item.get("kind") == "text" and not item.get("parentId")]
