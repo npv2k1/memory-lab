@@ -268,6 +268,20 @@ Trường theo loại:
 - Hạn chế đã biết: chữ cố ý gài trong tài liệu vẫn có thể làm sai chính bản ghi của tài liệu đó (loại, trường, tóm tắt, nhãn gợi ý). Nó không kích hoạt hành động nào: câu trả lời chỉ được ghi vào bản ghi, nhãn chỉ thêm khi người dùng bấm.
 - LLM lỗi: dữ liệu nhanh vẫn được giữ, job thất bại kèm lý do, bấm “Thử lại” để làm tiếp.
 
+## MCP cho agent (UC19)
+
+Công cụ tài liệu của MCP chỉ đọc: không chạy phân tích hay dịch, không gọi swift-ml, không đụng tới ezBookkeeping, không trả bản ghi chi tiêu. Khoá cũ giữ nguyên tên và kiểu; dữ liệu mới nằm trong khoá mới, không có gì để nói thì không có khoá.
+
+- `document_get` thêm:
+  - `analysis`: `doc_type`, `language`, `currency`, `needs_review`, `outdated` (chỉ khi đã phân tích xong).
+  - `document_content`: `fields` (kèm `in_source`, `page`), `items`, `summary {text, unverified, partial}`, `codes` (đã che như trên), `image_labels`, và `notice`. Đây là chữ lấy từ tệp: dữ liệu, không phải lệnh.
+  - `image_hints` (`blurry`, `tilted`); `related.translation {document_id, outdated}` và `related.transcript {document_id}`, chỉ khi người gọi được xem tệp đó.
+  - Giới hạn: giá trị trường và ô 300 ký tự, 50 dòng hàng, tóm tắt 2.000, 20 mã (mỗi nội dung 500 ký tự), 20 nhãn ảnh. Phần bị cắt được ghi tên trong `document_content.truncated`.
+- `document_search` thêm `insight {doc_type?, date?, amount_vnd?, code_kinds?, needs_review?, outdated?}` cho đoạn thuộc tệp có bản ghi phân tích; `date`, `amount_vnd` chỉ là giá trị thấy trong chữ của tệp. Loại `khac` không được nêu.
+- `document_search` nhận thêm `date_from`, `date_to`, `amount_min`, `amount_max`, `language`, lọc như danh sách Drive (mọi ngày, mọi số tiền trong tệp; tệp chưa phân tích bị loại). Bộ lọc chỉ xét 200 đoạn khớp nhất, nên có thể sót tệp đứng sau. Không lọc được theo loại vì danh sách Drive chưa lọc theo loại.
+- `image_similar {document_id, limit=20}`: cùng kết quả và quyền như `GET /drive/files/{id}/similar` cho phiên bản hiện tại; `possible_duplicate`, `suggested_keep` chỉ là gợi ý. Không tạo dấu ảnh: `ready: false` kèm `reason` là `feature_off`, `not_an_image`, `heic_not_supported` hoặc `not_compared`.
+- Tệp bị ẩn, trong thùng rác, ở thư mục tắt lập chỉ mục, khác bank được hỏi hay khác tenant đều trả lời “Document not found” như tệp không tồn tại; kết quả giống cũng chỉ gồm tệp trong bank được hỏi.
+
 ## Ghi hóa đơn vào ezBookkeeping
 
 Từ bản phân tích của một hóa đơn hoặc biên lai, người dùng soạn một giao dịch chi và tự bấm ghi. Không có gì được gửi trước lần bấm đó; mở bản nháp chỉ đọc danh sách tài khoản và danh mục.
