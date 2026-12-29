@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from apps.api.drive_access import shown_job
 from memory_lab.core.config import Settings
 from memory_lab.core.models import AccessPolicy, Document, Folder
+from memory_lab.drive import access
 from memory_lab.drive.archive import iter_zip_files
 from memory_lab.drive.diff import diff_text
 from memory_lab.drive.insights import (
@@ -23,6 +24,7 @@ from memory_lab.drive.insights import (
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.drive.preview import build_preview, preview_without_content, read_text
 from memory_lab.drive.transcribe import TranscriptionClient, transcript_job
+from memory_lab.drive import translate
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantServices
 from memory_lab.storage.blob import BlobStoreError
@@ -280,3 +282,48 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
             raise HTTPException(409, "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
         completed_run(svc, doc)  # 409 for a file that was never processed
         return insight_job(svc, job_queue, doc, again=True)
+
+    @app.get("/drive/files/{identity}/translation")
+    def translation(request: Request, identity: str):
+        """The translation of the current version, or what a translation file was made from (UC10)."""
+        _ctx, svc = resolve(request, "viewer")
+        doc, _detail = _lookup(svc, identity)
+        record = read_record(svc.store, doc.id, doc.version)
+        language = record["language"] if record else None
+        copy = translate.translation_of(svc, doc.id)
+        if copy and not access.current(svc.store).can_view(copy.id):
+            copy = None
+        source = None
+        if translate.is_translation(doc):
+            origin = translate.source_of_translation(svc.store, doc.id)
+            if origin and access.current(svc.store).can_view(origin) and (found := svc.drive.versions(origin)):
+                source = {"file_id": origin, "outdated": translate.outdated(svc.store, origin, found[-1].version)}
+        job = translate.last_job(svc, job_queue, doc)
+        return {
+            "available": svc.pipeline.reads_images,
+            "language": language,
+            "translatable": bool(
+                svc.pipeline.reads_images and translate.source_of(language) and not translate.is_translation(doc)
+            ),
+            "job": shown_job(svc, job) if job else None,
+            "translation": copy and {
+                "file_id": copy.id, "outdated": translate.outdated(svc.store, doc.id, doc.version),
+            },
+            "source": source,
+        }
+
+    @app.post("/drive/files/{identity}/translation", status_code=202)
+    def start_translation(request: Request, identity: str):
+        _ctx, svc = resolve(request, "editor")
+        doc, detail = _lookup(svc, identity)
+        _require_write(svc, detail)
+        if not svc.pipeline.reads_images:
+            raise HTTPException(409, "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+        if translate.is_translation(doc):
+            raise HTTPException(422, "Đây đã là một bản dịch")
+        completed_run(svc, doc)  # 409 for a file that was never processed
+        record = read_record(svc.store, doc.id, doc.version)
+        language = record["language"] if record else None
+        if not translate.source_of(language):
+            raise HTTPException(422, "Chỉ dịch được tệp đã phân tích, viết bằng một ngôn ngữ khác được hỗ trợ")
+        return shown_job(svc, translate.translation_job(svc, job_queue, doc, language))

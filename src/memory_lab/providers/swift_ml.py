@@ -166,6 +166,14 @@ class SwiftMLClient:
     def detect_language(self, text: str) -> str | None:
         return self._json("detect_language", "/v1/text/detect-language", body={"text": text}).get("language")
 
+    def translation_status(self, source: str, target: str) -> str | None:
+        """"installed", "supported" (the pair needs a download on the Mac) or "unsupported"."""
+        data = self._json(
+            "translation_languages", "/v1/translation/languages", method="GET", params={"source": source}
+        )
+        found = self._field(data, "languages", list)
+        return next((item.get("status") for item in found if item.get("code") == target), None)
+
     def translate(self, texts: list[str], target: str, source: str | None = None) -> list[str]:
         translated: list[str] = []
         for start in range(0, len(texts), TRANSLATE_BATCH):

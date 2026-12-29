@@ -78,11 +78,12 @@ def register(
         date_to: date | None = Query(None),
         amount_min: int | None = Query(None, ge=0),
         amount_max: int | None = Query(None, ge=0),
+        language: str | None = Query(None, pattern=r"^[A-Za-z]{2,3}(-[A-Za-z]{2,4})?$"),
     ):
         _ctx, svc = resolve(request, "viewer")
         ranges = {
             "date_from": date_from and date_from.isoformat(), "date_to": date_to and date_to.isoformat(),
-            "amount_min": amount_min, "amount_max": amount_max,
+            "amount_min": amount_min, "amount_max": amount_max, "language": language,
         }
         return svc.drive.listing(bank_id, folder_id, recursive=recursive, q=q, kind=kind, ranges=ranges)
 

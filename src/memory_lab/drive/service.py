@@ -19,7 +19,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.drive import access, activity, insights
+from memory_lab.drive import access, activity, insights, translate
 from memory_lab.drive.access import Forbidden, Level, chain, person, subtree
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.knowledge.service import KnowledgeService
@@ -333,6 +333,8 @@ class DriveService:
                     self.pipeline.sync_metadata(changed)  # indexes first: after an error, send it again
                 if changed != doc:
                     self.store.save_document(changed, keep_order=True)
+            if "folder_id" in update:
+                translate.move_translation(self.store, identity, update["folder_id"])
         self._record_changes(identity, current, update)
         return self.resolve_file(identity)
 

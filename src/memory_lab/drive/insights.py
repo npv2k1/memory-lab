@@ -45,6 +45,7 @@ SCHEMA = 1  # of the record
 STALE_AFTER = timedelta(hours=1)  # far above what the capped calls can take: the worker has died
 STALE_ERROR = "Tiến trình phân tích đã dừng giữa chừng: hãy thử lại"
 AUTOMATIC_KINDS = ("document", "sheet", "image")  # not code, recordings or archives
+TRANSLATION_TAG = "bản dịch"  # of the files drive/translate.py makes
 
 # The model has 8192 tokens for input and output together.
 MAX_INPUT_TOKENS = 5000  # prompt and instructions; the rest is for the schema and the answer
@@ -129,6 +130,9 @@ _TAX_INCLUDED = re.compile(
     r"\bda (?:bao )?gom (?:ca )?(?:thue|vat)\b|(?<!chua )(?<!khong )\bbao gom (?:ca )?(?:thue|vat)\b"
     r"|\b(?:vat|tax) inclu(?:ded|sive)\b|(?<!not )\binclud(?:es|ing) (?:vat|tax)\b"
 )
+LANGUAGE_CHARS = 3000  # enough to tell the language
+MIN_LANGUAGE_LETTERS = 20  # numbers and codes alone are read as some language or other
+_NO_LANGUAGE = re.compile(r"\S*(?:@|://|\d)\S*|[|#*`>]+")
 _LIST_NUMBER = re.compile(r"(?m)^\s*\d{1,2}[.)]\s")
 _TABLE_RULE = re.compile(r"\|(?:\s*:?-+:?\s*\|)+")
 
@@ -142,7 +146,7 @@ def _new_record(identity: str, version: str) -> dict[str, Any]:
         "schema": SCHEMA, "document_id": identity, "version": version, "job_id": None, "quick": None,
         "doc_type": None, "fields": {}, "items": [], "needs_review": [], "summary": None,
         "summary_partial": False, "summary_unverified": False, "suggested_tags": [], "analyzed_at": None,
-        "run_id": None, "currency": None,
+        "run_id": None, "currency": None, "language": None,
     }
 
 
@@ -178,9 +182,9 @@ def shown_state(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def automatic(doc: Document) -> bool:
-    """Whether a file is analysed by itself: uploaded documents, sheets and images, not web pages, code
-    or transcripts. Asking for it works on every indexed file."""
-    generated = doc.source == "web" or TRANSCRIPT_TAG in doc.tags
+    """Whether a file is analysed by itself: uploaded documents, sheets and images, not web pages, code,
+    transcripts or translations. Asking for it works on every indexed file."""
+    generated = doc.source == "web" or TRANSCRIPT_TAG in doc.tags or TRANSLATION_TAG in doc.tags
     return not generated and file_kind(doc.filename, doc.mime_type) in AUTOMATIC_KINDS
 
 
@@ -597,12 +601,20 @@ def _suggest_tags(client: SwiftMLClient, summary: str) -> list[str]:
     return list(dict.fromkeys(tag for tag in tags if tag and len(tag) <= MAX_TAG_CHARS))[:MAX_TAGS]
 
 
+def _language(client: SwiftMLClient, text: str) -> str | None:
+    sample = " ".join(_NO_LANGUAGE.sub(" ", text[: 2 * LANGUAGE_CHARS]).split())[:LANGUAGE_CHARS]
+    if sum(char.isalpha() for char in sample) < MIN_LANGUAGE_LETTERS:
+        return None
+    return client.detect_language(sample)
+
+
 def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
     """The model's share of the record."""
     source = _Source(blocks)
     result: dict[str, Any] = {
         "doc_type": "khac", "fields": {}, "items": [], "needs_review": [], "summary": None,
         "summary_partial": False, "summary_unverified": False, "suggested_tags": [], "currency": None,
+        "language": _language(client, source.text),
     }
     if len(source.text.strip()) < MIN_TEXT_CHARS:
         return result
@@ -629,12 +641,15 @@ def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
 
 
 @lru_cache(maxsize=20000)  # above the files of one listing, so that filtering again reads nothing
-def _filter_values(path: str, mtime_ns: int, size: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    """The dates and amounts of a record; ``mtime_ns`` and ``size`` make a rewritten one be read again."""
-    quick = json.loads(Path(path).read_text(encoding="utf-8")).get("quick") or {}
+def _filter_values(path: str, mtime_ns: int, size: int) -> tuple[tuple[str, ...], tuple[int, ...], str | None]:
+    """The dates, amounts and language of a record; ``mtime_ns`` and ``size`` make a rewritten one be
+    read again."""
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    quick = record.get("quick") or {}
     return (
         tuple(entry["value"] for entry in quick.get("dates", []) if entry["value"]),
         tuple(entry["value"] for entry in quick.get("money", []) if entry["value"] is not None),
+        record.get("language"),
     )
 
 
@@ -647,15 +662,16 @@ def matches(
     date_to: str | None,
     amount_min: int | None,
     amount_max: int | None,
+    language: str | None = None,
 ) -> bool:
-    """Whether the version holds a date in the range and an amount in the range, when asked for.
+    """Whether the version holds a date in the range, an amount in the range and the language, when asked for.
 
     It costs one ``stat`` per candidate file, plus one read of each record that is new or rewritten.
     """
     path = store.path(record_key(identity, version))
     try:
         info = path.stat()
-        dates, amounts = _filter_values(str(path), info.st_mtime_ns, info.st_size)
+        dates, amounts, found = _filter_values(str(path), info.st_mtime_ns, info.st_size)
     except (OSError, ValueError):
         return False
 
@@ -664,4 +680,6 @@ def matches(
             return True
         return any((low is None or value >= low) and (high is None or value <= high) for value in values)
 
+    if language is not None and found != language:
+        return False
     return within(dates, date_from, date_to) and within(amounts, amount_min, amount_max)

@@ -35,7 +35,9 @@ from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
 from memory_lab.drive import access, activity
+from memory_lab.drive.expense import record_key as expense_key
 from memory_lab.drive.insights import record_key
+from memory_lab.drive.translate import record_key as translation_key
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
@@ -840,7 +842,11 @@ class DocumentPipeline:
 
         for doc in documents:  # before the metadata, so a repeated purge still finds them
             self.store.path(record_key(doc.id, doc.version)).unlink(missing_ok=True)
+            # The local note that it was recorded; the transaction stays in the book.
+            self.store.path(expense_key(doc.id, doc.version)).unlink(missing_ok=True)
         self.store.delete_versions(documents)
+        for identity in whole:  # its notes on the translation, which stays as a file of its own
+            self.store.path(translation_key(identity)).unlink(missing_ok=True)
         for identity in doomed:  # empty parent folders
             root = self.store.path(f"documents/{identity}")
             if root.exists() and not any(root.iterdir()):

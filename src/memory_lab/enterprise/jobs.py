@@ -5,12 +5,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 from memory_lab.core.config import Settings
-from memory_lab.core.models import PipelineConfig
+from memory_lab.core.models import Document, PipelineConfig
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.crawler import WebCrawler
 from memory_lab.documents.web.fetcher import SafeFetcher
 from memory_lab.drive.insights import JOB_TYPE as ANALYZE_JOB, analyze, automatic, insight_job
 from memory_lab.drive.transcribe import JOB_TYPE as TRANSCRIBE_JOB, TranscriptionClient, save_transcript
+from memory_lab.drive.translate import JOB_TYPE as TRANSLATE_JOB, save_translation
 from memory_lab.enterprise.embedding_settings import EmbeddingSettingsService
 from memory_lab.enterprise.feature_settings import FeatureSettingsService
 from memory_lab.enterprise.store import EnterpriseStore
@@ -122,6 +123,15 @@ class JobQueue:
                 return self.store.update_job(
                     job_id, status="completed", progress=100, result=result, worker_id=wid
                 ) or job
+            if job["job_type"] == TRANSLATE_JOB:
+                payload = job["payload"]
+                doc = save_translation(
+                    tenant_services, payload["document_id"], payload["version"], payload["language"]
+                )
+                result = self._process_new(job["tenant_id"], tenant_services, registry.settings, doc)
+                return self.store.update_job(
+                    job_id, status="completed", progress=100, result=result, worker_id=wid
+                ) or job
             if job["job_type"] == ANALYZE_JOB:
                 payload = job["payload"]
                 analyze(tenant_services, payload["document_id"], payload["version"])
@@ -151,11 +161,17 @@ class JobQueue:
         client = TranscriptionClient.from_settings(settings)
         payload = job["payload"]
         doc = save_transcript(services, client, payload["document_id"], payload["version"])
+        return self._process_new(job["tenant_id"], services, settings, doc)
+
+    def _process_new(
+        self, tenant_id: str, services: TenantServices, settings: Settings, doc: Document
+    ) -> dict[str, Any]:
+        """The result of a job that made a file, which is indexed like an upload."""
         result = {"document_id": doc.id, "version": doc.version}
         if is_indexable(doc, settings.max_index_bytes, images=services.pipeline.reads_images):
             config = FeatureSettingsService(settings).current(services.store).pipeline_config()
             process = self.enqueue_document_process(
-                tenant_id=job["tenant_id"], document_id=doc.id, version=doc.version, config=config
+                tenant_id=tenant_id, document_id=doc.id, version=doc.version, config=config
             )
             result["process_job_id"] = process["id"]
         return result

@@ -45,9 +45,12 @@ class FakeLLM(FakeSwiftML):
         self.llm: list[tuple[str, dict]] = []  # (endpoint, body), without token counts
         self.down = False
         self.cut_off = False  # answer only ``fields``, as an answer stopped by maxTokens does
+        self.language = "vi"
 
     def __call__(self, request):
         path = request.url.path
+        if path == "/v1/text/detect-language":
+            return _ok({"language": self.language, "hypotheses": []})
         if not path.startswith("/v1/llm/"):
             return super().__call__(request)
         body = json.loads(request.content)

@@ -21,6 +21,7 @@ from memory_lab.drive import access, activity
 from memory_lab.drive.access import person
 from memory_lab.drive.service import View
 from memory_lab.drive.transcribe import share_transcripts, transcript_id
+from memory_lab.drive.translate import share_translation
 from memory_lab.enterprise.auth import AuthContext
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantServices
@@ -311,6 +312,7 @@ def _share_file(svc: TenantServices, ctx: AuthContext, identity: str, policy: Ac
         for doc in changed:
             svc.store.save_document(doc, keep_order=True)
         share_transcripts(svc.store, identity, policy)  # a transcript says what the recording says
+        share_translation(svc.store, identity, policy)
     activity.record("shared", identity, detail=_described(policy))
 
 
