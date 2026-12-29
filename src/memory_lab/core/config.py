@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     transcribe_base_url: str = ""
     transcribe_model: str = ""
     transcribe_api_key: str = ""
+    # Apple Vision, on-device LLM, translation and speech over HTTP (swift-ml); off without a URL.
+    swift_ml_base_url: str = ""
+    swift_ml_timeout_s: float = 60.0
+    swift_ml_languages: str = "vi-VT,en-US"  # recognition languages for document reading
+    swift_ml_max_parallel: int = Field(default=4, ge=1, le=16)  # requests at once per process
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"
