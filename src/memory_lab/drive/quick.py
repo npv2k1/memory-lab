@@ -43,7 +43,9 @@ _MONEY = re.compile(
     re.IGNORECASE,
 )
 # "500k" and "1tr5" are amounts; "4K", "10k Ω", "A500k" and "500k-A" are sizes and product codes.
-_PERIOD = r"tháng|người|ngày|giờ|cái|chiếc|suất|vé|lần|năm|tuần|đêm|phòng|căn|m2"  # "500k/tháng"
+_PERIOD = (  # "500k/tháng", "50k/kg"
+    r"tháng|người|ngày|giờ|cái|chiếc|suất|vé|lần|năm|tuần|đêm|phòng|căn|m2|kg|ly|cốc|chai|lon|gói|hộp|phần|bộ|lít"
+)
 _NOT_AFTER_SHORT = re.compile(
     rf"-\w|/(?!(?:{_PERIOD})(?!\w))|\s*(?:Ω|\u2126|ohm|k?hz|rpm|dpi|view|follow|sub|like|lượt|người|km|bước|sao|token)"
     r"(?!\w)",
@@ -84,6 +86,46 @@ _SIGN = re.compile(r"(?:^|(?<=[\s(:=|]))[-−]$")
 # Codes only as whole uppercase words, and not beside a number: that is an amount.
 _NAMED = re.compile(r"(?<!\d)(?<!\d[ \t])(?<!\w)(USD|EUR|GBP|JPY|CNY|AUD|US\$|\$|€|£|¥)(?![ \t]?\d)(?!\w)")
 _NAMED_SGD = re.compile(r"\(\s*SGD\s*\)|(?i:currency|đơn vị(?: tính)?|tiền tệ|loại tiền)\s*:?\s*SGD(?!\w)")
+# A currency written out, or in lower case, only counts after a label: "Đơn vị tính: cái" is a unit of goods.
+_LABEL = (
+    r"(?:(?<!\w)(?:currency|đơn vị(?: tính| tiền(?: tệ)?)?|đvt|tiền tệ|loại tiền|thanh toán bằng"
+    r"|(?:amounts?|prices?)(?: are)? in)|\(\s*in(?!\w))"
+    r"\s*[:=\-]?\s*\(?\s*(?:(?:1[.,]000|nghìn|ngàn|triệu|thousands?(?: of)?|millions?(?: of)?)\s+)?"
+)
+_WORDS = (  # the specific names first
+    ("SGD", r"sgd|singapore dollars?|đô[ -]?la sing(?:apore)?"),
+    ("AUD", r"aud|australian dollars?|đô[ -]?la úc"),
+    ("HKD", r"hkd|hong kong dollars?|đô[ -]?la hồng k[ôo]ng"),
+    ("CAD", r"cad|canadian dollars?|đô[ -]?la canada"),
+    ("NZD", r"nzd|new zealand dollars?"),
+    ("EUR", r"eur|euros?|đồng euro|ơ[ -]?rô"),
+    ("GBP", r"gbp|pounds?(?: sterling)?|bảng anh"),
+    ("JPY", r"jpy|yen|yên(?: nhật)?"),
+    ("CNY", r"cny|rmb|yuan|nhân dân tệ"),
+    ("THB", r"thb|(?:thai )?baht|bạt thái"),
+    ("KRW", r"krw|(?:korean )?won"),
+    ("CHF", r"chf|(?:swiss )?francs?"),
+    ("MYR", r"myr|ringgit"),
+    ("IDR", r"idr|rupiah"),
+    ("INR", r"inr|(?:indian )?rupees?"),
+    ("TWD", r"twd"),
+    ("USD", r"usd|us\$|u\.s\.\s?dollars?|(?:us |american )?dollars?|đô[ -]?la(?: mỹ)?|đô mỹ|mỹ kim|đô(?=\s*(?:[).,;]|$))"),
+)
+_WORDED = re.compile(
+    _LABEL + "(?:" + "|".join(f"(?P<{code}>{words})" for code, words in _WORDS) + r")(?!\w)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A statement that the amounts are in đồng: after a label, in brackets, or at the end of the amount in words.
+_DONG = re.compile(
+    _LABEL + r"(?:vnđ|vnd|₫|(?:việt nam )?đồng(?! (?:euro|đô|yên|nhân)))(?!\w)"
+    r"|\(\s*(?:đvt\s*:?\s*)?(?:vnđ|vnd|đồng)\s*\)"
+    r"|(?:(?:nghìn|ngàn|triệu|tỷ|tỉ|trăm|mươi|mười)|bằng chữ[^\n]*?) +đồng(?: chẵn)?(?=\s*(?:[./)|]|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
+# The currency of a bank account says nothing about the amounts.
+_ACCOUNT_LINE = re.compile(
+    r"(?<!\w)(?:số\s*t/?k|stk|tài khoản|a/c|account|swift|iban|ngân hàng|bank|beneficiary)(?!\w)", re.IGNORECASE
+)
 _COUNTED = re.compile(r"\s*(?:người|lượt|cổ phiếu|đô)(?!\w)", re.IGNORECASE)  # "2 triệu người" is no money
 _GROUPED = re.compile(r"(\d{1,3})((?:([.,])\d{3})(?:\3\d{3})*)(?:(?!\3)[.,](\d{1,2}))?")
 _PHONE = re.compile(r"(?<![\w+.,/-])(?:\+84[ .-]?|\(?0)\d(?:[ .)-]{0,2}\d){7,9}(?!\w|[.,]\d)")
@@ -265,12 +307,30 @@ def money_in(text: str) -> list[tuple[float | None, str]]:
     return [(a["number"], a["currency"] or "VND") for a in _amounts(text) if _is_money(a, text)]
 
 
-def named_currencies(text: str) -> list[str]:
-    """Other currencies named away from a number: "Đơn vị tính: USD", "Total (USD)", a lone "€"."""
+def _in_account_line(text: str, position: int) -> bool:
+    start = text.rfind("\n", 0, position) + 1
+    end = text.find("\n", position)
+    return bool(_ACCOUNT_LINE.search(text, start, len(text) if end < 0 else end))
+
+
+def named_currencies(text: str) -> tuple[list[str], list[str]]:
+    """Other currencies named away from a number ("Đơn vị tính: USD", "Total (USD)", "Currency: Euro", a
+    lone "€"): (those that speak for the amounts, those on the line of a bank account)."""
     text = nfc(text)
-    found = [_CURRENCIES[match[1]] for match in _NAMED.finditer(text)]
-    found += ["SGD"] if _NAMED_SGD.search(text) else []  # bare "SGD" is also a bank's "Sở Giao Dịch"
-    return list(dict.fromkeys(found))
+    found = [(match.start(), _CURRENCIES[match[1]]) for match in _NAMED.finditer(text)]
+    # Bare "SGD" is also a bank's "Sở Giao Dịch".
+    found += [(match.start(), "SGD") for match in _NAMED_SGD.finditer(text)]
+    found += [(match.start(match.lastgroup), match.lastgroup) for match in _WORDED.finditer(text)]
+    amounts, accounts = {}, {}
+    for position, currency in sorted(found):
+        (accounts if _in_account_line(text, position) else amounts)[currency] = None
+    return list(amounts), list(accounts)
+
+
+def states_dong(text: str) -> bool:
+    """Whether the text says away from a number that its amounts are in đồng."""
+    text = nfc(text)
+    return any(not _in_account_line(text, match.end() - 1) for match in _DONG.finditer(text))
 
 
 def parse_money(text: str) -> tuple[int | None, str | None]:

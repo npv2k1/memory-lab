@@ -29,6 +29,7 @@ from memory_lab.drive.quick import (
     numbers,
     parse_date,
     quick_data,
+    states_dong,
 )
 from memory_lab.drive.transcribe import TRANSCRIPT_TAG
 from memory_lab.providers.swift_ml import SwiftMLClient, SwiftMLError
@@ -346,10 +347,19 @@ class _Source:
         self._foreign = {abs(number): currency for number, currency in money if currency != "VND" and number is not None}
         found = {currency for _number, currency in money}
         # A currency named apart from the amounts ("Đơn vị tính: USD") speaks for those without their own.
-        named = named_currencies(self.text)
+        # That of a bank account only does when nothing states đồng, and then only raises doubt.
+        named, account = named_currencies(self.text)
+        stated = states_dong(self.text)
         others = [*(currency for _number, currency in money if currency != "VND"), *named]
-        self._only = others[0] if others and "VND" not in found else None
-        self._mixed = bool(named) and "VND" in found
+        dong = stated or "VND" in found
+        # What an amount without a currency of its own is: None = đồng, "" = nothing says.
+        self._unmarked: str | None = None
+        if dong and (named or (account and not stated)):
+            self._unmarked = ""
+        elif others and not dong:
+            self._unmarked = others[0]
+        elif account and not stated:
+            self._unmarked = ""
 
     @staticmethod
     def _read(text: str) -> tuple[str, set[float], set[str]]:
@@ -394,7 +404,7 @@ class _Source:
         elif number in self._foreign:
             currency = self._foreign[number]
         else:
-            currency = "" if self._mixed else self._only  # "": đồng or not, nothing says
+            currency = self._unmarked
         if currency is not None:
             empty = {"value": None, "raw": str(value), "currency": currency}
             return {**empty, "in_source": in_source, "page": page}

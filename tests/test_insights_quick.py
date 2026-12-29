@@ -164,3 +164,8 @@ def test_an_ambiguous_table_cell_is_not_a_known_number():
 ])
 def test_a_percentage_or_count_after_an_amount_is_not_part_of_it(text, values):
     assert [entry["value"] for entry in find_quick(text)["money"]] == values
+
+
+@pytest.mark.parametrize(("text", "value"), [("50k/kg", 50000), ("30k/ly", 30000), ("15k/cốc", 15000)])
+def test_a_short_amount_per_unit_of_goods(text, value):
+    assert [m["value"] for m in find_quick(f"Giá {text}")["money"]] == [value]

@@ -629,6 +629,50 @@ def test_a_dong_amount_beside_its_dollar_value_stays_dong(tmp_path):
     assert record["fields"]["total"]["value"] == 12000000 and record["needs_review"] == []
 
 
+def bare_invoice(tmp_path, text):
+    """A text invoice whose amounts carry no currency of their own."""
+    fields = {"total": 125000, "items": [{"name": "Hosting", "quantity": 1, "amount": 125000}]}
+    app = build(tmp_path, FakeLLM(doc_type="hoa_don", fields=fields))
+    doc = add(app, "hd.md", f"HÓA ĐƠN BÁN HÀNG\n\n{text}\n\nHosting 1 125000\n\nTổng cộng: 125000".encode())
+    work(app)
+    return read(app, doc)["insights"]
+
+
+FOREIGN_ACCOUNT = "Số TK (USD): 0071 0000 1234 tại ngân hàng Mẫu"
+
+
+@pytest.mark.parametrize("statement", [
+    "Đơn vị tiền tệ: VND", "Thành tiền (VNĐ)", "Số tiền bằng chữ: Một trăm hai mươi lăm nghìn đồng.",
+    "Một trăm hai mươi lăm nghìn đồng chẵn", "ĐVT: đồng",
+])
+def test_a_stated_dong_currency_beats_a_foreign_account_line(tmp_path, statement):
+    record = bare_invoice(tmp_path, f"{statement}\n\n{FOREIGN_ACCOUNT}")
+    assert record["currency"] == "VND" and record["fields"]["total"]["value"] == 125000
+    assert record["needs_review"] == []
+
+
+@pytest.mark.parametrize("text", [
+    FOREIGN_ACCOUNT,  # nothing states đồng: the amounts may be in the account's currency
+    "Đơn vị tiền tệ: VND\n\nTotal (USD)",
+    "Đơn vị tính: Đô la Mỹ", "Currency: Euro", "Amount in US Dollars", "ĐVT: usd", "currency: eur",
+    "Đơn vị tiền tệ: Nhân dân tệ", "Currency: Thai Baht", "Loại tiền: Yên Nhật",
+])
+def test_an_unsure_or_worded_currency_is_never_an_unflagged_dong_total(tmp_path, text):
+    record = bare_invoice(tmp_path, text)
+    assert record["fields"]["total"]["value"] is None and record["currency"] != "VND"
+    assert "foreign_currency" in record["needs_review"]
+    assert text != FOREIGN_ACCOUNT or record["currency"] is None  # not "USD": the line is about the account
+
+
+@pytest.mark.parametrize("text", [
+    "Đơn vị tính: cái", "Đơn vị tính: đôi", "Đơn vị tính: đồng", "Đơn vị bán: Công ty Đô Thành",
+    "Số TK (VND): 0071 0000 9999",
+])
+def test_a_unit_of_goods_is_not_a_currency(tmp_path, text):
+    record = bare_invoice(tmp_path, text)
+    assert record["currency"] == "VND" and record["needs_review"] == []
+
+
 @pytest.mark.parametrize(("source", "answer", "value", "raw", "review"), [
     ("Ký ngày 15/03/2026", "15/03/2026", "2026-03-15", None, []),
     ("Ký ngày 31/02/2026", "31/02/2026", None, "31/02/2026", ["unclear_date"]),
