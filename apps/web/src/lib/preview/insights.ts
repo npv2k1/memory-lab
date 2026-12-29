@@ -97,7 +97,8 @@ function record(data: Insights, host: InsightsHost): string {
     if (data.summary_unverified) {
       parts.push('<span class="ds-text-callout fp-danger">Tóm tắt có số liệu chưa xác minh</span>');
     }
-    parts.push(`<p class="ds-text-body fp-summary">${esc(data.summary)}</p>
+    parts.push(`<span class="ds-text-callout ds-fg-secondary">Tóm tắt do AI viết, hãy đối chiếu bản gốc.</span>
+      <p class="ds-text-body fp-summary">${esc(data.summary)}</p>
       ${data.summary_partial ? '<span class="ds-text-callout ds-fg-secondary">Tài liệu dài: tóm tắt chỉ gồm phần đầu.</span>' : ''}`);
   }
   const have = new Set(host.tags());
