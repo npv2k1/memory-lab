@@ -157,3 +157,16 @@ def test_a_failing_conversion_step_reports_a_damaged_image(monkeypatch, step):
         monkeypatch.setattr(images, "MAX_BYTES", 100)
     with pytest.raises(ValueError, match="Không đọc được ảnh"):
         prepare_image(content, "image/webp")
+
+
+def test_a_re_encoded_image_carries_no_notes_of_its_source():
+    source = encode(Image.new("RGB", (40, 30), "red"), "JPEG", comment=b"taken-at-home", icc_profile=b"colour-profile")
+    content, mime = images.scaled(source, "image/jpeg", 2048)
+    assert mime == "image/jpeg" and b"taken-at-home" not in content
+    assert "comment" not in decode(content).info
+
+
+def test_a_converted_image_keeps_its_colour_profile_only():
+    source = encode(Image.new("RGB", (40, 30), "red"), "WEBP", icc_profile=b"colour-profile")
+    content, mime = prepare_image(source, "image/webp")
+    assert mime == "image/png" and decode(content).info == {"icc_profile": b"colour-profile"}

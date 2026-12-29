@@ -5,11 +5,12 @@ import { formatNumber } from '../core/format';
 import { links, navigate, type Route } from '../core/router';
 import { restoreScroll } from '../core/scroll';
 import { getSpace, refreshSummary, setSpace, subscribe } from '../core/store';
-import { driveApi, type DriveFile, type DriveSettings, type Folder, type Kind, type Listing, type SearchState, type Sharing, type Space } from '../core/types';
+import { driveApi, type DriveFile, type DriveSettings, type Folder, type Kind, type Listing, type ListingRange, type SearchState, type Sharing, type Space } from '../core/types';
 import { icon } from '../ui/icons';
 import { openMenu } from '../ui/menu';
 import { mountPipelineBar } from '../ui/pipelineBar';
 import { createSegmented } from '../ui/segmented';
+import { rangeDialog, rangeLabel } from './driveRange';
 import { emptyState, errorState } from '../ui/states';
 import { createSwitch } from '../ui/switch';
 import { toast } from '../ui/toast';
@@ -39,6 +40,7 @@ let visible = false;
 let query = '';
 let kind: Kind | '' = '';
 let status: SearchState | '' = '';
+let range: ListingRange = {}; // by the dates and amounts read from each file; the server applies it
 let sort: Sort = { key: 'modified', desc: true };
 let view: View = localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list';
 let largest = false;
@@ -69,7 +71,8 @@ let uploader: ReturnType<typeof createUploader>;
 let sourceSwitch: ReturnType<typeof createSwitch>;
 
 const bank = () => getSpace() ?? 'default';
-const filtered = () => Boolean(query || kind || status);
+const ranged = () => Object.keys(range).length > 0;
+const filtered = () => Boolean(query || kind || status || ranged());
 
 function canWrite(): boolean {
   if (!data || data.settings.my_role === 'viewer') return false;
@@ -190,7 +193,7 @@ async function load({ silent = false } = {}) {
   let next: Data;
   try {
     const [listing, spaces, settings] = await Promise.all([
-      driveApi.listing({ ...place, q: query, recursive: Boolean(query) || largest }),
+      driveApi.listing({ ...place, ...range, q: query, recursive: Boolean(query) || ranged() || largest }),
       driveApi.spaces(),
       data?.settings ?? driveApi.settings(),
     ]);
@@ -258,6 +261,7 @@ function forget() {
   sharings.clear();
   processing = pollFailed = largest = false;
   query = kind = status = '';
+  range = {};
   selected = null;
   versionTarget = leavingRow = null;
   $input('drive-search').value = '';
@@ -355,7 +359,10 @@ function renderFilters() {
     'drive-filters',
     chip('', 'Tất cả') +
       KINDS.map((item) => chip(item.value, item.label)).join('') +
-      `<button type="button" class="ml-pill-btn ml-drive__state${state ? ' is-on' : ''}" data-state-filter data-fk="state-filter" aria-haspopup="menu">Tìm kiếm: ${state ? state.label : 'Tất cả'} ${icon('chevronDown', { size: 10 })}</button>`,
+      `<button type="button" class="ml-pill-btn ml-drive__state${state ? ' is-on' : ''}" data-state-filter data-fk="state-filter" aria-haspopup="menu">Tìm kiếm: ${state ? state.label : 'Tất cả'} ${icon('chevronDown', { size: 10 })}</button>` +
+      (data!.settings.swift_ml || ranged()
+        ? `<button type="button" class="ml-pill-btn ml-drive__state${ranged() ? ' is-on' : ''}" data-range-filter data-fk="range-filter" aria-haspopup="dialog">${esc(rangeLabel(range))}</button>`
+        : ''),
   );
 }
 
@@ -365,7 +372,7 @@ function shownFiles(): DriveFile[] {
 }
 
 function shownFolders(): Folder[] {
-  if (status || largest) return [];
+  if (status || largest || ranged()) return []; // a folder has no dates or amounts of its own
   const wanted = fold(query);
   const current = data!.listing.folder?.id;
   const folders = query
@@ -381,7 +388,7 @@ function filesHtml(files: DriveFile[]): string {
     : `<span class="ds-text-callout ds-fg-secondary">${hint()}</span>`;
   return `<section class="ml-drive__section" aria-labelledby="drive-files-label">
     <div class="ml-drive__section-head"><h2 class="ml-section-label" id="drive-files-label">${label}</h2>${note}</div>
-    ${view === 'grid' ? gridHtml(files) : tableHtml(files, largest ? { key: 'size', desc: true } : sort, Boolean(query) || largest)}
+    ${view === 'grid' ? gridHtml(files) : tableHtml(files, largest ? { key: 'size', desc: true } : sort, Boolean(query) || ranged() || largest)}
   </section>`;
 }
 
@@ -530,6 +537,7 @@ function clearFilters() {
   query = '';
   kind = '';
   status = '';
+  range = {};
   $input('drive-search').value = '';
   load();
 }
@@ -645,6 +653,12 @@ function bindEvents() {
     });
     openMenu(button, [choose('', 'Tất cả'), ...STATE_FILTERS.map((item) => choose(item.value, item.label))]);
   });
+  delegate(root, 'click', '[data-range-filter]', async () => {
+    const next = await rangeDialog(range);
+    if (!next) return;
+    range = next;
+    load({ silent: true });
+  });
   delegate(root, 'click', '[data-sort]', (button) => {
     const key = button.dataset.sort as SortKey;
     const first = SORTS.find((item) => item.key === key)!.desc;
@@ -662,6 +676,7 @@ function bindEvents() {
     query = '';
     kind = '';
     status = '';
+    range = {};
     $input('drive-search').value = '';
     // The largest files of the whole space: leave the folder first.
     if (!folderId) return void load();
@@ -766,6 +781,7 @@ export function show(route: Route) {
     query = '';
     kind = '';
     status = '';
+    range = {};
     selected = null;
     largest = false;
     $input('drive-search').value = '';

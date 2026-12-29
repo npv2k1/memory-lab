@@ -311,21 +311,42 @@ class EnterpriseStore:
                 rows = self._fetchall(conn, "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))
             return [self._decode_job(r) for r in rows]
 
-    def claim_next_queued_job(self, worker_id: str) -> dict[str, Any] | None:
-        now = utc_now_iso()
+    def claim_job(self, job_id: str, worker_id: str) -> dict[str, Any] | None:
+        """The job, now "running" for this worker; None when it is not queued (any more)."""
         with self._conn() as conn:
-            row = self._fetchone(conn, "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
-            if not row:
-                return None
-            updated = self._execute(
+            return self._claim(conn, job_id, worker_id)
+
+    def _claim(self, conn: Any, job_id: str, worker_id: str) -> dict[str, Any] | None:
+        updated = self._execute(
+            conn,
+            "UPDATE jobs SET status = 'running', progress = 10, worker_id = ?, updated_at = ? "
+            "WHERE id = ? AND status = 'queued'",
+            (worker_id, utc_now_iso(), job_id),
+        )
+        if updated == 0:
+            return None
+        return self._decode_job(self._fetchone(conn, "SELECT * FROM jobs WHERE id = ?", (job_id,)))
+
+    def claim_next_queued_job(self, worker_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            # Photo and video jobs only add to stored files, and nobody waits for an analysis that was
+            # queued by itself: what is waited for goes first, then those analyses, then photos and videos.
+            row = self._fetchone(
                 conn,
-                "UPDATE jobs SET status = 'running', progress = 10, worker_id = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'queued'",
-                (worker_id, now, row["id"]),
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY CASE WHEN job_type IN ('photo', 'video') THEN 2 "
+                "WHEN job_type = 'analyze' AND payload_json LIKE ? THEN 1 ELSE 0 END, created_at ASC LIMIT 1",
+                ('%"auto": true%',),
             )
-            if updated == 0:
-                return None
-            return self._decode_job(self._fetchone(conn, "SELECT * FROM jobs WHERE id = ?", (row["id"],)))
+            return self._claim(conn, row["id"], worker_id) if row else None
+
+    def update_queued_payload(self, job_id: str, payload: dict[str, Any]) -> bool:
+        """False when the job is no longer queued."""
+        with self._conn() as conn:
+            return self._execute(
+                conn,
+                "UPDATE jobs SET payload_json = ? WHERE id = ? AND status = 'queued'",
+                (json.dumps(payload, ensure_ascii=False), job_id),
+            ) > 0
 
     def update_job(
         self,

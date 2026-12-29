@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from functools import cached_property, partial
 from typing import Any, BinaryIO
@@ -19,7 +20,7 @@ from memory_lab.core.models import (
 )
 from memory_lab.documents.enrichment.extractor import fold_ascii
 from memory_lab.documents.pipeline.service import DocumentPipeline
-from memory_lab.drive import access, activity
+from memory_lab.drive import access, activity, derived, insights, translate
 from memory_lab.drive.access import Forbidden, Level, chain, person, subtree
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.knowledge.service import KnowledgeService
@@ -269,6 +270,9 @@ class DriveService:
             ),
             "my_access": view.level(doc),
             "shared": doc.access is not None,
+            "has_translation": any(
+                d.status == "active" for d in view.documents.get(translate.output_id(doc.id), [])
+            ),
         }
 
     def _search_state(self, view: View, doc: Document, folder_id: str | None) -> dict[str, Any]:
@@ -303,12 +307,7 @@ class DriveService:
     def update_file(self, identity: str, changes: dict[str, Any]) -> Document:
         """Rename, move or retag a file: every version, trashed ones included."""
         access.current(self.store).require_file(identity, edit=True)
-        # A move holds the space too, so the destination cannot be deleted or closed to the caller
-        # between the check and the write.
-        keys = [identity]
-        if "folder_id" in changes:
-            keys.append(f"drive_{self.resolve_file(identity).bank_id}")
-        with self.store.lock_all(keys):
+        with self._changing(identity, move="folder_id" in changes):
             current = self.resolve_file(identity)
             update: dict[str, Any] = {}
             if changes.get("filename") is not None:
@@ -321,6 +320,8 @@ class DriveService:
                     raise ValueError("Thư mục thuộc không gian khác")
                 source = self.view().folder_of(current)
                 if folder_id != source:
+                    if translate.is_translation(self.store, identity):
+                        raise Conflict("Bản dịch luôn nằm cùng thư mục với tệp gốc: hãy chuyển tệp gốc")
                     self._require_leaving(current.bank_id, source)
                     access.current(self.store).require_place(current.bank_id, folder_id)
                     update["folder_id"] = folder_id
@@ -333,8 +334,27 @@ class DriveService:
                     self.pipeline.sync_metadata(changed)  # indexes first: after an error, send it again
                 if changed != doc:
                     self.store.save_document(changed, keep_order=True)
+            if "folder_id" in update:
+                derived.move_derived(self.store, identity, source, update["folder_id"], self.view().folder_of)
         self._record_changes(identity, current, update)
         return self.resolve_file(identity)
+
+    @contextmanager
+    def _changing(self, identity: str, *, move: bool):
+        """The locks to change a file. A move holds the space too, so the destination cannot be deleted
+        or closed to the caller between the check and the write, and everything made from the file, all
+        taken at once (see ``derived``)."""
+        if not move:
+            with self.store.lock(identity):
+                yield
+            return
+        space = f"drive_{self.resolve_file(identity).bank_id}"
+        while True:
+            made = derived.made_from(self.store, identity)
+            with self.store.lock_all([identity, space, *made]):
+                if made == derived.made_from(self.store, identity):  # else a version arrived meanwhile
+                    yield
+                    return
 
     def _require_leaving(self, bank_id: str, folder_id: str | None) -> None:
         """Moving something out changes that place too. A hidden one is refused without saying what it is."""
@@ -373,7 +393,7 @@ class DriveService:
         """A trashed file uploaded again leaves the trash, into the folder it was uploaded to."""
         was_gone = not self.versions(doc.id)
         self.pipeline.restore_document(doc.id, doc.version)
-        if was_gone:
+        if was_gone and not translate.is_translation(self.store, doc.id):  # that stays with its source
             try:
                 self.update_file(doc.id, {"folder_id": folder_id})
             except Forbidden:  # it may not leave the folder it was trashed from, so it is restored there
@@ -594,8 +614,10 @@ class DriveService:
         recursive: bool = False,
         q: str = "",
         kind: Kind | None = None,
+        ranges: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """One folder, or the root of a space. ``q`` and ``kind`` narrow the files."""
+        """One folder, or the root of a space. ``q``, ``kind`` and ``ranges`` (date and amount ranges of
+        the quick data, see ``insights.matches``) narrow the files."""
         view = self.view()
         folder = view.folder(folder_id) if folder_id else None
         if folder:
@@ -606,6 +628,7 @@ class DriveService:
         # None = no limit on the place.
         places = {folder_id} if not recursive else subtree(view.folders, folder_id) if folder_id else None
         wanted = _fold(q.strip())
+        ranged = ranges is not None and any(value is not None for value in ranges.values())
         files = []
         for docs in view.files.values():
             current = docs[-1]
@@ -616,6 +639,8 @@ class DriveService:
             if wanted not in _fold(current.filename):
                 continue
             if kind and file_kind(current.filename, current.mime_type) != kind:
+                continue
+            if ranged and not insights.matches(self.store, current.id, current.version, **ranges):
                 continue
             files.append(self._file(view, current))
         children = [
@@ -701,7 +726,8 @@ class DriveService:
         for row in self.knowledge.documents_with_status("trashed"):
             docs = view.documents.get(row["id"])
             if docs and (level := view.level(docs[-1])):
-                rows.append({**row, "my_access": level})
+                has_translation = translate.output_id(row["id"]) in view.documents
+                rows.append({**row, "my_access": level, "has_translation": has_translation})
         for row in rows:
             _latest, completed = view.runs.get((row["id"], row["version"]), (None, None))
             row["chunk_count"] = completed.get("chunk_count", 0) if completed else 0

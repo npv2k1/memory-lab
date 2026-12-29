@@ -154,7 +154,14 @@ def request_for(method, path):
         ("PATCH", "/drive/files/{identity}"): {"json": {"tags": ["x"]}},
         ("PATCH", "/drive/folders/{folder_id}"): {"json": {"name": "renamed"}},
         ("PATCH", "/drive/spaces/{bank_id}"): {"json": {"index_enabled": False}},
+        ("PUT", "/drive/spaces/{bank_id}/faces"): {"json": {"enabled": False}},
         ("POST", "/runs/{run_id}/invalidate"): {"json": {"stages": ["index"]}},
+        ("POST", "/drive/files/{identity}/expense"): {"json": {
+            "version": "v", "amount": 1, "date": "2026-03-15", "account_id": "1", "category_id": "2",
+        }},
+        ("POST", "/drive/files/{identity}/expense/resolve"): {"json": {
+            "version": "v", "attempt": 1, "action": "resend",
+        }},
     }
     return bodies.get((method, path), {})
 
@@ -173,7 +180,10 @@ def fill(path, ids):
 
 
 def call(app, who, method, path, ids):
-    response = app.request(method, fill(path, ids), headers=who, **request_for(method, path))
+    arguments = request_for(method, path)
+    if path == "/drive/spaces/{bank_id}/faces/remove":  # names its file in the body, so that no log keeps it
+        arguments = {"json": {"group_id": "g", "file_id": ids["identity"]}}
+    response = app.request(method, fill(path, ids), headers=who, **arguments)
     return response.status_code, response.text
 
 
@@ -184,7 +194,7 @@ def test_every_item_route_answers_hidden_like_unknown(app, world):
     ok(app.put(f"/drive/files/{upload_id(app, bank)}/access", json={"access": NOBODY}, headers=app.owner))
     hidden = {
         "identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank,
+        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank, "operation": "cutout", "number": "0",
     }
     unknown = {**hidden, "identity": "0" * 64, "version": "1" * 64, "folder_id": "2" * 32, "run_id": "3" * 64,
                "bank_id": "neverused"}
@@ -195,7 +205,7 @@ def test_every_item_route_answers_hidden_like_unknown(app, world):
         assert any(expected in path for path in paths), expected
     for viewer_of in (app.other, app.viewer):
         for method, path in routes:
-            if viewer_of is app.viewer and method != "GET":
+            if viewer_of is app.viewer and (method != "GET" or path.endswith("/expense/draft")):
                 continue  # a viewer gets 403 from the role alone, the same for every id
             got = call(app, viewer_of, method, path, hidden)
             assert got[0] == 404, (method, path, got)
@@ -387,13 +397,18 @@ def test_something_shared_inside_a_hidden_folder_shows_without_the_folder(app, w
 def test_read_only_reads_everything_and_changes_nothing(app, world):
     share(app, app.owner, "folders", world.folder["id"], READ_ONLY)
     ids = {"identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default"}
+           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default", "operation": "cutout",
+           "number": "0"}
     share(app, ADMIN, "spaces", "default", READ_ONLY)
     changed = 0
     for method, path in item_routes(app):
         status, body = call(app, app.other, method, path, ids)
         if method == "GET":
             expected = (404,) if path.endswith("/diff") else (200,)  # the versions "a" and "b" do not exist
+            if path.endswith("/expense/draft"):  # reads the expense book, which takes edit access
+                expected = (403,)
+            if path.endswith(("/derived/{operation}", "/speech/{number}")):
+                expected = (409,)  # past the access check: swift-ml is off here
             assert status in expected, (method, path, body)
         else:
             assert status == 403 and "quyền" in body, (method, path, status, body)

@@ -277,7 +277,7 @@ function editMetadata(file: DriveFileDetail): void {
 async function trash(file: DriveFileDetail): Promise<void> {
   const confirmed = await confirmDialog({
     title: 'Chuyển vào thùng rác?',
-    message: `Chuyển “${file.filename}” vào thùng rác? Tệp bị ẩn khỏi Tệp, chỉ mục và tìm kiếm cho đến khi khôi phục.`,
+    message: `Chuyển “${file.filename}” vào thùng rác? Tệp bị ẩn khỏi Tệp, chỉ mục và tìm kiếm cho đến khi khôi phục.${file.has_translation ? ' Bản dịch tiếng Việt của tệp cũng vào thùng rác.' : ''}`,
     confirmLabel: 'Chuyển vào thùng rác',
     destructive: true,
   });

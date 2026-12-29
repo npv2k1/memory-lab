@@ -73,6 +73,7 @@ def build_worker_runtime(settings: Settings | None = None) -> tuple[JobQueue, Te
     registry = TenantContextRegistry(settings, default_services, get_tenant=ent_store.get_tenant)
     queue = JobQueue(ent_store, redis_url=settings.redis_url)
     WebSourceService(queue)  # registers the refresh schedule
+    queue.watch(registry)
     maintenance.register(queue)
     return queue, registry
 

@@ -6,7 +6,12 @@ import { driveApi, type DriveFileDetail, type DriveSettings, type FileVersion } 
 import * as actions from '../preview/actions';
 import { download } from '../preview/fallback';
 import { mountViewer } from '../preview';
+import { createExpense } from '../preview/expense';
+import { createInsights } from '../preview/insights';
+import { createTranslation } from '../preview/translation';
 import { createPanel, type Tab } from '../preview/panel';
+import { createPhoto } from '../preview/photo';
+import { createSpeech } from '../preview/speech';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
 import { fileTile } from '../ui/fileTile';
@@ -28,6 +33,10 @@ type Session = {
   detail: DocDetail | Error | null;
   viewer: Viewer | null;
   panel: ReturnType<typeof createPanel> | null;
+  insights: ReturnType<typeof createInsights> | null;
+  actions: { el: HTMLElement; reload: () => unknown; destroy: () => void }[]; // expense draft, translation
+  extras: HTMLElement; // the analysis and those, as the panel places them
+  photo: ReturnType<typeof createPhoto> | null;
   settings: Promise<DriveSettings>;
   meta: string[]; // the viewer's words under the file name
   siblings: { prev?: string; next?: string };
@@ -49,6 +58,9 @@ function dispose() {
   if (session.panel) lastTab = session.panel.tab;
   session.viewer?.destroy?.();
   session.panel?.destroy();
+  session.insights?.destroy();
+  for (const part of session.actions) part.destroy();
+  session.photo?.destroy();
   session = null;
 }
 
@@ -72,7 +84,8 @@ function reset() {
 async function load(id: string, wanted: string, doan: number | null, keepFocus = false) {
   dispose();
   const s: Session = (session = {
-    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null,
+    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null, photo: null,
+    actions: [], extras: document.createElement('div'),
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
   s.settings.catch(() => {}); // reported where it is used
@@ -97,6 +110,48 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     drawHeader(s);
     $('file-preview-body').replaceChildren();
     s.panel = createPanel($('file-preview-aside'), panelActions(s), doan === null ? lastTab : 'chunks');
+    let myRole = 'viewer'; // until the settings arrive
+    let tagging: Promise<void> = Promise.resolve(); // one after the other, so that no tag is written over
+    s.insights = createInsights({
+      fileId: id,
+      version: () => s.version,
+      isCurrent: () => s.version === s.file!.version,
+      canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
+      tags: () => s.file!.tags,
+      addTag(tag) {
+        const added = tagging.catch(() => {}).then(async () => {
+          const tags = [...new Set([...s.file!.tags, tag])];
+          await driveApi.updateFile(id, { tags });
+          s.file!.tags = tags;
+          await refresh(s);
+        });
+        tagging = added;
+        return added;
+      },
+      analyzed: () => s.actions.forEach((part) => part.reload()),
+    });
+    const isCurrent = () => s.version === s.file!.version;
+    const canEdit = () => s.file!.my_access === 'edit' && myRole !== 'viewer';
+    s.actions = [createExpense({ fileId: id, isCurrent }), createTranslation({ fileId: id, isCurrent, canEdit })];
+    if (file.kind === 'document') s.actions.push(createSpeech({ fileId: id, version: () => s.version }));
+    s.extras.className = 'fp-extras';
+    s.extras.append(s.insights.el, ...s.actions.map((part) => part.el));
+    if (file.kind === 'image') {
+      s.photo = createPhoto({
+        fileId: id,
+        filename: file.filename,
+        version: () => s.version,
+        canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
+      });
+    }
+    // The panel's sections load here, once, when the role is known (or could not be read).
+    s.settings
+      .then((settings) => (myRole = settings.my_role), () => {})
+      .then(() => {
+        if (!alive(s)) return;
+        s.insights?.reload();
+        s.actions.forEach((part) => part.reload());
+      });
     s.viewer = mountViewer(
       {
         file,
@@ -110,6 +165,7 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
           s.meta = parts;
           drawSubtitle(s);
         },
+        changed: () => void refresh(s),
       },
       preview,
       s.settings,
@@ -233,6 +289,8 @@ function drawPanel(s: Session) {
     comparable: s.comparable,
     detail: s.file!.search.state === 'storage_only' ? { chunks: [], top_entities: [] } : s.detail,
     selected: s.doan,
+    insights: s.extras,
+    photo: s.photo?.el ?? null,
     images: s.images,
   });
 }
@@ -297,6 +355,9 @@ async function refresh(s: Session) {
     s.file = file;
     drawHeader(s);
     drawPanel(s);
+    s.insights?.reload(); // processing queues an analysis, and tags decide what is still suggested
+    s.actions.forEach((part) => part.reload());
+    s.photo?.reload();
     watchProcessing(s);
     await loadDetail(s);
   } catch (err) {

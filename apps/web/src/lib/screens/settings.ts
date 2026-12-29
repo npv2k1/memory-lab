@@ -9,6 +9,7 @@ import { driveApi, type DriveSettings, type Space } from '../core/types';
 import { DEFAULT_SIZES } from '../reprocess';
 import { checkHealth } from '../shell';
 import { createSegmented } from '../ui/segmented';
+import { openFaceSheet } from '../ui/faceSheet';
 import { errorState, skeleton } from '../ui/states';
 import { createSwitch } from '../ui/switch';
 import { toast } from '../ui/toast';
@@ -27,6 +28,7 @@ const SOURCES: Record<string, { label: string; tone: string }> = {
 
 let seq = 0; // bumped on every reload and on leaving: late answers are dropped
 let canEdit = true;
+let showFaces = false;
 let busy = false;
 let unit: ReturnType<typeof createSegmented<string>>;
 let theme: ReturnType<typeof createSegmented<Theme>>;
@@ -286,6 +288,8 @@ async function loadDriveSettings(): Promise<boolean> {
     const settings = await driveApi.settings();
     if (mine !== seq) return true;
     canEdit = settings.my_role !== 'viewer';
+    // An administrator keeps the way to delete face data when the Mac is no longer configured.
+    showFaces = settings.swift_ml || settings.my_role === 'admin';
     connectionStatus('is-ok', 'Đã kết nối');
     renderDriveLimits(settings);
     applyRole();
@@ -301,6 +305,16 @@ async function loadDriveSettings(): Promise<boolean> {
 }
 
 /* ---------- Spaces ---------- */
+
+function faceButton(space: Space): HTMLElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'ds-btn ds-btn--ghost ds-btn--sm';
+  button.textContent = 'Khuôn mặt…';
+  button.setAttribute('aria-label', `Nhóm khuôn mặt của không gian ${space.name}`);
+  button.addEventListener('click', () => openFaceSheet(space));
+  return button;
+}
 
 function spaceRow(space: Space): HTMLElement {
   const row = document.createElement('div');
@@ -332,6 +346,7 @@ function spaceRow(space: Space): HTMLElement {
     },
   });
   toggle.el.disabled = !canEdit || space.my_access !== 'edit';
+  if (showFaces) row.append(faceButton(space));
   row.append(toggle.el);
   return row;
 }

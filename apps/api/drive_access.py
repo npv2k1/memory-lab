@@ -19,8 +19,11 @@ from memory_lab.core.models import (
 from memory_lab.documents.web.sources import WebSource, WebSourceStore
 from memory_lab.drive import access, activity
 from memory_lab.drive.access import person
+from memory_lab.drive.derived import share_derived
+from memory_lab.drive.models import Conflict
 from memory_lab.drive.service import View
-from memory_lab.drive.transcribe import share_transcripts, transcript_id
+from memory_lab.drive.transcribe import transcript_id
+from memory_lab.drive.translate import is_translation
 from memory_lab.enterprise.auth import AuthContext
 from memory_lab.enterprise.store import EnterpriseStore
 from memory_lab.enterprise.tenant_registry import TenantServices
@@ -84,6 +87,8 @@ def shown_job(svc: TenantServices, job: dict[str, Any]) -> dict[str, Any] | None
     caller = access.current(svc.store)
     if caller.full:
         return job
+    if job.get("job_type") == "faces":  # who is grouped and when is for administrators
+        return None
     payload = job.get("payload") or {}
     if document_id := payload.get("document_id"):
         if not caller.can_view(document_id):
@@ -305,12 +310,14 @@ def _share_file(svc: TenantServices, ctx: AuthContext, identity: str, policy: Ac
     with svc.store.lock(identity):
         caller.require_file(identity, edit=True)
         svc.drive.resolve_file(identity)  # not in the trash
+        if is_translation(svc.store, identity):
+            raise Conflict("Bản dịch luôn dùng quyền của tệp gốc: hãy chia sẻ tệp gốc")
         versions = svc.store.versions(identity)
         changed = [doc.model_copy(update={"access": policy}) for doc in versions]
         _refuse_lock_out(ctx, caller.file_level(changed), access.owner_of(versions))
         for doc in changed:
             svc.store.save_document(doc, keep_order=True)
-        share_transcripts(svc.store, identity, policy)  # a transcript says what the recording says
+        share_derived(svc.store, identity, policy)  # a transcript or translation says what its source says
     activity.record("shared", identity, detail=_described(policy))
 
 

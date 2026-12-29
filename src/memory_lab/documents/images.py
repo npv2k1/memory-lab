@@ -46,6 +46,19 @@ def prepare_image(content: bytes, mime_type: str) -> tuple[bytes, str]:
         raise ValueError(_DAMAGED) from exc
 
 
+def scaled(content: bytes, mime_type: str, edge: int) -> tuple[bytes, str]:
+    """``prepare_image``, then upright and at most ``edge`` pixels on the long side, as JPEG.
+
+    HEIC cannot be decoded here and is returned as it is.
+    """
+    content, mime = prepare_image(content, mime_type)
+    if mime == "image/heic":
+        return content, mime
+    image = _flatten(_upright(_decode(content)))
+    image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    return _encode(image, "JPEG", quality=92), "image/jpeg"
+
+
 @contextmanager
 def open_tiff(path: Path) -> Iterator[tuple[Image.Image, list[int], int]]:
     """A TIFF, the directories that are its pages, and how many directories it has in all.
@@ -135,6 +148,8 @@ def _flatten(image: Image.Image) -> Image.Image:
 
 
 def _encode(image: Image.Image, fmt: str, **options) -> bytes:
+    # Pillow writes notes of the source (the JPEG comment) back; only the colour profile is meant to stay.
+    image.info = {key: value for key, value in image.info.items() if key == "icc_profile"}
     buffer = io.BytesIO()
     image.save(buffer, fmt, **options)
     return buffer.getvalue()

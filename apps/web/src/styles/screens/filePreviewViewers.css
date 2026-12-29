@@ -136,6 +136,14 @@
   border-radius: var(--radius-medium); background-color: var(--systemQuinary); display: flex;
 }
 .fp-transcribe:empty { display: none !important; }
+.fp-transcribe__choice { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
+.fp-transcribe__choice select { max-width: 100%; }
+.fp-video { width: min(640px, calc(100% - 32px)); display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-block-start: 12px; }
+.fp-video[hidden] { display: none; }
+.fp-video p { margin: 0; }
+.fp-video p:empty { position: absolute; } /* takes no gap, and stays a live region */
+.fp-video [aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.fp-video__times { display: flex; flex-wrap: wrap; gap: 8px; }
 .fp-transcribe__text { flex: 1; min-width: 0; line-height: 1.4; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
 .fp-transcribe progress { width: 100%; accent-color: var(--keyColor); }
 

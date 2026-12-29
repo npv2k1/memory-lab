@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
+from memory_lab.drive import stale
 from memory_lab.core.models import AccessPolicy
 from memory_lab.drive import diff as diff_module
 from memory_lab.drive import preview as preview_module
@@ -804,5 +805,5 @@ def test_a_job_whose_worker_died_is_replaced(tmp_path, provider, monkeypatch):
     job = start(app, audio)
     app.app.state.job_queue.store.update_job(job["id"], status="running", progress=25)
     assert start(app, audio)["id"] == job["id"]
-    monkeypatch.setattr(transcribe_module, "STALE_AFTER", timedelta(seconds=-60))
+    monkeypatch.setattr(stale, "limit", lambda: timedelta(seconds=-60))
     assert start(app, audio)["id"] != job["id"]

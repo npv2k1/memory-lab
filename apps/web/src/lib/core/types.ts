@@ -45,6 +45,7 @@ export type DriveFile = {
   auto_index: boolean;
   my_access: Access;
   shared: boolean;
+  has_translation?: boolean; // a Vietnamese translation that goes to the trash with it
 };
 export type FileVersion = { version: string; number: number; size_bytes: number; created_at: string; created_by: Person; current: boolean };
 export type DriveFileDetail = DriveFile & { versions: FileVersion[] };
@@ -81,7 +82,8 @@ export type Listing = {
   files: DriveFile[];
   usage: { bytes: number; limit_bytes: number | null; trash_bytes: number; backend: 'local' | 's3' };
 };
-export type ListingQuery = { bank_id?: string; folder_id?: string; recursive?: boolean; q?: string; kind?: Kind };
+export type ListingRange = { date_from?: string; date_to?: string; amount_min?: number; amount_max?: number; language?: string };
+export type ListingQuery = { bank_id?: string; folder_id?: string; recursive?: boolean; q?: string; kind?: Kind } & ListingRange;
 
 export type Summary = {
   files: number;
@@ -107,6 +109,19 @@ export type DriveSettings = {
   auth_enabled: boolean;
   me: Person;
   my_role: Role;
+};
+
+export type SpeechOptions = {
+  options: { locale: string; service: 'transcribe' | 'swift_ml' }[];
+  default: string | null;
+  note: string | null;
+};
+export type VideoState = {
+  available: boolean;
+  applicable: boolean;
+  indexed: boolean; // what the key frame shows is in search
+  video: { duration_ms: number; key_frame_ms: number; highlights: { start_ms: number; duration_ms: number }[]; note: string | null } | null;
+  job: Job | null;
 };
 
 export type TargetType = 'files' | 'folders' | 'spaces';
@@ -147,6 +162,32 @@ export type Diff = { from: string; to: string; rows: DiffRow[]; truncated: boole
 export type Citation = { query: string; chunk_id: string; chunk_index: number; heading: string | null; at: string };
 export type ExtractResult = { folder: Folder; files: number; skipped: { name: string; reason: string }[] };
 export type Job = { id: string; status: string; [key: string]: unknown };
+
+export type FieldValue = {
+  value: string | number | null; // null: nothing safe to show
+  in_source: boolean;
+  page: number | null;
+  raw?: string | null; // what was read when it has no value
+  currency?: string; // an amount that is not đồng
+  verified?: boolean; // item numbers: found in the line of the item
+};
+export type QuickEntry = { text: string; value: string | number | null; page: number | null };
+export type Insights = {
+  schema: number;
+  version: string;
+  quick: Record<'dates' | 'money' | 'phones' | 'emails' | 'addresses', QuickEntry[]> | null;
+  doc_type: string | null;
+  fields: Record<string, FieldValue>;
+  items: Record<string, FieldValue>[];
+  needs_review: string[];
+  summary: string | null;
+  summary_partial: boolean;
+  summary_unverified: boolean;
+  suggested_tags: string[];
+  analyzed_at: string | null;
+  language?: string | null; // detected by the analysis
+};
+export type InsightState = { available: boolean; insights: Insights | null; job: Job | null; outdated: boolean };
 
 // ---------- Documents and runs (the API that was there before Drive) ----------
 export type RunManifest = {
@@ -225,7 +266,17 @@ export const driveApi = {
   activity: (fileId: string) => apiFetch<Activity[]>(`/drive/files/${id(fileId)}/activity`),
   citations: (fileId: string) => apiFetch<Citation[]>(`/drive/files/${id(fileId)}/citations`),
   extract: (fileId: string) => apiFetch<ExtractResult>(`/drive/files/${id(fileId)}/extract`, { method: 'POST' }),
-  transcribe: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe`, { method: 'POST' }),
+  transcribeOptions: (fileId: string, signal?: AbortSignal) =>
+    apiFetch<SpeechOptions>(`/drive/files/${id(fileId)}/transcribe`, { signal }),
+  // `locale` "" is the TRANSCRIBE_* service; it is left out only when there is nothing to choose.
+  transcribe: (fileId: string, locale?: string) =>
+    apiFetch<Job>(`/drive/files/${id(fileId)}/transcribe${locale === undefined ? '' : `?locale=${encodeURIComponent(locale)}`}`, { method: 'POST' }),
+  videoInfo: (fileId: string, version: string, signal?: AbortSignal) =>
+    apiFetch<VideoState>(`/drive/files/${id(fileId)}/video${query({ version })}`, { signal }),
+  analyzeVideo: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/video`, { method: 'POST' }),
+  insights: (fileId: string, version?: string, signal?: AbortSignal) =>
+    apiFetch<InsightState>(`/drive/files/${id(fileId)}/insights${query({ version })}`, { signal }),
+  analyze: (fileId: string) => apiFetch<Job>(`/drive/files/${id(fileId)}/insights`, { method: 'POST' }),
 
   members: () => apiFetch<Person[]>('/drive/members'),
   sharing: (type: TargetType, targetId: string) => apiFetch<Sharing>(`/drive/${type}/${id(targetId)}/access`),

@@ -73,7 +73,18 @@ class Settings(BaseSettings):
     swift_ml_base_url: str = ""
     swift_ml_timeout_s: float = 60.0
     swift_ml_languages: str = "vi-VT,en-US"  # recognition languages for document reading
-    swift_ml_max_parallel: int = Field(default=4, ge=1, le=16)  # requests at once per process
+    swift_ml_max_parallel: int = Field(default=4, ge=1, le=16)  # requests at once per process; 2 or more
+    swift_ml_insights: bool = True  # analyse files after indexing, when swift-ml is configured
+    swift_ml_media_timeout_s: float = 600.0  # transcription, video analysis and face grouping
+    swift_ml_speech_locale: str = ""  # transcribe in this language through swift-ml unless another is picked
+    swift_ml_video: bool = True  # read the key frame of uploaded videos
+    speech_cache_max_bytes: int = 200 * 1024 * 1024  # generated speech, least recently used first out
+    # ezBookkeeping, where an invoice draft is written once the user confirms it; off without URL and token.
+    ezbookkeeping_base_url: str = ""
+    ezbookkeeping_token: str = ""  # an API token; never logged or returned
+    ezbookkeeping_account_id: str = ""  # preselected in the draft
+    ezbookkeeping_category_id: str = ""  # preselected in the draft, an expense sub-category
+    photo_cache_max_bytes: int = Field(default=512 * 1024**2, ge=0)  # derived views of images, per tenant
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"

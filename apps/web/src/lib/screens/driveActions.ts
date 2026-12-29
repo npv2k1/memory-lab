@@ -101,7 +101,8 @@ async function trashFile(file: DriveFile, ctx: ActionContext) {
     return fail('Không chuyển được vào thùng rác', err);
   }
   ctx.changed();
-  toast(`Đã chuyển “${file.filename}” vào thùng rác`, 'ok', {
+  const along = file.has_translation ? ' cùng bản dịch' : '';
+  toast(`Đã chuyển “${file.filename}”${along} vào thùng rác`, 'ok', {
     action: { label: 'Hoàn tác', onClick: () => change('Không khôi phục được', () => apiFetch(`${path}/restore`, { method: 'POST' }), ctx) },
   });
 }

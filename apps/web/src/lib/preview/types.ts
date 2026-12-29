@@ -34,6 +34,7 @@ export type Host = {
   tools: HTMLElement; // centre of the top bar
   actions: HTMLElement; // viewer buttons at the right of the top bar
   meta: (parts: string[]) => void; // extra words under the file name
+  changed?: () => void; // the file on the server is no longer what was read
 };
 
 export type VersionRef = { version: string; number: number };

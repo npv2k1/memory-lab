@@ -12,7 +12,8 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from apps.api import drive, drive_access, drive_content
+from apps.api import drive, drive_access, drive_content, drive_expense, drive_photos
+from apps.api import drive_faces
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
@@ -34,7 +35,7 @@ from memory_lab.documents.ingestion.service import IngestionService
 from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.pipeline.service import DocumentPipeline
 from memory_lab.documents.web.sources import WebSourceCreate, WebSourceStore, WebSourceUpdate
-from memory_lab.drive import access, activity
+from memory_lab.drive import access, activity, faces
 from memory_lab.enterprise.auth import AuthContext, AuthService, Role
 from memory_lab.enterprise.embedding_settings import (
     EmbeddingSettingsService,
@@ -188,6 +189,7 @@ def create_app(
     rate_limiter = RateLimiter(redis_url=settings.redis_url, default_rpm=settings.rate_limit_rpm)
     job_queue = JobQueue(ent_store, redis_url=settings.redis_url)
     web_sources = WebSourceService(job_queue)
+    job_queue.watch(registry)
     maintenance.register(job_queue)
     feature_settings = FeatureSettingsService(settings)
     metrics = MetricsRegistry()
@@ -651,6 +653,9 @@ def create_app(
         )
         if doc.status == "trashed":  # the same file again takes it out of the trash
             doc = svc.drive.revive(doc, folder_id)
+        elif document_id:  # a new version of a trashed file takes it out too, its translation included
+            svc.pipeline.follow_source(doc.id)
+        job_queue.video_by_itself(app.state.registry, svc, doc)
         return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---
@@ -1015,6 +1020,7 @@ def create_app(
         _ctx, svc = resolve(request, "admin")
         if not svc.memory.delete_bank(bank_id):
             raise HTTPException(404, "Memory bank not found")
+        faces.turn_off(svc.store, bank_id)
         return {"bank_id": bank_id, "deleted": True}
 
     # --- Phase 2: MCP Adapter (JSON-RPC 2.0 over HTTP, tenant-scoped) ---
@@ -1204,6 +1210,9 @@ def create_app(
     drive.register(app, resolve, settings=settings, feature_settings=feature_settings)
     drive_content.register(app, resolve, settings=settings, job_queue=job_queue)
     drive_access.register(app, resolve, ent_store=ent_store)
+    drive_expense.register(app, resolve, settings=settings)
+    drive_photos.register(app, resolve, settings=settings, job_queue=job_queue)
+    drive_faces.register(app, resolve, job_queue=job_queue)
 
     return app
 
