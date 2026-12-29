@@ -10,7 +10,7 @@ from collections.abc import Callable
 
 from memory_lab.core.models import AccessPolicy, Document
 from memory_lab.drive import access
-from memory_lab.drive.transcribe import share_transcripts, transcripts_of
+from memory_lab.drive.transcribe import locked_transcripts, share_transcripts, transcripts_of
 from memory_lab.drive.translate import move_translation, output_id, share_translation
 from memory_lab.storage.filesystem.store import FileStore
 
@@ -24,8 +24,12 @@ def share_derived(store: FileStore, identity: str, policy: AccessPolicy | None) 
 
 
 def made_from(store: FileStore, identity: str) -> list[str]:
-    """Every file made of this one, or that would be: what a move of it has to lock."""
-    transcripts = transcripts_of(store, identity)
+    """Every file made of this one, or being made: what a move of it has to lock.
+
+    A version that was never transcribed is left out, as each lock is an open file. A job writing a new
+    transcript holds the lock of the recording, so the caller sees it when it checks again under the locks.
+    """
+    transcripts = locked_transcripts(store, identity)
     return [output_id(identity), *transcripts, *(output_id(transcript) for transcript in transcripts)]
 
 

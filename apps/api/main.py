@@ -655,6 +655,7 @@ def create_app(
             doc = svc.drive.revive(doc, folder_id)
         elif document_id:  # a new version of a trashed file takes it out too, its translation included
             svc.pipeline.follow_source(doc.id)
+        job_queue.video_by_itself(app.state.registry, svc, doc)
         return doc
 
     # --- Web sources: pages fetched from a URL and refreshed on demand or on a schedule ---

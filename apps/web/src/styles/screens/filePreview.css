@@ -145,7 +145,8 @@ a.ds-chip:hover { text-decoration: none; }
 
 /* Expense draft and translation, below the analysis */
 .fp-extras { display: flex; flex-direction: column; gap: 14px; }
-.fp-expense[hidden], .fp-translation[hidden] { display: none; }
+.fp-expense[hidden], .fp-translation[hidden], .fp-speech[hidden], .fp-speech [hidden] { display: none; }
+.fp-speech__actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .fp-expense > .ds-btn, .fp-translation > .ds-btn { align-self: flex-start; }
 
 /* Images: hints, similar images and derived views */

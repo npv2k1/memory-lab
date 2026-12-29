@@ -11,9 +11,10 @@ from datetime import timedelta
 import httpx
 import pytest
 from PIL import Image, ImageChops, ImageDraw
+from test_media import MP4, WAV, FakeMedia
 from test_photos import ADMIN, NOBODY, CONFIG, FakePhotos, add, build, encoded, ok, share, work
 
-from memory_lab.drive import faces, insights
+from memory_lab.drive import faces, insights, video
 from memory_lab.observability import action_log
 
 PEOPLE = {"red": (220, 30, 30), "blue": (30, 30, 220), "green": (30, 160, 30)}
@@ -569,7 +570,7 @@ def _before_sending(app, monkeypatch, act):
     monkeypatch.setattr(client, "_send", late)
 
 
-def test_clustering_waits_longer_and_takes_one_slot_at_most(app, monkeypatch):
+def test_clustering_is_a_long_call_with_the_media_timeout_and_slot(app, monkeypatch):
     asked = []
     original = httpx.Client
 
@@ -578,11 +579,41 @@ def test_clustering_waits_longer_and_takes_one_slot_at_most(app, monkeypatch):
         return original(*args, **kwargs)
 
     album(app)
+    app.pipeline.swift_ml.media_timeout = 321.0
+    slot = app.pipeline.swift_ml._media_slot
+    free = []
+    app.fake.on["cluster"] = lambda: free.append(slot._value)
     monkeypatch.setattr("memory_lab.providers.swift_ml.httpx.Client", client)
     run(app)
     [timeout] = asked
-    assert timeout.read == 600 and timeout.connect == app.pipeline.swift_ml.timeout
-    assert app.pipeline.swift_ml._cluster_slot._initial_value == 1
+    assert timeout.read == 321 and timeout.connect == app.pipeline.swift_ml.timeout
+    assert free == [slot._initial_value - 1] and slot._value == slot._initial_value
+
+
+def test_video_frames_and_generated_files_are_never_sent(app, monkeypatch):
+    media = FakeMedia()
+    frame = snapshot("red", fmt="JPEG")  # a face that would be found, if it were ever sent
+    monkeypatch.setattr(video, "extract_frame", lambda path, at_ms: (frame, at_ms))
+
+    def handler(request):
+        path = request.url.path
+        if path.startswith(("/v1/speech/", "/v1/media/video/")):
+            return media(request)
+        return app.fake(request)
+
+    app.pipeline.swift_ml._transport = httpx.MockTransport(handler)
+    album(app)
+    clip = add(app, "clip.mp4", MP4, process=False)
+    sound = add(app, "talk.wav", WAV, process=False)
+    ok(app.post(f"/drive/files/{sound['id']}/transcribe", params={"locale": "en-US"}, headers=app.owner), 202)
+    done = work(app)
+    assert {"video", "transcribe"} <= {job["job_type"] for job in done}
+    assert media.sent("/video/analyze") and media.sent("/transcribe") and not app.fake.requests
+    assert ok(app.get(f"/drive/files/{clip['id']}/video", headers=app.owner))["video"]["key_frame_ms"] == 5000
+    run(app)
+    [images] = app.fake.requests
+    assert len(images) == 5  # the five photos, nothing made from the video or the recording
+    assert shown(app)["last_run"]["left_out"] == []  # not even looked at
 
 
 # --- The answer ---

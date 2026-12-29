@@ -194,7 +194,7 @@ def test_every_item_route_answers_hidden_like_unknown(app, world):
     ok(app.put(f"/drive/files/{upload_id(app, bank)}/access", json={"access": NOBODY}, headers=app.owner))
     hidden = {
         "identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank, "operation": "cutout",
+        "run_id": world.run_id, "artifact": "chunks", "bank_id": bank, "operation": "cutout", "number": "0",
     }
     unknown = {**hidden, "identity": "0" * 64, "version": "1" * 64, "folder_id": "2" * 32, "run_id": "3" * 64,
                "bank_id": "neverused"}
@@ -397,7 +397,8 @@ def test_something_shared_inside_a_hidden_folder_shows_without_the_folder(app, w
 def test_read_only_reads_everything_and_changes_nothing(app, world):
     share(app, app.owner, "folders", world.folder["id"], READ_ONLY)
     ids = {"identity": world.secret["id"], "version": world.secret["version"], "folder_id": world.folder["id"],
-           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default", "operation": "cutout"}
+           "run_id": world.run_id, "artifact": "chunks", "bank_id": "default", "operation": "cutout",
+           "number": "0"}
     share(app, ADMIN, "spaces", "default", READ_ONLY)
     changed = 0
     for method, path in item_routes(app):
@@ -406,7 +407,7 @@ def test_read_only_reads_everything_and_changes_nothing(app, world):
             expected = (404,) if path.endswith("/diff") else (200,)  # the versions "a" and "b" do not exist
             if path.endswith("/expense/draft"):  # reads the expense book, which takes edit access
                 expected = (403,)
-            if path.endswith("/derived/{operation}"):
+            if path.endswith(("/derived/{operation}", "/speech/{number}")):
                 expected = (409,)  # past the access check: swift-ml is off here
             assert status in expected, (method, path, body)
         else:

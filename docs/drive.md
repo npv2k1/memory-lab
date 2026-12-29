@@ -61,7 +61,10 @@ Mọi đường dẫn dùng xác thực và tenant như phần còn lại của 
 | `GET /drive/files/{id}/activity` | viewer | `Activity[]` mới nhất trước |
 | `GET /drive/files/{id}/citations` | viewer | các tìm kiếm **của chính người gọi** có trả về tệp: `[{query, chunk_id, chunk_index, heading, at}]` |
 | `POST /drive/files/{id}/extract` | editor | giải nén zip vào thư mục mới cạnh tệp, tối đa 500 tệp mỗi lần → 201 `{folder: Folder, files: n, file_ids: string[], skipped: [{name, reason}]}`. Không có tệp nào mới: 409, không tạo thư mục |
-| `POST /drive/files/{id}/transcribe` | editor | 202 job; chưa cấu hình: 409 |
+| `GET /drive/files/{id}/transcribe` | viewer | `{options: [{locale, service: "transcribe"\|"swift_ml"}], default, note}` |
+| `POST /drive/files/{id}/transcribe?locale=` | editor | 202 job; chưa cấu hình: 409; ngôn ngữ không dùng được: 422; xem [Âm thanh và video](#âm-thanh-và-video-swift-ml) |
+| `GET`, `POST /drive/files/{id}/video` | viewer, editor | Khung hình đại diện và đoạn nổi bật của video |
+| `GET /drive/files/{id}/speech`, `/speech/{n}` | viewer | Nghe tài liệu |
 | `GET`, `POST /drive/files/{id}/insights` | viewer, editor | Phân tích tài liệu, xem [bên dưới](#phân-tích-tài-liệu-swift-ml) |
 | `/drive/files/{id}/photo`, `/similar`, `/derived/{op}` | viewer, editor | Ảnh: gợi ý chất lượng, ảnh giống, bản tạo thêm; xem [Kho ảnh](#kho-ảnh-swift-ml) |
 | `/drive/spaces/{bank_id}/faces` | viewer, admin | Nhóm ảnh theo khuôn mặt, mặc định tắt; xem [bên dưới](#nhóm-khuôn-mặt-swift-ml) |
@@ -143,13 +146,17 @@ type Preview = { kind: Kind; mime_type: string; size_bytes: number; filename: st
 |---|---|---|
 | `MAX_UPLOAD_BYTES` | 512 MB | Tệp lớn nhất được lưu |
 | `MAX_INDEX_BYTES` | 50 MB | Tệp lớn hơn chỉ lưu trữ |
-| `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY` | trống | API chép lời kiểu OpenAI (`POST /audio/transcriptions`); trống thì nút “Chép lời” tắt |
+| `TRANSCRIBE_BASE_URL`, `TRANSCRIBE_MODEL`, `TRANSCRIBE_API_KEY` | trống | API chép lời kiểu OpenAI (`POST /audio/transcriptions`); trống cả cái này lẫn `SWIFT_ML_BASE_URL` thì nút “Chép lời” tắt |
 | `SWIFT_ML_BASE_URL` | trống | Địa chỉ dịch vụ swift-ml (Apple Vision) chạy trên máy Mac; trống thì tắt |
 | `SWIFT_ML_TIMEOUT_S` | `60` | Thời gian chờ mỗi request, tính bằng giây |
 | `SWIFT_ML_LANGUAGES` | `vi-VT,en-US` | Ngôn ngữ nhận dạng chữ; đổi thì lần xử lý sau tạo run mới |
 | `SWIFT_ML_MAX_PARALLEL` | `4` | Số request đồng thời tối đa (1 đến 16) |
 | `SWIFT_ML_INSIGHTS` | `true` | Tự phân tích tệp sau khi lập chỉ mục; chỉ có tác dụng khi đã đặt `SWIFT_ML_BASE_URL` |
 | `PHOTO_CACHE_MAX_BYTES` | 512 MB | Dung lượng tối đa của bản tạo thêm từ ảnh, mỗi tenant; vượt thì bỏ bản lâu không dùng nhất |
+| `SWIFT_ML_MEDIA_TIMEOUT_S` | `600` | Thời gian chờ của chép lời, phân tích video và nhóm khuôn mặt (tạo giọng đọc dùng `SWIFT_ML_TIMEOUT_S`). Ba việc này chiếm nhiều nhất `SWIFT_ML_MAX_PARALLEL` − 1 lượt gọi cùng lúc |
+| `SWIFT_ML_SPEECH_LOCALE` | trống | Ngôn ngữ (ví dụ `en-US`) được chọn sẵn để chép lời bằng swift-ml; request không nêu ngôn ngữ chỉ dùng nó khi không có `TRANSCRIBE_*` |
+| `SWIFT_ML_VIDEO` | `true` | Tự đọc khung hình của video mới tải lên |
+| `SPEECH_CACHE_MAX_BYTES` | 200 MB | Dung lượng tối đa của giọng đọc đã tạo, mỗi tenant |
 
 ## Ảnh, bản scan và mã QR (swift-ml)
 
@@ -344,7 +351,7 @@ Bước phân tích ghi `language` (mã BCP-47, `null` khi quá ít chữ) vào 
 - Ảnh (PNG, JPEG, HEIC, TIFF, WebP, GIF, BMP, AVIF) được lập chỉ mục thì job nền `photo` lấy dấu ảnh (`featureprint`) và gợi ý chất lượng. Bật tính năng không tự xử lý ảnh đã có: ảnh cũ chỉ được xử lý khi bạn bấm “Tìm ảnh giống” trên ảnh đó (cần quyền sửa), hoặc khi chính bạn xử lý lại tệp.
 - Vì vậy “Tìm ảnh giống” chỉ so với những ảnh đã có dấu ảnh.
 - Job lỗi không đổi trạng thái tìm kiếm của tệp; bấm “Thử lại” để chạy lại. Máy Mac không trả lời thì job dừng ở lời gọi đầu tiên; gợi ý nào máy chủ không trả được (HTTP 404, 415, 422, 501) thì bỏ qua.
-- Job ảnh xếp sau mọi job khác (lập chỉ mục, phân tích) đang chờ trong cùng hàng đợi. Job đang chạy thì không bị ngắt.
+- Job ảnh và video xếp sau mọi job khác (lập chỉ mục, phân tích) đang chờ trong cùng hàng đợi. Job đang chạy thì không bị ngắt.
 
 ### API
 
@@ -401,6 +408,38 @@ Dấu ảnh không phân biệt được hai tờ cùng mẫu (hai hóa đơn ch
 - Dấu ảnh cũng được lưu trong `DATA_DIR/drive/photos`, nên mất Qdrant không phải gọi lại API: collection thiếu, hoặc lần điền trước dừng giữa chừng, được điền lại ở lần dùng tiếp theo; hoặc chạy `memory-lab rebuild-photos`.
 - Với S3, `reindex-catalog` **không** khôi phục được dấu ảnh (chúng chỉ nằm trong `DATA_DIR`): sau đó phải bấm lại trên từng ảnh.
 
+## Âm thanh và video (swift-ml)
+
+### Chép lời
+
+- Có hai dịch vụ. `TRANSCRIBE_*` dùng cho tiếng Việt và mọi ngôn ngữ khác như trước. swift-ml chỉ được dùng cho ngôn ngữ người dùng chọn (hoặc đặt ở `SWIFT_ML_SPEECH_LOCALE`) trong số ngôn ngữ `/speech/locales` báo là `installed`, trừ tiếng Việt. Chỉ cấu hình một dịch vụ thì chỉ có ngôn ngữ của dịch vụ đó. Danh sách chọn ghi rõ dịch vụ sẽ dùng.
+- Không bao giờ tự chuyển sang dịch vụ kia khi một dịch vụ lỗi, vì bản ghi sẽ đi tới nơi khác.
+- `POST …/transcribe` không có `locale` thì dùng `TRANSCRIBE_*` khi dịch vụ này đã cấu hình; chỉ khi không có nó mới dùng ngôn ngữ đã đặt. `locale=` (rỗng) hoặc `vi-*` là `TRANSCRIBE_*`. Web luôn gửi ngôn ngữ đang chọn (ngôn ngữ đã đặt được chọn sẵn); không hỏi được danh sách (trừ máy chủ cũ trả 404/405) thì chỉ báo lỗi kèm nút “Thử lại”, không có nút chép lời.
+- Bản chép lời của hai dịch vụ giống nhau về tên, quyền, thư mục và phiên bản. Với swift-ml, mỗi đoạn bắt đầu bằng mốc thời gian `[mm:ss]`. Với `TRANSCRIBE_*`, request và kết quả giữ nguyên như trước: chỉ lấy `text`, không có mốc thời gian.
+- Chép lại bằng ngôn ngữ khác tạo phiên bản mới của cùng bản chép lời.
+- Gửi tới swift-ml: đọc thẳng từ đĩa, tối đa 100 MB (lớn hơn bị từ chối trước khi gửi). Memory Lab không gửi `autoDownload`: ngôn ngữ chưa cài trên máy Mac thì job báo lỗi.
+- Đo trên máy thật ngày 29/12/2026: `/speech/locales` báo nhiều ngôn ngữ là `installed` nhưng chỉ `en-US` chép lời được (các `en-*` khác trả 422 `language_not_installed`). Danh sách vẫn giữ nguyên như máy báo; chọn ngôn ngữ chưa dùng được thì job báo cách cài. `en-US` đã được thử qua app: bản chép lời có mốc thời gian và tìm được.
+
+### Video
+
+- Video MP4 hoặc MOV (xét theo nội dung) tải lên mới được job nền `video` đọc, khi đã đặt `SWIFT_ML_BASE_URL`, `SWIFT_ML_VIDEO` không tắt và thư mục không tắt tìm kiếm. Video cũ: bấm “Đọc khung hình để tìm kiếm”. Mỗi phiên bản tối đa một job đang chạy; job ảnh và video xếp sau lập chỉ mục và phân tích.
+- `/media/video/analyze` chỉ trả thời điểm khung hình đại diện và các đoạn nổi bật. Khung hình được lấy bằng OpenCV có sẵn trong image production (đi kèm Docling); cài đặt không có OpenCV thì vẫn có đoạn nổi bật, kèm thông báo, và video không tìm được theo nội dung. Việc giải mã chạy trong tiến trình riêng không nhận khóa hay chuỗi kết nối của máy chủ, tối đa 60 giây và khung hình không quá 8192×4320 điểm ảnh, nên video hỏng chỉ mất khung hình.
+- Khung hình đi qua cùng đường đọc như ảnh (chữ, bảng, mã QR/mã vạch đã che, nhãn) và thành mục tìm kiếm của chính video, đầu đề “Khung hình lúc mm:ss”. Mở một kết quả tìm kiếm thì video nhảy tới thời điểm đó. Bản chép lời vẫn là tệp riêng.
+- Lỗi không đổi trạng thái của tệp. Kết quả đọc lưu ở `DATA_DIR/drive/videos`, nên “Xử lý lại” không gọi lại swift-ml; xóa hẳn thì xóa cả bản ghi. Video bị đưa vào thùng rác trong lúc job chạy thì khôi phục xong vẫn chưa tìm được: bấm “Thử đọc lại video” để lập chỉ mục từ kết quả đã lưu.
+- `GET …/video` → `{available, applicable, video: {duration_ms, key_frame_ms, highlights: [{start_ms, duration_ms}], note} | null, indexed, job}`.
+
+### Nghe tài liệu
+
+- Nút “Nghe” chỉ có ở tài liệu đã lập chỉ mục, khi có giọng cho ngôn ngữ nhận ra. Văn bản lấy từ lần xử lý mới nhất của phiên bản (bỏ dấu Markdown, mã QR/mã vạch và nhãn ảnh; dòng bị ngắt được nối lại, tiêu đề và mục danh sách đọc thành câu riêng, số luôn được đọc, URL chỉ đọc tên trang), nên nội dung đã che vẫn che.
+- Cắt ở cuối câu thành các đoạn tối đa 1.500 ký tự; đoạn nào tới lượt mới tạo (đoạn kế được tạo khi đoạn trước bắt đầu phát), phát nối tiếp bằng Web Audio. Đóng xem trước hoặc đổi tệp thì dừng.
+- Giọng đọc lưu ở `DATA_DIR/drive/speech` theo hash nội dung, ngôn ngữ, giọng và đoạn văn, giới hạn `SPEECH_CACHE_MAX_BYTES`, gửi kèm `Cache-Control: private, no-store`, theo quyền của tệp và bị xóa khi xóa hẳn.
+
+### Riêng tư
+
+Bản ghi, video và đoạn văn cần đọc được gửi tới máy chạy swift-ml; tạo giọng đọc chỉ cần quyền xem. Nhật ký không ghi lời nói hay nội dung.
+
+Mở xem trước một tài liệu đã lập chỉ mục là 2.000 ký tự đầu của nó được gửi tới máy đó để nhận ra ngôn ngữ, dù chưa bấm “Nghe”. Với bản chép lời và bản dịch do app tạo (nhận theo bản ghi của app, không theo tên tệp), dòng tiêu đề tiếng Việt và mốc thời gian không được dùng để nhận ngôn ngữ, cả khi nghe lẫn khi phân tích; bản chép lời làm bằng swift-ml dùng luôn ngôn ngữ đã chọn lúc chép, không gửi gì đi nhận dạng. Ngôn ngữ và giọng được nhớ theo hash nội dung (`DATA_DIR/drive/speech-voices`, xóa khi xóa hẳn tệp), chỉ hỏi lại khi văn bản đọc được đổi hoặc sau 7 ngày; hỏi không được thì dùng tiếp bản đã nhớ, nên đoạn đã tạo vẫn phát được khi máy Mac tắt. Quyền xem vẫn được kiểm tra trước.
+
 ## Nhóm khuôn mặt (swift-ml)
 
 Gom các ảnh trong một không gian có vẻ cùng một người (UC15). Khuôn mặt là dữ liệu sinh trắc học nên **mặc định tắt**; khi tắt, không endpoint khuôn mặt nào của swift-ml được gọi.
@@ -416,6 +455,8 @@ Gom các ảnh trong một không gian có vẻ cùng một người (UC15). Khu
 
 Một tệp cho mỗi không gian, `DATA_DIR/drive/faces/{bank}/record.json`: với mỗi khuôn mặt trong nhóm là tệp, phiên bản, khung bao và mã nhóm; khung đã bấm "Không phải người này"; và danh sách tệp bị bỏ ra ở lần chạy gần nhất. Không có vector, ảnh cắt, tên, tuổi, giới tính hay cảm xúc; không vào Qdrant, tìm kiếm, MCP, bản phân tích hay nhật ký. Vector trong câu trả lời bị bỏ ngay. Nhóm dưới hai ảnh không được lưu.
 
+Chỉ tệp ảnh trong không gian được so: video (kể cả khung hình chính đã đọc), âm thanh, giọng đọc, bản chép lời và bản dịch không bao giờ được gửi tới endpoint khuôn mặt.
+
 Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2048 điểm, không còn EXIF hay ghi chú trong tệp, đánh số thay cho mã tệp. Ảnh gốc chưa giải mã được (HEIC, cho tới khi máy chủ biết chuyển đổi) **không được gửi** và được liệt kê kèm lý do. Ngay khi đã giữ được lượt gọi, job kiểm tra lại: tính năng còn bật, lần chạy còn hiệu lực, tệp còn được phép.
 
 ### Giới hạn mỗi lần nhóm
@@ -423,8 +464,7 @@ Gửi cho swift-ml: ảnh đã xoay đúng chiều, thu nhỏ còn cạnh dài 2
 - Không có vector khuôn mặt thì không nối được nhóm giữa hai lần gửi, nên một lần nhóm là đúng một yêu cầu `/v1/media/faces/cluster`: **tối đa 50 ảnh, mới nhất trước**, tổng không quá 100 MB. Hợp đồng API không nêu giới hạn; 50 là số đo được (51 ảnh bị từ chối).
 - Ảnh bị bỏ ra được liệt kê kèm lý do cho quản trị viên. Không gian nhiều hơn 50 ảnh thì ảnh cũ không được nhóm.
 - Ảnh hỏng, hoặc lớn hơn `MAX_INDEX_BYTES`, bị bỏ ra. Mỗi ảnh giữ tối đa 32 khuôn mặt, lớn nhất trước.
-- Yêu cầu này được chờ tới 600 giây và mỗi lúc chỉ một yêu cầu nhóm chạy, để không chiếm hết lượt gọi swift-ml (đặt `SWIFT_ML_MAX_PARALLEL` từ 2 trở lên).
-- Một lần nhóm có thể giữ một worker tới 10 phút, và trong mỗi tiến trình mỗi lúc chỉ một yêu cầu nhóm được gửi. Thời hạn coi job đã chết (một giờ) tính từ lúc job bắt đầu chạy, không tính thời gian chờ trong hàng đợi.
+- Một lần nhóm có thể giữ một worker tới 10 phút (`SWIFT_ML_MEDIA_TIMEOUT_S`). Yêu cầu nhóm dùng chung lượt với các cuộc gọi âm thanh và video: trong mỗi tiến trình, tổng cộng nhiều nhất `SWIFT_ML_MAX_PARALLEL` - 1 (ít nhất 1) cuộc gọi dài cùng lúc. Thời hạn coi job đã chết (một giờ) tính từ lúc job bắt đầu chạy, không tính thời gian chờ trong hàng đợi.
 - Khuôn mặt máy không xếp vào ai (không có `entityId`) thì không thuộc nhóm nào.
 - Câu trả lời có khuôn mặt nhưng không khuôn nào đọc được thì job báo lỗi và giữ nhóm cũ.
 

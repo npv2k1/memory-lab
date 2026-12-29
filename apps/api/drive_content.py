@@ -5,7 +5,7 @@ from itertools import chain
 from pathlib import Path
 from typing import IO, Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from apps.api.drive_access import shown_job
 from memory_lab.core.config import Settings
@@ -23,10 +23,12 @@ from memory_lab.drive.insights import (
 )
 from memory_lab.drive.models import MAX_NAME, Conflict
 from memory_lab.drive.preview import build_preview, preview_without_content, read_text
-from memory_lab.drive.transcribe import TranscriptionClient, transcript_job
+from memory_lab.drive.transcribe import choose_locale, speech_options, transcript_job
 from memory_lab.drive import translate
+from memory_lab.drive import speech, video
 from memory_lab.enterprise.jobs import JobQueue
 from memory_lab.enterprise.tenant_registry import TenantServices
+from memory_lab.providers import swift_ml
 from memory_lab.storage.blob import BlobStoreError
 from memory_lab.storage.filesystem.mime import clean_filename, file_kind
 from memory_lab.storage.filesystem.store import QuotaExceeded
@@ -161,6 +163,7 @@ def _store_entries(
     entries: Iterable[tuple[tuple[str, ...], IO[bytes]]],
     actor: str,
     skipped: list[dict[str, str]],
+    stored: Callable[[Document], None],
 ) -> tuple[list[str], Exception | None]:
     """(ids of the files stored, the quota or storage error that stopped the rest)."""
     file_ids: dict[str, None] = {}  # ordered, without repeats
@@ -175,6 +178,7 @@ def _store_entries(
             if doc.id in file_ids:
                 raise _Left("Trùng nội dung với một tệp khác trong tệp nén")
             file_ids[doc.id] = None
+            stored(doc)
         except _Left as exc:
             skipped.append({"name": name, "reason": str(exc)})
         except (QuotaExceeded, BlobStoreError) as exc:
@@ -233,7 +237,10 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
         file_ids, failure = [], None
         if first:
             # One after the other: an entry's file is closed once the next one is asked for.
-            file_ids, failure = _store_entries(svc, root, chain([first], entries), ctx.actor, skipped)
+            file_ids, failure = _store_entries(
+                svc, root, chain([first], entries), ctx.actor, skipped,
+                lambda doc: job_queue.video_by_itself(app.state.registry, svc, doc),
+            )
         if not file_ids:  # for example the same archive extracted twice
             svc.drive.delete_folder(root.id)
             if failure:  # nothing was stored because of it, so it is the answer
@@ -247,17 +254,69 @@ def register(app: FastAPI, resolve: Callable, *, settings: Settings, job_queue: 
             "file_ids": file_ids,
         }
 
+    @app.get("/drive/files/{identity}/transcribe")
+    def transcribe_options(request: Request, identity: str):
+        """The services and languages this server offers for a recording."""
+        _ctx, svc = resolve(request, "viewer")
+        _lookup(svc, identity)
+        return speech_options(settings, svc.pipeline.swift_ml)
+
     @app.post("/drive/files/{identity}/transcribe", status_code=202)
-    def transcribe(request: Request, identity: str):
+    def transcribe(request: Request, identity: str, locale: str | None = Query(None, max_length=35)):
         _ctx, svc = resolve(request, "editor")
         doc, detail = _lookup(svc, identity)
         _require_write(svc, detail)
-        if not TranscriptionClient.from_settings(settings).configured:
-            raise HTTPException(409, "Chưa cấu hình chép lời: đặt TRANSCRIBE_BASE_URL và TRANSCRIBE_MODEL")
+        chosen = choose_locale(settings, svc.pipeline.swift_ml, locale)
         if detail["kind"] not in ("audio", "video"):
             raise HTTPException(422, "Chỉ chép lời được tệp âm thanh hoặc video")
+        if chosen and svc.store.raw_info(doc)[0] > swift_ml.MAX_MEDIA_BYTES:
+            raise HTTPException(422, swift_ml.MEDIA_TOO_LARGE)
         # A job already done names the transcript, which may have been shared differently since.
-        return shown_job(svc, transcript_job(svc, job_queue, doc))
+        return shown_job(svc, transcript_job(svc, job_queue, doc, chosen))
+
+    @app.get("/drive/files/{identity}/speech")
+    def speech_info(request: Request, identity: str, version: str | None = Query(None)):
+        """Whether a document can be listened to, and in how many pieces (UC18)."""
+        _ctx, svc = resolve(request, "viewer")
+        doc, _detail = _lookup(svc, identity, version)
+        return speech.describe(speech.reading(svc, job_queue, doc))
+
+    @app.get("/drive/files/{identity}/speech/{number}")
+    def speech_piece(request: Request, identity: str, number: int, version: str | None = Query(None)):
+        _ctx, svc = resolve(request, "viewer")
+        doc, _detail = _lookup(svc, identity, version)
+        content = speech.audio(svc, job_queue, doc, number, settings.speech_cache_max_bytes)
+        return Response(content, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/drive/files/{identity}/video")
+    def video_info(request: Request, identity: str, version: str | None = Query(None)):
+        """Highlights and key frame time of a video (UC17)."""
+        _ctx, svc = resolve(request, "viewer")
+        doc, _detail = _lookup(svc, identity, version)
+        record = video.read_record(svc.store, doc.id, doc.version) or {}
+        job = job_queue.store.get_job(record["job_id"], tenant_id=svc.tenant_id) if record.get("job_id") else None
+        fields = ("duration_ms", "key_frame_ms", "highlights", "note")
+        return {
+            "available": svc.pipeline.reads_images,
+            "applicable": video.is_video(doc),
+            "video": {name: record[name] for name in fields} if "highlights" in record else None,
+            "indexed": video.indexed(svc, doc.id, doc.version),
+            "job": shown_job(svc, job) if job else None,
+        }
+
+    @app.post("/drive/files/{identity}/video", status_code=202)
+    def analyze_video(request: Request, identity: str):
+        _ctx, svc = resolve(request, "editor")
+        doc, detail = _lookup(svc, identity)
+        if detail["my_access"] != "edit":
+            raise HTTPException(403, "Bạn không có quyền sửa tệp này")
+        if not svc.pipeline.reads_images:
+            raise HTTPException(409, "Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
+        if not video.is_video(doc):
+            raise HTTPException(422, "Chỉ phân tích được video MP4 hoặc MOV")
+        if svc.store.raw_info(doc)[0] > swift_ml.MAX_MEDIA_BYTES:
+            raise HTTPException(422, swift_ml.MEDIA_TOO_LARGE)
+        return shown_job(svc, video.video_job(svc, job_queue, doc, again=True))
 
     @app.get("/drive/files/{identity}/insights")
     def insights(request: Request, identity: str, version: str | None = Query(None)):

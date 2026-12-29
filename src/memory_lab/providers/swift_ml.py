@@ -25,7 +25,7 @@ from memory_lab.observability import action_log
 
 MAX_MEDIA_BYTES = 100 * 1024 * 1024
 TRANSLATE_BATCH = 100
-CLUSTER_TIMEOUT_S = 600.0  # many images in one request take far longer than one
+MEDIA_TOO_LARGE = "Tệp quá lớn: swift-ml chỉ nhận âm thanh và video tối đa 100 MB"
 
 _MEDIA_TYPES = {
     "audio/flac", "audio/mp4", "audio/mpeg", "audio/wav", "audio/x-caf", "audio/x-m4a", "video/mp4",
@@ -35,8 +35,8 @@ _FILE_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/heic": "heic
 _ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 _slots: dict[str, threading.BoundedSemaphore] = {}
+_media_slots: dict[str, threading.BoundedSemaphore] = {}  # long calls, so they never take every slot
 _slots_lock = threading.Lock()
-_cluster_slots: dict[str, threading.BoundedSemaphore] = {}
 
 
 class SwiftMLError(RuntimeError):
@@ -60,19 +60,23 @@ class SwiftMLClient:
         timeout: float = 60.0,
         languages: str = "vi-VT,en-US",
         max_parallel: int = 4,
+        media_timeout: float = 600.0,
         transport: httpx.BaseTransport | None = None,
     ):
         if max_parallel < 1:  # a semaphore of 0 would block every request for good
             raise ValueError("max_parallel phải từ 1 trở lên")
         self.base_url = base_url.strip().rstrip("/")
         self.timeout = timeout
+        self.media_timeout = media_timeout  # transcription and video analysis take far longer
         self.languages = languages
         self.max_parallel = max_parallel
         self._transport = transport
         # Shared by every client of this server, so that several clients do not multiply the limit.
         with _slots_lock:
             self._slot = _slots.setdefault(self.base_url, threading.BoundedSemaphore(max_parallel))
-            self._cluster_slot = _cluster_slots.setdefault(self.base_url, threading.BoundedSemaphore(1))
+            self._media_slot = _media_slots.setdefault(
+                self.base_url, threading.BoundedSemaphore(max(1, max_parallel - 1))
+            )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> SwiftMLClient:
@@ -81,6 +85,7 @@ class SwiftMLClient:
             timeout=settings.swift_ml_timeout_s,
             languages=settings.swift_ml_languages,
             max_parallel=settings.swift_ml_max_parallel,
+            media_timeout=settings.swift_ml_media_timeout_s,
         )
 
     @property
@@ -143,11 +148,11 @@ class SwiftMLClient:
                 "fileExtension": _FILE_EXTENSIONS[mime_type],
             })
         payload = json.dumps({"images": items}).encode()
-        with self._cluster_slot:  # one at a time, so that the other slots stay free for everything else
+        with self._media_slot:  # a long call like audio and video: it never takes every slot
             response = self._send(
                 "cluster_faces", "POST", "/v1/media/faces/cluster", content=payload, size=len(payload),
                 content_type="application/json", ready=ready,
-                timeout=httpx.Timeout(CLUSTER_TIMEOUT_S, connect=self.timeout),
+                timeout=httpx.Timeout(self.media_timeout, connect=self.timeout),  # many images take far longer
             )
         return _data(response)
 
@@ -314,12 +319,13 @@ class SwiftMLClient:
     def _media(self, action: str, endpoint: str, path: Path, mime_type: str, params: dict[str, Any]) -> dict:
         size = path.stat().st_size
         if size > MAX_MEDIA_BYTES:
-            raise SwiftMLError("Tệp quá lớn: swift-ml chỉ nhận âm thanh và video tối đa 100 MB")
+            raise SwiftMLError(MEDIA_TOO_LARGE)
         mime = "audio/wav" if mime_type == "audio/x-wav" else mime_type
-        with path.open("rb") as handle:
+        with self._media_slot, path.open("rb") as handle:
             response = self._send(
                 action, "POST", endpoint, params=params, content=handle, size=size,
                 content_type=mime if mime in _MEDIA_TYPES else "application/octet-stream",
+                timeout=self.media_timeout,
             )
         return _data(response)
 

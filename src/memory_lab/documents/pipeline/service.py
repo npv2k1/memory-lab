@@ -34,7 +34,7 @@ from memory_lab.documents.indexing.service import IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
-from memory_lab.drive import access, activity
+from memory_lab.drive import access, activity, speech, video
 from memory_lab.drive.expense import record_key as expense_key
 from memory_lab.drive.faces import forget as forget_faces
 from memory_lab.drive.insights import record_key
@@ -146,6 +146,8 @@ class DocumentPipeline:
         self._require_indexable(doc)
         if config.parser_from_defaults:
             config = self._fit_default_parser(doc, config)
+        if video.parsed(self.store, doc):
+            config = config.model_copy(update={"parser": "apple", "chunker": "fixed"})
         config = resolve_auto(config, doc.filename, apple=self._needs_apple(doc, config))
         if config.parser == "apple" and not self.reads_images:
             raise ValueError("Chưa cấu hình xử lý Apple: đặt SWIFT_ML_BASE_URL")
@@ -201,6 +203,8 @@ class DocumentPipeline:
         return doc
 
     def _require_indexable(self, doc: Document) -> None:
+        if video.parsed(self.store, doc):  # its key frame was read: that is what gets indexed
+            return
         if not is_indexable(doc, self.max_index_bytes, images=self.reads_images):
             images = "ảnh, " if self.reads_images else ""
             raise ValueError(
@@ -542,6 +546,11 @@ class DocumentPipeline:
             self._delete_from_graph(run_id=run_id)
             shutil.rmtree(run_dir, ignore_errors=True)
         return {"deleted": True, "pipeline_run_id": run_id}
+
+    def delete_failed_runs(self, identity: str, version: str) -> None:
+        for run_id, _namespace, status in self._runs_of(self.store.document(identity, version)):
+            if status == "failed":
+                self.delete_run(run_id)
 
     def _versions(self, identity: str, version: str | None) -> list[Document]:
         docs = [
@@ -935,6 +944,8 @@ class DocumentPipeline:
         copies = {output_id(identity) for identity in doomed}
         documents.sort(key=lambda doc: doc.id not in copies)
         forget_photos(self.store, documents)
+        video.forget(self.store, documents)
+        speech.forget(self.store, documents)
         self.store.delete_versions(documents)
         for identity in whole:  # its notes on the translation, purged above
             self.store.path(translation_key(identity)).unlink(missing_ok=True)

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from memory_lab.core.models import Document, utc_now_iso
 from memory_lab.documents.enrichment.extractor import fold_ascii
+from memory_lab.drive.generated import language_sample, transcript_language
 from memory_lab.drive.models import Conflict
 from memory_lab.drive.quick import (
     claimed_numbers,
@@ -229,7 +230,7 @@ def completed_run(services: TenantServices, doc: Document) -> str:
     return completed["pipeline_run_id"]
 
 
-def analyze(services: TenantServices, identity: str, version: str) -> None:
+def analyze(services: TenantServices, queue: JobQueue, identity: str, version: str) -> None:
     """Quick data first, so that it stays when the model fails; a later job completes the record."""
     client = services.pipeline.swift_ml
     if client is None or not client.configured:
@@ -246,7 +247,11 @@ def analyze(services: TenantServices, identity: str, version: str) -> None:
     if previous and previous.get("run_id") != run_id:  # nothing of an older reading stays
         changes = {**_new_record(identity, version), "job_id": previous["job_id"], **changes}
     _save(services.store, identity, version, changes)
-    result = read_document(client, blocks)
+    result = read_document(
+        client, blocks,
+        sample=language_sample(services.store, identity, blocks),
+        language=transcript_language(services, queue, doc),
+    )
     _save(services.store, identity, version, {**result, "analyzed_at": utc_now_iso()})
 
 
@@ -617,13 +622,17 @@ def _language(client: SwiftMLClient, text: str) -> str | None:
     return client.detect_language(sample)
 
 
-def read_document(client: SwiftMLClient, blocks: list[dict]) -> dict[str, Any]:
-    """The model's share of the record."""
+def read_document(
+    client: SwiftMLClient, blocks: list[dict], *, sample: list[dict] | None = None, language: str | None = None
+) -> dict[str, Any]:
+    """The model's share of the record. The language is the known one, else detected from ``sample``."""
     source = _Source(blocks)
     result: dict[str, Any] = {
         "doc_type": "khac", "fields": {}, "items": [], "needs_review": [], "summary": None,
         "summary_partial": False, "summary_unverified": False, "suggested_tags": [], "currency": None,
-        "language": _language(client, source.text),
+        "language": language or _language(
+            client, source.text if sample is None else "\n\n".join(block["text"] for block in sample)
+        ),
     }
     if len(source.text.strip()) < MIN_TEXT_CHARS:
         return result

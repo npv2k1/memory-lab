@@ -18,6 +18,7 @@ from memory_lab.documents.web.sources import WebSource, WebSourceStore
 from memory_lab.drive import translate
 from memory_lab.drive.transcribe import save_transcript
 from memory_lab.observability import action_log
+from memory_lab.storage.filesystem.store import FileStore
 
 ENGLISH = (
     "# Delivery notes\n\nThe order AB-12345 ships to the warehouse on 15/03/2026 and costs 1,250,000 VND.\n\n"
@@ -703,3 +704,35 @@ def test_what_is_kept_is_never_sent_to_the_translator(value):
 @pytest.mark.parametrize("sentence", ["We ship 3 boxes on the 2nd floor.", "A state-of-the-art, well-known tool."])
 def test_ordinary_words_are_translated(sentence):
     assert translate.protect(sentence) == (sentence, [])
+
+
+def test_a_move_locks_only_the_transcripts_that_can_exist(tmp_path, monkeypatch):
+    """One lock is an open file: two for every version of a much edited file would run out of them."""
+    app, (source, transcript, translation) = recording(tmp_path)
+    for number in range(20):
+        content = b"RIFF\x00\x00\x00\x00WAVE%d" % number
+        ok(app.post(f"/drive/files/{source['id']}/versions", files={"file": ("call.wav", content)}, headers=app.owner), 201)
+    taken: list[list[str]] = []
+    real = FileStore.lock_all
+
+    def lock_all(self, keys, **options):
+        taken.append(list(keys))
+        return real(self, keys, **options)
+
+    monkeypatch.setattr(FileStore, "lock_all", lock_all)
+    other = folder(app, "Khác")
+    ok(move(app, source, other))
+    moved = taken[0]
+    assert transcript["id"] in moved and translation["id"] in moved and len(moved) <= 6, moved
+    assert folders_of(app, [source, transcript, translation]) == {other}
+
+
+def test_a_trashed_transcript_made_again_brings_its_translation_back(tmp_path):
+    app, (source, transcript, translation) = recording(tmp_path)
+    ok(trash(app, transcript))
+    assert statuses(app, translation) == ["trashed"]
+    client = SimpleNamespace(transcribe=lambda *_a, **_k: "The warehouse now opens at ten on Tuesday.")
+    services = app.app.state.registry.default_services
+    again = save_transcript(services, client, source["id"], source["version"])
+    assert again.id == transcript["id"] and again.status == "active"
+    assert statuses(app, translation) == ["active"] and detail(app, translation["id"])

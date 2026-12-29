@@ -129,6 +129,7 @@ def register(
         ctx, svc = resolve(request, "editor")
         check_upload(file, settings)
         doc = svc.drive.add_version(identity, file.filename or "", file.file, ctx.actor)
+        app.state.job_queue.video_by_itself(app.state.registry, svc, doc)
         return svc.drive.file_view(doc)
 
     # --- Trash ---
