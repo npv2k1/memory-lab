@@ -306,3 +306,83 @@ def test_drive_folder_upload_preview_ask_trash_and_history(page):
     page.goto(folder_url)
     expect(note_row.locator(".ml-drive__c-state")).to_contain_text("Tìm được", timeout=15000)
     assert errors == []
+
+
+def test_api_key_survives_reload_until_removed(page):
+    from playwright.sync_api import expect
+
+    sent = []
+
+    def forward(route):
+        # The E2E server has no such key, so note it and pass the request on without it.
+        headers = dict(route.request.headers)
+        sent.append(headers.pop("x-api-key", None))
+        route.continue_(headers=headers)
+
+    page.route("**/api/**", forward)
+    open_app(page)
+    nav(page, "settings")
+    key = page.locator("#api-key")
+    expect(page.locator("#btn-forget-key")).to_be_hidden()
+    key.fill("mlab_e2e_key")
+    page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    expect(page.locator("#btn-forget-key")).to_be_visible()
+    expect(key).to_have_value("")  # never shown again
+
+    sent.clear()
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Đã kết nối API", timeout=15000)
+    assert sent and set(sent) == {"mlab_e2e_key"}
+
+    # Saving the form with the key field left empty keeps the key.
+    nav(page, "settings")
+    sent.clear()
+    with page.expect_response("**/api/health"):
+        page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    assert set(sent) == {"mlab_e2e_key"}
+
+    # A different server must never receive it.
+    page.locator("#api-endpoint").fill("/api/")
+    sent.clear()
+    with page.expect_response("**/api/health"):
+        page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    assert set(sent) == {"mlab_e2e_key"}  # only a trailing slash: the same server
+    page.locator("#api-endpoint").fill("/api/other")
+    sent.clear()
+    with page.expect_response("**/api/other/health"):
+        page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    assert set(sent) == {None}
+
+    page.locator("#api-endpoint").fill("/api")
+    key.fill("mlab_e2e_key")
+    page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    page.locator("#btn-forget-key").click()
+    expect(page.locator("#btn-forget-key")).to_be_hidden()
+    sent.clear()
+    page.reload()
+    expect(page.locator("#conn-label")).to_have_text("Đã kết nối API", timeout=15000)
+    assert sent and set(sent) == {None}
+
+
+def test_html_original_is_saved_not_run_where_the_key_is_stored(page):
+    """A blob: page has this origin, so a script in an uploaded HTML file could read the saved key."""
+
+    def forward(route):
+        if route.request.url.endswith("/evil"):
+            return route.fulfill(content_type="text/html", body="<script>opener.stolen = localStorage.mlab_api_key</script>")
+        route.continue_(headers={k: v for k, v in route.request.headers.items() if k != "x-api-key"})
+
+    page.route("**/api/**", forward)
+    open_app(page)
+    nav(page, "settings")
+    page.locator("#api-key").fill("mlab_e2e_key")
+    page.get_by_role("button", name="Lưu và kiểm tra kết nối").click()
+    page.locator("#btn-forget-key").wait_for()
+    page.evaluate(
+        "document.body.insertAdjacentHTML('beforeend',"
+        "'<a id=evil data-source-link target=_blank href=/api/evil style=\"position:fixed;top:0;left:0;z-index:9999\">x</a>')"
+    )
+    with page.expect_download() as download:
+        page.locator("#evil").click()
+    assert download.value.url.startswith("blob:")
+    assert page.evaluate("window.stolen") is None
