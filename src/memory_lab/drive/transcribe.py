@@ -108,6 +108,13 @@ def transcripts_of(store: FileStore, identity: str) -> list[str]:
     return [_transcript_of(identity, version) for version in sorted(versions)]
 
 
+def locked_transcripts(store: FileStore, identity: str) -> list[str]:
+    """The transcripts that exist or have a job record: those a caller has to hold locks for."""
+    records = store.path("drive/transcripts").glob(f"{escape(identity)}-*.json")
+    recorded = {_transcript_of(identity, path.stem.removeprefix(f"{identity}-")) for path in records}
+    return [t for t in transcripts_of(store, identity) if t in recorded or store.path(f"documents/{t}").exists()]
+
+
 def share_transcripts(store: FileStore, identity: str, policy: AccessPolicy | None) -> None:
     """Give the transcripts of a recording its new policy, trashed ones included.
 
@@ -162,4 +169,8 @@ def save_transcript(services: TenantServices, client: TranscriptionClient, ident
             folder_id=source.folder_id,
             access=source.access,
         )
-        return services.drive.revive(doc, source.folder_id) if doc.status == "trashed" else doc
+        if doc.status == "trashed":
+            return services.drive.revive(doc, source.folder_id)
+        if existing:  # a new text of a transcript in the trash: what was trashed with it comes back too
+            services.pipeline.follow_source(output)
+        return doc
