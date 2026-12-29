@@ -128,6 +128,11 @@ export async function apiFetch<T = any>(path: string, init?: RequestInit): Promi
   return res.json();
 }
 
+/** The body of an API answer that is a file, fetched with the connection's headers. */
+export async function apiBlob(path: string): Promise<Blob> {
+  return (await request(apiBase() + path)).blob();
+}
+
 export function jsonBody(method: string, body: unknown): RequestInit {
   return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }

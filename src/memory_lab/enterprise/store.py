@@ -314,7 +314,12 @@ class EnterpriseStore:
     def claim_next_queued_job(self, worker_id: str) -> dict[str, Any] | None:
         now = utc_now_iso()
         with self._conn() as conn:
-            row = self._fetchone(conn, "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
+            # Photo jobs only add to files that can already be searched: everything else goes first.
+            row = self._fetchone(
+                conn,
+                "SELECT * FROM jobs WHERE status = 'queued' "
+                "ORDER BY CASE WHEN job_type = 'photo' THEN 1 ELSE 0 END, created_at ASC LIMIT 1",
+            )
             if not row:
                 return None
             updated = self._execute(

@@ -36,6 +36,9 @@ SCAN_TEXT_CHARS = 200
 SCAN_IMAGE_SHARE = 0.7
 RENDER_DPI = 200
 REDACTED = "[đã che]"
+# What stands in for an image in which nothing was read: it is not text of the image.
+LABELS_PREFIX = "Nhãn ảnh: "
+NOTHING_FOUND = "Ảnh không nhận diện được nội dung"
 
 _OTP = re.compile(r"otpauth(-migration)?://", re.IGNORECASE)
 # A field of a WIFI: code, or a separator. Only a quoted password or key may hold a bare ";": allowing it in
@@ -304,7 +307,7 @@ class AppleParser:
         if not blocks:
             found = _annotations(self.client.classify(content, mime_type))
             labels = [item["label"] for item in found if item.get("label")]
-            text = f"Nhãn ảnh: {', '.join(labels)}" if labels else "Ảnh không nhận diện được nội dung"
+            text = f"{LABELS_PREFIX}{', '.join(labels)}" if labels else NOTHING_FOUND
             blocks.append(block(text, "text"))
         for index, item in enumerate(blocks):
             item.id = f"p{number}:{index}"

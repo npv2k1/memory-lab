@@ -10,6 +10,7 @@ import { createExpense } from '../preview/expense';
 import { createInsights } from '../preview/insights';
 import { createTranslation } from '../preview/translation';
 import { createPanel, type Tab } from '../preview/panel';
+import { createPhoto } from '../preview/photo';
 import type { DocDetail, Viewer } from '../preview/types';
 import { onRunChange, trackRun } from '../runs';
 import { fileTile } from '../ui/fileTile';
@@ -34,6 +35,7 @@ type Session = {
   insights: ReturnType<typeof createInsights> | null;
   actions: { el: HTMLElement; reload: () => unknown; destroy: () => void }[]; // expense draft, translation
   extras: HTMLElement; // the analysis and those, as the panel places them
+  photo: ReturnType<typeof createPhoto> | null;
   settings: Promise<DriveSettings>;
   meta: string[]; // the viewer's words under the file name
   siblings: { prev?: string; next?: string };
@@ -57,6 +59,7 @@ function dispose() {
   session.panel?.destroy();
   session.insights?.destroy();
   for (const part of session.actions) part.destroy();
+  session.photo?.destroy();
   session = null;
 }
 
@@ -80,7 +83,7 @@ function reset() {
 async function load(id: string, wanted: string, doan: number | null, keepFocus = false) {
   dispose();
   const s: Session = (session = {
-    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null,
+    id, wanted, doan, version: '', file: null, spaceName: '', comparable: false, images: true, detail: null, viewer: null, panel: null, insights: null, photo: null,
     actions: [], extras: document.createElement('div'),
     settings: driveApi.settings(), meta: [], siblings: {}, poll: 0,
   });
@@ -131,6 +134,14 @@ async function load(id: string, wanted: string, doan: number | null, keepFocus =
     s.actions = [createExpense({ fileId: id, isCurrent }), createTranslation({ fileId: id, isCurrent, canEdit })];
     s.extras.className = 'fp-extras';
     s.extras.append(s.insights.el, ...s.actions.map((part) => part.el));
+    if (file.kind === 'image') {
+      s.photo = createPhoto({
+        fileId: id,
+        filename: file.filename,
+        version: () => s.version,
+        canEdit: () => s.file!.my_access === 'edit' && myRole !== 'viewer',
+      });
+    }
     s.settings.then((settings) => {
       myRole = settings.my_role;
       if (!alive(s)) return;
@@ -274,6 +285,7 @@ function drawPanel(s: Session) {
     detail: s.file!.search.state === 'storage_only' ? { chunks: [], top_entities: [] } : s.detail,
     selected: s.doan,
     insights: s.extras,
+    photo: s.photo?.el ?? null,
     images: s.images,
   });
 }
@@ -340,6 +352,7 @@ async function refresh(s: Session) {
     drawPanel(s);
     s.insights?.reload(); // processing queues an analysis, and tags decide what is still suggested
     s.actions.forEach((part) => part.reload());
+    s.photo?.reload();
     watchProcessing(s);
     await loadDetail(s);
   } catch (err) {

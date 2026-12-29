@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     ezbookkeeping_token: str = ""  # an API token; never logged or returned
     ezbookkeeping_account_id: str = ""  # preselected in the draft
     ezbookkeeping_category_id: str = ""  # preselected in the draft, an expense sub-category
+    photo_cache_max_bytes: int = Field(default=512 * 1024**2, ge=0)  # derived views of images, per tenant
 
     # --- Enterprise SaaS Multi-Tenancy, Auth, Queue, Object Storage & Observability ---
     auth_mode: Literal["disabled", "enterprise"] = "disabled"

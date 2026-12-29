@@ -12,7 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from apps.api import drive, drive_access, drive_content, drive_expense
+from apps.api import drive, drive_access, drive_content, drive_expense, drive_photos
 from memory_lab.core.config import Settings, resolve_embedding_api_key
 from memory_lab.core.models import (
     BANK_ID_PATTERN,
@@ -1208,6 +1208,7 @@ def create_app(
     drive_content.register(app, resolve, settings=settings, job_queue=job_queue)
     drive_access.register(app, resolve, ent_store=ent_store)
     drive_expense.register(app, resolve, settings=settings)
+    drive_photos.register(app, resolve, settings=settings, job_queue=job_queue)
 
     return app
 

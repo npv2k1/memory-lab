@@ -39,6 +39,9 @@ class SwiftMLError(RuntimeError):
     """Raised when swift-ml is not configured, unreachable, or returns an unusable response."""
 
     safe_to_log = True  # status and error code only, never the server's text
+    status: int | None = None  # of the refusal, when the server answered
+    code: str = ""
+    unreachable: bool = False  # no answer at all: not connected, or timed out
 
 
 class SwiftMLClient:
@@ -246,7 +249,9 @@ class SwiftMLClient:
                         method, f"{self.base_url}{path}", params=params, content=content, headers=headers,
                     )
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
-                raise SwiftMLError(f"Không gọi được swift-ml: {type(exc).__name__}") from exc
+                error = SwiftMLError(f"Không gọi được swift-ml: {type(exc).__name__}")
+                error.unreachable = isinstance(exc, httpx.TransportError)
+                raise error from exc
             span["http_status"] = response.status_code
             span["response_bytes"] = len(response.content)
             if response.is_error:
@@ -339,4 +344,7 @@ def _refusal(response: httpx.Response) -> SwiftMLError:
         text += f" ({code})"
     if response.status_code == 413:
         text += ": tệp quá lớn đối với dịch vụ"
-    return SwiftMLError(text)
+    error = SwiftMLError(text)
+    error.status = response.status_code
+    error.code = code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
+    return error

@@ -130,7 +130,7 @@ def work(app):
     done = []
     while job := app.app.state.job_queue.pop_and_execute(app.app.state.registry):
         done.append(job)
-    return done
+    return [job for job in done if job["job_type"] != "photo"]  # images get one too, see test_photos.py
 
 
 def read(app, doc, who=None):

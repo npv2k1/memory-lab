@@ -18,6 +18,7 @@ export type PanelData = {
   selected: number | null; // chunk index
   insights: HTMLElement; // draws and updates itself; the panel only places it
   images: boolean; // swift-ml is configured
+  photo: HTMLElement | null; // images only; draws and updates itself too
 };
 
 // No browser preview, so there is nothing to draw boxes on.
@@ -155,7 +156,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
       data!.file.search.chunk_count && !storageOnly()
         ? `<a class="ds-text-callout" href="${esc(links.doc(data!.file.id, { v: data!.version }))}">Xem trong Chỉ mục &amp; metadata</a>`
         : '';
-    return `${facts()}${indexed}<div data-insights></div>
+    return `${facts()}${indexed}<div data-photo></div><div data-insights></div>
       ${chips ? `<div class="fp-section"><h3 class="ml-section-label">Thực thể trong tệp</h3><div class="ds-cluster fp-chips">${chips}</div></div>` : ''}
       ${versions()}`;
   }
@@ -266,6 +267,7 @@ export function createPanel(aside: HTMLElement, actions: PanelActions, initial: 
     body.innerHTML = tab === 'info' ? info() : tab === 'chunks' ? chunksTab() : activityTab();
     body.dataset.tab = tab;
     body.querySelector('[data-insights]')?.replaceWith(data.insights);
+    if (data.photo) body.querySelector('[data-photo]')?.replaceWith(data.photo);
     body.scrollTop = at;
     // A list that appears with a chunk already chosen (?doan=) starts at that chunk. Only the panel scrolls.
     const chosen = listed ? null : body.querySelector('[data-chunk][aria-current="true"]');

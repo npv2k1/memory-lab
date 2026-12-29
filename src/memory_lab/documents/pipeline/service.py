@@ -46,6 +46,8 @@ from memory_lab.drive.translate import (
     trashed_with_source,
 )
 from memory_lab.drive.translate import record_key as translation_key
+from memory_lab.drive.photos import drop_vectors as drop_photo_vectors
+from memory_lab.drive.photos import forget as forget_photos
 from memory_lab.providers.swift_ml import SwiftMLClient
 from memory_lab.retrieval.fusion import fuse_evidence
 from memory_lab.retrieval.rerank import RerankPipeline
@@ -880,11 +882,18 @@ class DocumentPipeline:
             if copy.exists() and all(p.name in versions for p in root.iterdir() if p.is_dir()):
                 names = {*doomed.get(copy.name, []), *(p.name for p in copy.iterdir() if p.is_dir())}
                 doomed[copy.name] = sorted(names)
+        documents: list[Document] = []
+        for identity, versions in doomed.items():
+            for version in versions:
+                try:
+                    documents.append(self.store.document(identity, version))
+                except FileNotFoundError:  # directory without metadata
+                    continue
+        drop_photo_vectors(self.store, self.index, self.tenant_id, documents)  # first: if it fails, nothing changed
         namespaces = self._namespaces(list(doomed), runs)
         whole: list[str] = []
         partial: dict[str, list[str]] = {}
         deleted_runs: list[str] = []
-        documents: list[Document] = []
         for identity, versions in doomed.items():
             root = self.store.path(f"documents/{identity}")
             everything = all(p.name in versions for p in root.iterdir() if p.is_dir())
@@ -892,11 +901,8 @@ class DocumentPipeline:
                 whole.append(identity)
             else:
                 partial[identity] = versions
-            for version in versions:
-                try:
-                    documents.append(self.store.document(identity, version))
-                except FileNotFoundError:  # directory without metadata
-                    shutil.rmtree(root / version, ignore_errors=True)
+            for version in set(versions) - {doc.version for doc in documents if doc.id == identity}:
+                shutil.rmtree(root / version, ignore_errors=True)  # directory without metadata
             for run_id, manifest in runs.get(identity, []):
                 run_dir = self.store.path(f"runs/{run_id}")
                 if not run_dir.exists() or not (everything or manifest.get("version") in versions):
@@ -926,6 +932,7 @@ class DocumentPipeline:
         # Translations first: stopped half way, the source is still there to be purged again.
         copies = {output_id(identity) for identity in doomed}
         documents.sort(key=lambda doc: doc.id not in copies)
+        forget_photos(self.store, documents)
         self.store.delete_versions(documents)
         for identity in whole:  # its notes on the translation, purged above
             self.store.path(translation_key(identity)).unlink(missing_ok=True)
