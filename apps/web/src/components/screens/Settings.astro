@@ -62,9 +62,10 @@ const switches = [
       <form id="api-conn-form" class="ml-group">
         <div class="ml-row"><label for="api-endpoint" class="ds-text-body ml-set__label">API Endpoint</label><input id="api-endpoint" class="ds-input ml-set__control" value="/api" /></div>
         <div class="ml-row"><label for="tenant-id" class="ds-text-body ml-set__label">Không gian làm việc (tenant)</label><input id="tenant-id" class="ds-input ml-set__control" placeholder="default" /></div>
-        <div class="ml-row"><label for="api-key" class="ds-text-body ml-set__label">API key hoặc Bearer token</label><input id="api-key" class="ds-input ml-set__control" type="password" autocomplete="off" placeholder="Tuỳ chọn" /></div>
+        <div class="ml-row"><span class="ml-set__label"><label for="api-key" class="ds-text-body">API key hoặc Bearer token</label><span id="api-key-hint" class="ds-text-callout ds-fg-secondary">Lưu trong trình duyệt này cho đến khi bạn xoá. Đừng lưu trên máy dùng chung.</span></span><input id="api-key" class="ds-input ml-set__control" type="password" autocomplete="off" placeholder="Tuỳ chọn" aria-describedby="api-key-hint" /></div>
         <div class="ml-row">
           <span class="ml-set__status" role="status"><span id="set-conn-dot" class="ml-set__dot" aria-hidden="true"></span><span id="set-conn-status" class="ds-text-body">Đang kiểm tra…</span></span>
+          <button id="btn-forget-key" type="button" class="ds-btn ds-btn--ghost ds-btn--sm" hidden>Xoá khoá đã lưu</button>
           <button type="submit" class="ds-btn ds-btn--secondary ds-btn--sm">Lưu và kiểm tra kết nối</button>
         </div>
       </form>

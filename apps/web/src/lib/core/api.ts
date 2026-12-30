@@ -12,19 +12,26 @@ export class ApiError extends Error {
 // ---------- Connection ----------
 const ENDPOINT_KEY = 'mlab_api_endpoint';
 const TENANT_KEY = 'mlab_tenant_id';
-let apiKey = ''; // kept in memory only, never written to storage
+// Kept in this browser until the user removes it. Any script on this origin can read it: see `opensSafely`.
+const API_KEY = 'mlab_api_key';
 
 export type Connection = { endpoint: string; tenant: string; apiKey: string };
 
 export function getConnection(): Connection {
-  return { endpoint: localStorage.getItem(ENDPOINT_KEY) || '/api', tenant: localStorage.getItem(TENANT_KEY) || '', apiKey };
+  return {
+    endpoint: localStorage.getItem(ENDPOINT_KEY) || '/api',
+    tenant: localStorage.getItem(TENANT_KEY) || '',
+    apiKey: localStorage.getItem(API_KEY) || '',
+  };
 }
 
 export function setConnection(next: Connection): void {
   const before = JSON.stringify(getConnection());
   localStorage.setItem(ENDPOINT_KEY, next.endpoint.trim() || '/api');
   localStorage.setItem(TENANT_KEY, next.tenant.trim());
-  apiKey = next.apiKey.trim();
+  const apiKey = next.apiKey.trim();
+  if (apiKey) localStorage.setItem(API_KEY, apiKey);
+  else localStorage.removeItem(API_KEY);
   if (JSON.stringify(getConnection()) !== before) identityChanged();
 }
 
@@ -37,9 +44,9 @@ export function onIdentityChange(fn: () => void): () => void {
   return () => identityListeners.delete(fn);
 }
 
-// Endpoint and tenant are shared by every tab, so a change in another one changes who this one is.
+// The connection is shared by every tab, so a change in another one changes who this one is.
 globalThis.window?.addEventListener('storage', (ev) => {
-  if (ev.key === ENDPOINT_KEY || ev.key === TENANT_KEY) identityChanged();
+  if (ev.key === ENDPOINT_KEY || ev.key === TENANT_KEY || ev.key === API_KEY) identityChanged();
 });
 
 // ---------- Reachability ----------
@@ -82,7 +89,7 @@ export function apiBase(): string {
 
 export function authHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
-  const { tenant } = getConnection();
+  const { tenant, apiKey } = getConnection();
   if (tenant) headers['X-Tenant-ID'] = tenant;
   if (!apiKey) return headers;
   if (apiKey.toLowerCase().startsWith('bearer ')) headers['Authorization'] = apiKey;
@@ -186,16 +193,35 @@ export async function blobUrl(docId: string, version: string): Promise<string> {
 }
 
 /**
+ * Whether a file may open on this origin, as `is_inline` on the server decides it. A blob: URL has the origin of
+ * the page that made it, so a script in an HTML or SVG file would run as this app and could read the API key.
+ */
+function opensSafely(mime: string): boolean {
+  const type = mime.split(';')[0].trim().toLowerCase();
+  if (type === 'application/pdf' || /^(video|audio)\//.test(type)) return true;
+  if (type.startsWith('image/')) return type !== 'image/svg+xml';
+  return type.startsWith('text/') && !/html|xml/.test(type);
+}
+
+/**
  * Open (new tab) or save the file behind `url`. Without auth the browser follows the URL itself;
- * with auth the file is fetched with the headers first. Call it directly from a click.
+ * with auth the file is fetched with the headers first, and one that could run scripts is saved, not opened.
+ * Call it directly from a click.
  */
 export async function openUrl(url: string, { newTab = false, filename = '' } = {}): Promise<void> {
   const direct = !hasAuth();
-  const tab = newTab ? window.open('', '_blank') : null; // before any await, or it is blocked as a pop-up
+  let tab = newTab ? window.open('', '_blank') : null; // before any await, or it is blocked as a pop-up
   try {
     const [path, hash] = url.split('#');
     let target = url;
-    if (!direct) target = URL.createObjectURL(await (await request(path)).blob()) + (hash ? `#${hash}` : '');
+    if (!direct) {
+      const blob = await (await request(path)).blob();
+      if (tab && !opensSafely(blob.type)) {
+        tab.close();
+        tab = null;
+      }
+      target = URL.createObjectURL(blob) + (hash ? `#${hash}` : '');
+    }
     if (tab) {
       tab.location.href = target;
     } else {

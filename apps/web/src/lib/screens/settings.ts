@@ -506,8 +506,18 @@ function initFeatureForm() {
   });
 }
 
+/** The key itself is never put back on screen, only whether one is saved. */
+function renderSavedKey() {
+  const saved = Boolean(getConnection().apiKey);
+  $input('api-key').value = '';
+  $input('api-key').placeholder = saved ? 'Đã lưu khoá' : 'Tuỳ chọn';
+  $('btn-forget-key').hidden = !saved;
+}
+
 export function init() {
   onIdentityChange(forget);
+  onIdentityChange(renderSavedKey);
+  renderSavedKey();
   const connection = getConnection();
   $input('api-endpoint').value = connection.endpoint;
   $input('tenant-id').value = connection.tenant;
@@ -551,13 +561,24 @@ export function init() {
 
   $('btn-storage-check').addEventListener('click', loadStorageStatus);
 
+  $('btn-forget-key').addEventListener('click', () => {
+    setConnection({ ...getConnection(), apiKey: '' });
+    $('api-key').focus();
+    checkHealth();
+    refreshSummary();
+    loadAll();
+    toast('Đã xoá khoá khỏi trình duyệt này', 'ok');
+  });
   $('api-conn-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    setConnection({
-      endpoint: $input('api-endpoint').value,
-      tenant: $input('tenant-id').value,
-      apiKey: $input('api-key').value,
-    });
+    const saved = getConnection();
+    const server = (endpoint: string) => (endpoint.trim() || '/api').replace(/\/$/, '');
+    const endpoint = $input('api-endpoint').value;
+    const sameServer = server(endpoint) === server(saved.endpoint);
+    // An empty key field keeps the saved key, but never hands it to another server.
+    const apiKey = $input('api-key').value.trim() || (sameServer ? saved.apiKey : '');
+    setConnection({ endpoint, tenant: $input('tenant-id').value, apiKey });
+    renderSavedKey();
     $('emb-test-result').textContent = '';
     checkHealth();
     refreshSummary();
