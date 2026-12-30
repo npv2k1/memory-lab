@@ -85,3 +85,60 @@ def test_versions_and_failed_retry(tmp_path):
     with pytest.raises(ValueError):
         store.path('../escape')
     client.close()
+
+
+def test_sparse_index_works_without_embedding_and_retry_builds_dense(tmp_path):
+    from memory_lab.retrieval.embedding import OpenAIEmbeddings
+
+    store = FileStore(tmp_path)
+    embeddings = OpenAIEmbeddings("http://127.0.0.1:1", "", "")
+    client = QdrantClient(":memory:")
+    pipeline = DocumentPipeline(store, embeddings, QdrantIndex(client, "offline"), "offline")
+    with TestClient(create_app(Settings(data_dir=tmp_path, auth_mode="disabled"), pipeline)) as api:
+        doc = api.post("/documents", files={"file": ("offline.txt", b"FROSTQA-7 uses Redis.")}).json()
+        url = f"/documents/{doc['id']}/versions/{doc['version']}"
+        response = api.post(url + "/process", json={"parser": "text"})
+        assert response.status_code == 200, response.text
+        run = response.json()
+        assert run["status"] == "completed"
+        assert run["dense_status"] == "unavailable"
+        assert run["sparse_status"] == "completed"
+        assert not store.path(f"runs/{run['pipeline_run_id']}/vectors.json").exists()
+        for mode in ("sparse", "hybrid", "graph"):
+            hits = api.get("/search", params={"q": "Redis" if mode == "graph" else "FROSTQA-7", "mode": mode}).json()
+            assert hits[0]["chunk"]["document_id"] == doc["id"]
+            assert api.get(hits[0]["source_url"]).content == b"FROSTQA-7 uses Redis."
+        assert api.get("/search", params={"q": "FROSTQA-7", "mode": "dense"}).status_code == 422
+        assert api.get(url + "/detail").json()["latest_run"]["dense_status"] == "unavailable"
+        mcp = api.post("/mcp", json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "document_search", "arguments": {"query": "FROSTQA-7", "mode": "sparse"}},
+        }).json()["result"]
+        assert not mcp["isError"]
+        assert mcp["structuredContent"]["results"][0]["document_id"] == doc["id"]
+
+        # Same-namespace retry (e.g. a temporarily unavailable provider recovers).
+        pipeline.configure_embedding(Embeddings(), "offline")
+        retried = api.post(url + "/process", json={"parser": "text"}).json()
+        assert retried["pipeline_run_id"] == run["pipeline_run_id"]
+        assert retried["dense_status"] == "completed"
+        assert "dense_error" not in retried
+        assert api.get("/search", params={"q": "FROSTQA-7", "mode": "dense"}).json()[0]["chunk"]["document_id"] == doc["id"]
+    client.close()
+
+
+def test_sparse_index_works_during_provider_timeout(tmp_path):
+    import httpx
+
+    class TimeoutEmbedding(Embeddings):
+        def embed(self, texts):
+            raise httpx.ReadTimeout("provider offline")
+
+    store = FileStore(tmp_path)
+    client = QdrantClient(":memory:")
+    pipeline = DocumentPipeline(store, TimeoutEmbedding(), QdrantIndex(client, "timeout"), "timeout")
+    doc = store.ingest("offline.txt", b"FROSTQA-7 uses Redis.")
+    run = pipeline.process(doc.id, doc.version, PipelineConfig(parser="text"))
+    assert run["dense_status"] == "unavailable"
+    assert pipeline.search("FROSTQA-7", 5, mode="sparse")[0].chunk.document_id == doc.id
+    client.close()

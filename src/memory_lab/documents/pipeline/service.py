@@ -30,7 +30,7 @@ from memory_lab.documents.enrichment.extractor import normalize_name
 from memory_lab.documents.enrichment.resolution import canonical_name
 from memory_lab.documents.enrichment.graph_extractor import GraphExtractors
 from memory_lab.documents.enrichment.service import EnrichmentService
-from memory_lab.documents.indexing.service import IndexingService
+from memory_lab.documents.indexing.service import EmbeddingUnavailable, IndexingService
 from memory_lab.documents.normalization.service import NormalizationService
 from memory_lab.documents.parsers.apple import is_scanned_pdf
 from memory_lab.documents.parsers.service import ParsingService
@@ -88,6 +88,7 @@ def _expired(doc: dict) -> bool:
 class LatestRuns(NamedTuple):
     runs: dict[tuple[str, str], str]  # (document_id, version) -> newest completed run
     versions: dict[str, str]  # document_id -> newest version with a completed run
+    pending_dense: frozenset[tuple[str, str]]  # latest run has only sparse/graph search
 
 
 class DocumentPipeline:
@@ -313,11 +314,19 @@ class DocumentPipeline:
                 chunks = self._with_metadata(self.store.document(identity, document_version), chunks, prefix)
                 self._persist_progress(prefix, manifest, stage="index", progress=88, stage_status="running")
                 latest = self.latest_runs()
-                manifest["reused_vectors"] = self.indexing.index(
-                    chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header,
-                    previous_run=latest.runs.get((doc.id, latest.versions.get(doc.id, ""))),
-                )
+                try:
+                    manifest["reused_vectors"] = self.indexing.index(
+                        chunks, prefix, self.namespace, self.index, contextual_header=config.contextual_header,
+                        previous_run=latest.runs.get((doc.id, latest.versions.get(doc.id, ""))),
+                    )
+                    manifest["dense_status"] = "completed"
+                except EmbeddingUnavailable as exc:
+                    # BM25 and graph search do not need embeddings. A retry of this run can
+                    # build the missing vectors from the existing parsing/chunking artifacts.
+                    manifest.update(dense_status="unavailable", dense_error=str(exc))
+                    logger.warning("pipeline_dense_unavailable", extra={"pipeline_run_id": run_id})
                 self.sparse_index.upsert(chunks, self.namespace)
+                manifest["sparse_status"] = "completed"
                 if config.enrich:
                     self._update_graph(doc, run_id, chunks, prefix, manifest)
                 completed_at = utc_now_iso()
@@ -971,7 +980,7 @@ class DocumentPipeline:
         The newest version is the one uploaded last among those with a completed run, so a version
         still being processed does not hide the one that is searchable.
         """
-        newest: dict[tuple[str, str], tuple[str, float, str]] = {}
+        newest: dict[tuple[str, str], tuple[str, float, str, bool]] = {}
         for manifest_path in self.store.path("runs").glob("*/manifest.json"):
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -987,7 +996,10 @@ class DocumentPipeline:
             if not doc_id or not ver:
                 continue
             ts = str(manifest.get("completed_at") or manifest.get("updated_at") or "")
-            candidate = (ts, mtime, manifest.get("pipeline_run_id") or manifest_path.parent.name)
+            candidate = (
+                ts, mtime, manifest.get("pipeline_run_id") or manifest_path.parent.name,
+                manifest.get("dense_status") == "unavailable",
+            )
             newest[(doc_id, ver)] = max(candidate, newest.get((doc_id, ver), candidate))
 
         versions: dict[str, tuple[str, float, str]] = {}
@@ -1003,7 +1015,11 @@ class DocumentPipeline:
             except FileNotFoundError:
                 uploaded = ("", 0.0, ver)
             versions[doc_id] = max(uploaded, versions.get(doc_id, uploaded))
-        return LatestRuns({k: v[2] for k, v in newest.items()}, {k: v[2] for k, v in versions.items()})
+        return LatestRuns(
+            {k: v[2] for k, v in newest.items()},
+            {k: v[2] for k, v in versions.items()},
+            frozenset(k for k, v in newest.items() if v[3]),
+        )
 
     def chunk_with_neighbors(self, chunk_id: str) -> tuple[Chunk, Chunk | None, Chunk | None]:
         """An indexed chunk with the chunks before and after it in the same run."""

@@ -13,6 +13,10 @@ def _embedded_texts(chunks: list[Chunk], contextual_header: bool) -> list[str]:
     return [embedding_text(chunk) if contextual_header else chunk.text for chunk in chunks]
 
 
+class EmbeddingUnavailable(RuntimeError):
+    """Only embedding generation failed; no dense vectors have been written."""
+
+
 class IndexingService:
     def __init__(self, store: FileStore, embedding: EmbeddingProvider):
         self.store, self.embedding = store, embedding
@@ -39,7 +43,13 @@ class IndexingService:
             missing = [text for text in dict.fromkeys(texts) if text not in known]
             reused = sum(text in known for text in texts)
             if missing:
-                known.update(zip(missing, self.embedding.embed(missing), strict=True))
+                try:
+                    known.update(zip(missing, self.embedding.embed(missing), strict=True))
+                except Exception as exc:
+                    # Do not expose provider response bodies, credentials or URLs in a shared manifest.
+                    raise EmbeddingUnavailable(
+                        f"Embedding unavailable ({type(exc).__name__}); configure the provider and retry processing."
+                    ) from exc
             self.store.put(key, [known[text] for text in texts])
         # Upsert even on retry: indexes can be rebuilt independently from artifacts.
         index.upsert(chunks, self.store.get(key), namespace)

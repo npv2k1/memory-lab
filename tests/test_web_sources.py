@@ -406,11 +406,11 @@ def test_server_errors_do_not_count_as_missing(app):
 def test_failed_processing_is_retried_on_refresh(app, monkeypatch):
     use(app, Site({"https://example.com/": html("Home")}))
 
-    def down(_texts):
-        raise RuntimeError("embedding server is down")
+    def down(*_args):
+        raise RuntimeError("vector index is down")
 
     with monkeypatch.context() as patch:
-        patch.setattr(app.pipeline.embedding, "embed", down)
+        patch.setattr(app.pipeline.index, "upsert", down)
         source_id, job = crawl(app)
         assert job["status"] == "failed"
     result = refresh(app, source_id)["result"]
@@ -530,3 +530,22 @@ def test_s3_keeps_a_copy_of_sources(tmp_path):
     assert blobs.sources()["abc"]["root_url"] == "https://example.com/"
     sources.delete("abc")
     assert blobs.sources() == {}
+
+
+def test_refresh_retries_dense_index_for_sparse_ready_page(app, monkeypatch):
+    use(app, Site({"https://example.com/": html("Home")}))
+
+    def down(_texts):
+        raise RuntimeError("embedding server is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.pipeline.embedding, "embed", down)
+        source_id, job = crawl(app)
+        assert job["status"] == "completed"
+        assert app.get("/search", params={"q": "garage", "mode": "sparse"}).json()
+        assert app.get("/runs").json()[0]["dense_status"] == "unavailable"
+
+    result = refresh(app, source_id)["result"]
+    assert (result["unchanged"], result["failed"]) == (1, 0)
+    assert app.get("/runs").json()[0]["dense_status"] == "completed"
+    assert app.get("/search", params={"q": "garage", "mode": "dense"}).json()

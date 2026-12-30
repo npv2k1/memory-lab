@@ -104,8 +104,9 @@ class MemoryRecordStore:
 
     Records are cached in process memory so that search does not re-read and re-parse every
     record file on each call. The cache stays coherent with writes from other processes
-    (API, worker) sharing the same directory: each read stats the records directory and only
-    re-parses files whose ``(mtime_ns, size)`` changed, dropping files that disappeared.
+    (API, worker) sharing the same directory: each read scans the records directory and only
+    re-parses files whose identity or timestamps changed, dropping files that disappeared.
+    Directory timestamps alone are not reliable on all filesystems.
     Cached records are shared objects; callers must treat them as read-only.
     """
 
@@ -115,8 +116,7 @@ class MemoryRecordStore:
         self.bank_id = bank_id
         self._lock = threading.RLock()
         self._records: dict[str, MemoryRecord] = {}
-        self._stats: dict[str, tuple[int, int]] = {}
-        self._dir_signature: tuple[int, int] | None = None
+        self._stats: dict[str, tuple[int, int, int, int]] = {}
         self._sorted: list[MemoryRecord] | None = None
 
     def _key(self, memory_id: str) -> str:
@@ -126,39 +126,31 @@ class MemoryRecordStore:
     def _dir(self) -> Path:
         return self.store.path(f"{self.prefix}/records")
 
-    def _signature(self) -> tuple[int, int] | None:
-        try:
-            st = os.stat(self._dir)
-        except FileNotFoundError:
-            return None
-        return (st.st_mtime_ns, st.st_ino)
-
     def _refresh(self) -> None:
-        """Bring the cache in line with the directory, parsing only changed files."""
-        signature = self._signature()
-        if signature is not None and signature == self._dir_signature:
-            return
+        """Scan for changes without relying on directory mtime (e.g. overlay filesystems)."""
         seen: set[str] = set()
         changed = False
-        if signature is not None:
-            with os.scandir(self._dir) as entries:
+        try:
+            entries = os.scandir(self._dir)
+        except FileNotFoundError:
+            entries = None
+        if entries is not None:
+            with entries:
                 for entry in entries:
                     name = entry.name
                     if not name.endswith(".json") or name.startswith("."):
                         continue
                     memory_id = name[: -len(".json")]
-                    seen.add(memory_id)
                     try:
                         st = entry.stat()
-                    except FileNotFoundError:
-                        continue
-                    stat_key = (st.st_mtime_ns, st.st_size)
-                    if self._stats.get(memory_id) == stat_key and memory_id in self._records:
-                        continue
-                    try:
+                        stat_key = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                        if self._stats.get(memory_id) == stat_key and memory_id in self._records:
+                            seen.add(memory_id)
+                            continue
                         record = MemoryRecord.model_validate(json.loads(Path(entry.path).read_text()))
                     except (FileNotFoundError, json.JSONDecodeError):
                         continue
+                    seen.add(memory_id)
                     self._records[memory_id] = record
                     self._stats[memory_id] = stat_key
                     changed = True
@@ -167,33 +159,22 @@ class MemoryRecordStore:
                 self._records.pop(memory_id, None)
                 self._stats.pop(memory_id, None)
                 changed = True
-        self._dir_signature = signature
         if changed:
             self._sorted = None
-
-    def _remember(self, record: MemoryRecord) -> None:
-        try:
-            st = self.store.path(self._key(record.id)).stat()
-            self._stats[record.id] = (st.st_mtime_ns, st.st_size)
-        except FileNotFoundError:
-            self._stats.pop(record.id, None)
-        self._records[record.id] = record
-        self._sorted = None
 
     def invalidate(self) -> None:
         """Drop the cache; the next read reloads from disk."""
         with self._lock:
             self._records.clear()
             self._stats.clear()
-            self._dir_signature = None
             self._sorted = None
 
     def save(self, record: MemoryRecord) -> MemoryRecord:
         with self._lock:
             self.store.put(self._key(record.id), record.model_dump())
-            # Leave the directory signature alone so a concurrent write from another
-            # process is still noticed on the next read; only this file's stat is trusted.
-            self._remember(record)
+            # A concurrent writer can replace the file immediately after this write.
+            # Do not associate our object with a stat from a potentially different file.
+            self._stats.pop(record.id, None)
         return record
 
     def get(self, memory_id: str, *, include_deleted: bool = False) -> MemoryRecord:
@@ -203,7 +184,6 @@ class MemoryRecordStore:
             if record is None:
                 # Fall back to disk for ids that appeared after the last directory scan.
                 record = MemoryRecord.model_validate(self.store.get(self._key(memory_id)))
-                self._remember(record)
         if record.deleted and not include_deleted:
             raise FileNotFoundError(f"Memory not found: {memory_id}")
         return record

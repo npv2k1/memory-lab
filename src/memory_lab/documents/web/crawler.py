@@ -91,7 +91,10 @@ class WebCrawler:
         pages = dict(source.pages)
         counts = dict.fromkeys(("added", "updated", "unchanged", "missing", "deleted", "failed"), 0)
         errors: list[str] = []
-        self._processed = set(self.pipeline.latest_runs().runs)
+        latest = self.pipeline.latest_runs()
+        # Unchanged pages are already searchable in BM25, but need a dense retry
+        # after the embedding provider recovers.
+        self._processed = set(latest.runs) - latest.pending_dense
         trashed = self.store.trashed()
         host = urlsplit(source.root_url).netloc
         queue = deque([(source.root_url, 0)])

@@ -8,12 +8,15 @@ from memory_lab.core.models import (
     Document,
     DocumentStatus,
     EnrichmentArtifact,
+    Entity,
+    Relation,
     MemoryStrategyName,
     NormalizedDocument,
     SearchMode,
     VersionScope,
 )
 from memory_lab.documents.enrichment.extractor import (
+    NonGenerativeExtractor,
     PREDICATE_LABELS_VI,
     fold_ascii,
     normalize_name,
@@ -31,6 +34,39 @@ from memory_lab.storage.filesystem.store import FileStore
 
 TableViewName = Literal["entities", "relations", "chunks", "memories", "timeline"]
 KnowledgeSourceFilter = Literal["all", "documents", "memory"]
+
+
+def _relation_key(rel: Relation) -> tuple[str, str, str]:
+    subject, obj = normalize_name(rel.subject), normalize_name(rel.object)
+    if rel.predicate == "co_occurs_with":
+        subject, obj = sorted((subject, obj))
+    return subject, rel.predicate, obj
+
+
+def _relation_sentences(text: str, entities: list[Entity], relations: list[Relation]) -> dict[tuple[str, str, str], str]:
+    """Find real sentences supporting the *whole triple*, including for older artifacts.
+
+    A subject mention (or even both endpoints) alone is not evidence of a predicate.
+    When the extractor cannot reproduce a relation within a single sentence, keep
+    the source reference but do not invent a quote.
+    """
+    wanted = {_relation_key(rel) for rel in relations}
+    found: dict[tuple[str, str, str], str] = {}
+    if not wanted:
+        return found
+    extractor = NonGenerativeExtractor()
+    # Entity types can be changed by extract_relations; never mutate stored entities.
+    copies = [entity.model_copy() for entity in entities]
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if not sentence.strip():
+            continue
+        for rel in extractor.extract_relations(sentence, copies):
+            key = _relation_key(rel)
+            if key in wanted:
+                found.setdefault(key, " ".join(sentence.split()))
+        if wanted <= found.keys():
+            break
+    return found
 
 
 class KnowledgeService:
@@ -284,6 +320,9 @@ class KnowledgeService:
                     "stages": run.get("stages") or {},
                     "chunk_count": run.get("chunk_count", 0),
                     "enrichment_summary": run.get("enrichment_summary"),
+                    "dense_status": run.get("dense_status"),
+                    "sparse_status": run.get("sparse_status"),
+                    "dense_error": run.get("dense_error"),
                     "parser": cfg.get("parser"),
                     "chunker": cfg.get("chunker"),
                     "updated_at": run.get("completed_at") or run.get("updated_at") or run.get("started_at"),
@@ -522,7 +561,12 @@ class KnowledgeService:
                 existing["weight"] += 1
                 existing["confidence"] = max(existing["confidence"], round(float(confidence), 3))
                 if not existing["evidence_sentence"] and evidence_sentence:
-                    existing["evidence_sentence"] = evidence_sentence
+                    existing.update(
+                        evidence_sentence=evidence_sentence,
+                        evidence_id=evidence_id,
+                        source_label=source_label,
+                        source_type=src_kind,
+                    )
 
         # 1. Aggregate Document Enrichments (chunk-level mentions so mention counts & quoted sentences are real!)
         if source in ("all", "documents"):
@@ -536,12 +580,13 @@ class KnowledgeService:
                         for entity in ec.entities:
                             sent = extract_evidence_sentence(chunk_text, entity.name) if chunk_text else ""
                             ensure_node(entity.normalized_name, entity.name, entity.type, "document", label, sent)
+                        sentences = _relation_sentences(chunk_text, ec.entities, ec.relations)
                         for rel in ec.relations:
                             if not include_cooccurrence and rel.predicate == "co_occurs_with":
                                 continue
                             subj = normalize_name(rel.subject)
                             obj = normalize_name(rel.object)
-                            sent = extract_evidence_sentence(chunk_text, rel.subject) if chunk_text else ""
+                            sent = sentences.get(_relation_key(rel), "")
                             record_edge(
                                 subj, rel.subject, rel.predicate, obj, rel.object,
                                 rel.confidence, "document", ec.chunk_id, label, sent,
@@ -565,10 +610,11 @@ class KnowledgeService:
                 for entity in record.entities:
                     sent = extract_evidence_sentence(record.content, entity.name)
                     ensure_node(entity.normalized_name, entity.name, entity.type, "memory", label, sent)
+                sentences = _relation_sentences(record.content, record.entities, record.relations)
                 for rel in record.relations:
                     if not include_cooccurrence and rel.predicate == "co_occurs_with":
                         continue
-                    sent = extract_evidence_sentence(record.content, rel.subject)
+                    sent = sentences.get(_relation_key(rel), "")
                     record_edge(
                         normalize_name(rel.subject), rel.subject, rel.predicate,
                         normalize_name(rel.object), rel.object,

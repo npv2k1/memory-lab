@@ -30,6 +30,9 @@ export type Run = {
   completed_at?: string;
   updated_at?: string | null;
   error_message?: string | null;
+  dense_status?: string;
+  sparse_status?: string;
+  dense_error?: string;
   graph_error?: string;
   storage_error?: string;
   reused_vectors?: number;
@@ -204,9 +207,13 @@ export function runDetails(run: Run): string {
   if (run.completed_at) facts.push(['Hoàn tất', formatDateTime(run.completed_at)]);
   if (duration(run)) facts.push(['Tổng thời gian', duration(run)]);
   if (run.reused_vectors) facts.push(['Vector dùng lại', formatNumber(run.reused_vectors)]);
+  if (run.status === 'completed' && run.sparse_status === 'completed') facts.push(['Tìm theo từ khóa', 'Sẵn sàng']);
+  if (run.status === 'completed' && run.dense_status === 'completed') facts.push(['Tìm theo vector', 'Sẵn sàng']);
+  if (run.status === 'completed' && run.dense_status === 'unavailable') facts.push(['Tìm theo vector', 'Chưa sẵn sàng']);
   const problems = [run.error_message, run.graph_error && `Đồ thị: ${run.graph_error}`, run.storage_error && `Lưu lên S3: ${run.storage_error}`];
   return `<ul class="dd-run__stages ds-text-callout">${stages}</ul>
     <dl class="dd-run__facts ds-text-callout">${facts.map(([k, v]) => `<div><dt class="ds-fg-secondary">${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+    ${run.status === 'completed' && run.dense_status === 'unavailable' ? '<p class="ds-text-callout dd-muted">Tìm kiếm từ khóa vẫn hoạt động. Kiểm tra cấu hình embedding rồi xử lý lại để bật tìm kiếm vector.</p>' : ''}
     ${problems.filter(Boolean).map((p) => `<p class="ds-text-callout dd-danger">${esc(p)}</p>`).join('')}`;
 }
 

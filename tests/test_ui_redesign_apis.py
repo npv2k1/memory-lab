@@ -206,3 +206,26 @@ def test_documents_status_detail_topics_ego_graph_and_ask_search(tmp_path: Path)
     assert "prev_text" in first_hit["adjacent"]
     assert "next_text" in first_hit["adjacent"]
     assert isinstance(first_hit["entities"], list)
+
+
+def test_relation_evidence_quotes_the_actual_predicate_for_document_and_memory(tmp_path):
+    text = (
+        "Dispatch Service and Redis are listed in the overview. "
+        "Dispatch Service dùng Redis để giữ vị trí tài xế theo thời gian thực."
+    )
+    with _make_client(tmp_path) as client:
+        doc = client.post("/documents", files={"file": ("dispatch.txt", text.encode())}).json()
+        run = client.post(
+            f"/documents/{doc['id']}/versions/{doc['version']}/process",
+            json={"parser": "text", "chunker": "fixed", "chunk_size": 1000, "overlap": 0},
+        )
+        assert run.status_code == 200, run.text
+        mem = client.post("/memory/store", json={"content": text, "strategy": "zero_token"})
+        assert mem.status_code == 201, mem.text
+        for source in ("documents", "memory"):
+            graph = client.get("/knowledge/graph", params={"source": source}).json()
+            edge = next(
+                e for e in graph["edges"]
+                if (e["source"], e["predicate"], e["target"]) == ("dispatch service", "uses", "redis")
+            )
+            assert edge["evidence_sentence"] == "Dispatch Service dùng Redis để giữ vị trí tài xế theo thời gian thực."

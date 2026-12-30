@@ -198,6 +198,7 @@ Mọi request API và các lời gọi bên trong (`embedding`, `qdrant`, `memor
 
 ### Provider fallback
 
+- Nếu không cấu hình được embedding hoặc provider embedding lỗi khi xử lý tài liệu, BM25 và đồ thị (khi bật enrich) vẫn lập chỉ mục. Run hoàn tất có `sparse_status=completed` và `dense_status=unavailable` kèm `dense_error`; tìm kiếm hybrid hạ cấp về sparse, còn dense cần provider. Xử lý lại tài liệu sau khi provider hoạt động để tạo vector; với nguồn web, lần refresh tiếp theo thử lại. Đổi model/namespace vẫn cần xử lý lại tài liệu trong namespace mới.
 - Khi provider lỗi (thiếu key, key bị từ chối, sai URL, timeout), classifier dùng rules và reranker `cross_encoder` dùng `feature`, store/search vẫn chạy. Mỗi tiến trình ghi **một** warning cho mỗi thành phần (logger `memory_lab.providers`), lần sau chỉ đếm.
 - `GET /settings/providers` (role `viewer`): backend đang dùng, `key_configured`, `fallback_count`, `last_fallback_reason`, `last_fallback_at`, `degraded`.
 - `GET /ready` có thêm `provider_degraded`: danh sách thành phần đang chạy fallback vì lỗi (không chứa lý do chi tiết).
