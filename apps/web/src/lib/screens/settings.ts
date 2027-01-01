@@ -9,6 +9,7 @@ import { driveApi, type DriveSettings, type Space } from '../core/types';
 import { DEFAULT_SIZES } from '../reprocess';
 import { checkHealth } from '../shell';
 import { createSegmented } from '../ui/segmented';
+import { confirmDialog } from '../ui/dialog';
 import { openFaceSheet } from '../ui/faceSheet';
 import { errorState, skeleton } from '../ui/states';
 import { createSwitch } from '../ui/switch';
@@ -281,6 +282,7 @@ function connectionStatus(state: '' | 'is-ok' | 'is-err', text: string) {
 
 /** The drive settings answer both "can we reach the server" and "who am I". */
 async function loadDriveSettings(): Promise<boolean> {
+  clearRoomBanks();
   const mine = seq;
   connectionStatus('', 'Đang kiểm tra…');
   $('drive-limits').innerHTML = `<div class="ml-group">${skeleton(3)}</div>`;
@@ -288,6 +290,9 @@ async function loadDriveSettings(): Promise<boolean> {
     const settings = await driveApi.settings();
     if (mine !== seq) return true;
     canEdit = settings.my_role !== 'viewer';
+    $('room-banks').hidden = settings.my_role !== 'admin';
+    $('room-banks-auth').hidden = settings.auth_enabled;
+    if (settings.my_role === 'admin' && settings.auth_enabled) void loadRoomBanks();
     // An administrator keeps the way to delete face data when the Mac is no longer configured.
     showFaces = settings.swift_ml || settings.my_role === 'admin';
     connectionStatus('is-ok', 'Đã kết nối');
@@ -301,6 +306,102 @@ async function loadDriveSettings(): Promise<boolean> {
     showError($('drive-limits'), 'Không đọc được giới hạn tệp', err, loadDriveSettings);
     showError($('set-space-list'), 'Không đọc được danh sách không gian', err, loadDriveSettings);
     return false;
+  }
+}
+
+/* ---------- VDaily room banks: operator metadata only ---------- */
+
+type RoomBank = {
+  room_id: string; document_count: number; storage_bytes: number;
+  indexed_count: number; failed_count: number; failed_document_ids: string[]; suspended: boolean;
+};
+
+function clearRoomBanks() {
+  $('room-banks').hidden = true;
+  $input('room-banks-secret').value = '';
+  $('room-bank-list').replaceChildren();
+  $<HTMLButtonElement>('room-banks-refresh').disabled = false;
+}
+
+function roomRow(bank: RoomBank): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'ml-group';
+  const label = bank.suspended ? 'Mở lại' : 'Tạm khóa';
+  row.innerHTML = `<div class="ml-row">
+    <span class="ml-set__label">
+      <span class="ds-text-body">${esc(bank.room_id)}</span>
+      <span class="ds-text-callout ds-fg-secondary">
+        ${bank.suspended ? 'Đã khóa' : 'Đang mở'} · ${formatBytes(bank.storage_bytes)}
+        · ${formatNumber(bank.indexed_count)}/${formatNumber(bank.document_count)} tệp đã lập chỉ mục
+        · ${formatNumber(bank.failed_count)} lỗi
+      </span>
+    </span>
+    <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm">${label}</button>
+  </div>`;
+  const path = '/' + encodeURIComponent(bank.room_id);
+  row.querySelector('button')!.onclick = async () => {
+    const mine = seq;
+    const ok = await confirmDialog({
+      title: label + ' kho tri thức?',
+      message: bank.suspended
+        ? `Cho phép phòng ${bank.room_id} đọc, tải lên và tìm kiếm trở lại.`
+        : `Phòng ${bank.room_id} sẽ không thể xem, tải lên hoặc tìm tài liệu. Không xóa dữ liệu.`,
+      confirmLabel: label, destructive: !bank.suspended,
+    });
+    if (ok && mine === seq) void loadRoomBanks(path, jsonBody('PATCH', { suspended: !bank.suspended }));
+  };
+  for (const id of bank.failed_document_ids) {
+    const item = document.createElement('div');
+    item.className = 'ml-row';
+    item.innerHTML = `<span class="ml-set__label ds-text-callout">Mã tệp lỗi: ${esc(id)}</span>
+      <button type="button" class="ds-btn ds-btn--secondary ds-btn--sm">Lập lại chỉ mục</button>`;
+    item.querySelector('button')!.onclick = () => {
+      void loadRoomBanks(`${path}/documents/${encodeURIComponent(id)}/reindex`, { method: 'POST' });
+    };
+    row.append(item);
+  }
+  return row;
+}
+
+async function loadRoomBanks(path = '', action?: RequestInit) {
+  const mine = seq;
+  const box = $('room-bank-list');
+  const refresh = $<HTMLButtonElement>('room-banks-refresh');
+  if (refresh.disabled || $('room-banks').hidden) return;
+  const headers: Record<string, string> = {};
+  if (!$('room-banks-auth').hidden) {
+    const secret = $input('room-banks-secret').value.trim();
+    if (!secret) {
+      box.textContent = 'Nhập khóa quản trị máy chủ để xem danh sách.';
+      return;
+    }
+    headers['X-Admin-Secret'] = secret;
+  }
+  refresh.disabled = true;
+  box.innerHTML = skeleton(2);
+  try {
+    if (action) {
+      await apiFetch('/admin/rooms' + path, {
+        ...action, headers: { ...action.headers, ...headers }, redirect: 'error',
+      });
+      if (mine !== seq) return;
+      toast(action.method === 'PATCH' ? 'Đã đổi quyền truy cập.' : 'Đã lập lại chỉ mục.', 'ok');
+    }
+    const { rooms } = await apiFetch<{ rooms: RoomBank[] }>('/admin/rooms', {
+      headers, cache: 'no-store', redirect: 'error',
+    });
+    if (mine !== seq) return;
+    box.replaceChildren(...rooms.map(roomRow));
+    if (!rooms.length) box.textContent = 'Chưa có kho tri thức phòng.';
+  } catch (err) {
+    if (mine !== seq) return;
+    if (err instanceof ApiError && err.status === 404 && !action) {
+      box.textContent = 'Máy chủ chưa bật tích hợp phòng VDaily.';
+    } else {
+      showError(box, 'Không thể cập nhật kho tri thức phòng', err, () => void loadRoomBanks());
+    }
+  } finally {
+    if (mine === seq) refresh.disabled = false;
   }
 }
 
@@ -433,6 +534,7 @@ async function loadAll(): Promise<boolean> {
 /** Another server, tenant or key: nothing read with the old one may stay on the page. */
 function forget() {
   seq++;
+  clearRoomBanks();
   canEdit = true; // until the new identity says otherwise
   featureKeys = {};
   savedFeatures = null;
@@ -516,6 +618,7 @@ function renderSavedKey() {
 
 export function init() {
   onIdentityChange(forget);
+  $('room-banks-refresh').addEventListener('click', () => void loadRoomBanks());
   onIdentityChange(renderSavedKey);
   renderSavedKey();
   const connection = getConnection();
@@ -599,4 +702,5 @@ export function show(_route: Route) {
 
 export function hide() {
   seq++;
+  clearRoomBanks();
 }

@@ -208,6 +208,26 @@ const switches = [
       <div id="set-space-list"></div>
     </section>
 
+    <section id="room-banks" class="ml-set__section" aria-labelledby="room-banks-title" hidden>
+      <h2 class="ml-section-label" id="room-banks-title">Quản trị · Kho tri thức phòng</h2>
+      <div class="ml-group">
+        <div class="ml-row">
+          <span class="ml-set__label ds-text-callout ds-fg-secondary">
+            Chỉ hiển thị mã phòng, dung lượng tệp gốc và trạng thái chỉ mục. Không hiển thị tên hay nội dung tệp.
+          </span>
+          <button type="button" id="room-banks-refresh" class="ds-btn ds-btn--secondary ds-btn--sm">Tải danh sách</button>
+        </div>
+        <div id="room-banks-auth" class="ml-row" hidden>
+          <label for="room-banks-secret" class="ml-set__label">
+            <span class="ds-text-body">Khóa quản trị máy chủ</span>
+            <span class="ds-text-callout ds-fg-secondary">Không lưu khóa. Xóa khỏi trang khi rời Cài đặt.</span>
+          </label>
+          <input type="password" id="room-banks-secret" autocomplete="off" class="ds-input ml-set__control" />
+        </div>
+      </div>
+      <div id="room-bank-list" aria-live="polite"></div>
+    </section>
+
     <section class="ml-set__section" aria-labelledby="set-storage">
       <h2 class="ml-section-label" id="set-storage">Kho tệp gốc</h2>
       <div class="ml-group ml-set__storage">

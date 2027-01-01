@@ -1207,7 +1207,7 @@ def create_app(
 
     # --- Drive; further Drive modules (previews, sharing, activity) register here ---
 
-    rooms.register(app, settings, store, memory)
+    rooms.register(app, settings, store, memory, resolve_admin)
     drive.register(app, resolve, settings=settings, feature_settings=feature_settings)
     drive_content.register(app, resolve, settings=settings, job_queue=job_queue)
     drive_access.register(app, resolve, ent_store=ent_store)

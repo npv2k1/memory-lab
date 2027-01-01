@@ -1,5 +1,6 @@
 """Internal Room API. Web authenticates room members; only its workload may call this API."""
 
+from collections.abc import Callable
 from contextlib import closing
 import hmac
 import shutil
@@ -20,6 +21,11 @@ from memory_lab.memory.service import MemoryService
 from memory_lab.retrieval.sparse import BM25Index
 from memory_lab.storage.blob import DocumentBlobs
 from memory_lab.storage.filesystem.store import FileStore
+
+
+class RoomAccess(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    suspended: bool
 
 
 class RoomSearch(BaseModel):
@@ -72,7 +78,29 @@ def _info(store: FileStore, doc: Document) -> dict:
     return {"document_id": doc.id, "filename": doc.filename, "version": 1, "status": "ready" if ready else "failed"}
 
 
-def register(app: FastAPI, settings: Settings, root: FileStore, memory: MemoryService) -> None:
+def _suspended(store: FileStore) -> bool:
+    return store.path("suspended.json").exists()
+
+
+def _status(store: FileStore, bank: str, *, admin: bool = False) -> dict:
+    # Indexing is synchronous under the room lock. An unmarked upload needs retry.
+    docs = [versions[-1] for versions in store.files().values()
+            if versions[-1].bank_id == bank and versions[-1].status == "active"]
+    failed = [doc.id for doc in docs if not store.path(f"indexed/{doc.id}.json").exists()]
+    result = {
+        "bank_id": bank,
+        "document_count": len(docs),
+        "storage_bytes": sum(doc.size_bytes or 0 for doc in docs),
+        "failed_count": len(failed),
+        "suspended": _suspended(store),
+    }
+    if admin:
+        result.update(room_id=bank.removeprefix("room-"), indexed_count=len(docs) - len(failed),
+                      failed_document_ids=failed)
+    return result
+
+
+def register(app: FastAPI, settings: Settings, root: FileStore, memory: MemoryService, resolve_admin: Callable) -> None:
     token = settings.vdaily_room_service_token.strip()
     if len(token) < 32:
         return
@@ -86,7 +114,9 @@ def register(app: FastAPI, settings: Settings, root: FileStore, memory: MemorySe
 
     router = APIRouter(prefix="/internal/rooms/{room_id}", dependencies=[Depends(authorize)], include_in_schema=False)
 
-    def room_store(bank: str, *, provision: bool = False, deleting: bool = False) -> FileStore:
+    def room_store(
+        bank: str, *, provision: bool = False, deleting: bool = False, management: bool = False,
+    ) -> FileStore:
         # Separate from the public tenants directory, default bank, MCP registry and S3 key space.
         if not deleting and root.path(f"room-tombstones/{bank}.json").exists():
             raise HTTPException(410, "Room deleted")
@@ -101,12 +131,21 @@ def register(app: FastAPI, settings: Settings, root: FileStore, memory: MemorySe
             )
         store = FileStore(path, blobs)
         if not deleting:
+            if not (management or provision) and _suspended(store):
+                raise HTTPException(423, "Room bank suspended")
             registry = MemoryService(store, memory.vector.embedding, None, bank)
             if provision:
                 registry.create_bank(bank)
             elif not registry.bank_exists(bank):
                 raise HTTPException(404, "Room not provisioned")
         return store
+
+    @router.get("/status")
+    def status(room_id: UUID, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        bank = f"room-{room_id}"
+        with root.lock(bank):
+            return _status(room_store(bank, management=True), bank)
 
     @router.put("")
     def provision(room_id: UUID):
@@ -178,3 +217,61 @@ def register(app: FastAPI, settings: Settings, root: FileStore, memory: MemorySe
             ]}
 
     app.include_router(router)
+
+    # Existing operator auth (including its explicit bootstrap check in local mode).
+    # A room workload bearer alone is never an admin credential.
+    admin = APIRouter(prefix="/admin/rooms", dependencies=[Depends(resolve_admin)])
+
+    @admin.get("")
+    def list_banks(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        rooms = []
+        for path in sorted(root.path("room-data").glob("room-*")):
+            try:
+                bank = f"room-{UUID(path.name.removeprefix('room-'))}"
+            except ValueError:
+                continue
+            if path.name != bank or not path.is_dir():
+                continue
+            with root.lock(bank):
+                try:
+                    store = room_store(bank, management=True)
+                except HTTPException as exc:
+                    if exc.status_code in (404, 410):  # concurrently removed
+                        continue
+                    raise
+                rooms.append(_status(store, bank, admin=True))
+        return {"rooms": rooms}
+
+    @admin.patch("/{room_id}")
+    def change_access(room_id: UUID, payload: RoomAccess):
+        bank = f"room-{room_id}"
+        with root.lock(bank):
+            store = room_store(bank, management=True)
+            if payload.suspended:
+                store.put("suspended.json", {"suspended": True})
+            else:
+                store.path("suspended.json").unlink(missing_ok=True)
+            return _status(store, bank, admin=True)
+
+    @admin.post("/{room_id}/documents/{document_id}/reindex")
+    def reindex(room_id: UUID, document_id: str):
+        bank = f"room-{room_id}"
+        with root.lock(bank):
+            store = room_store(bank, management=True)
+            versions = store.files().get(document_id)
+            if not versions or versions[-1].bank_id != bank or versions[-1].status != "active":
+                raise HTTPException(404, "Document not found")
+            doc = versions[-1]
+            if store.path(f"indexed/{doc.id}.json").exists():
+                raise HTTPException(409, "Document already indexed")
+            try:
+                with store.raw_path(doc).open("rb") as source:
+                    pages = _pages(UploadFile(file=source, filename=doc.filename), settings)
+                _index(store, doc, pages)
+            except Exception:
+                # Neither parser diagnostics nor storage errors may expose the file to operators.
+                raise HTTPException(422, "Could not re-index this document") from None
+            return _status(store, bank, admin=True)
+
+    app.include_router(admin)
