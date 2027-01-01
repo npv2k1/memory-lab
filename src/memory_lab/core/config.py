@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me-enterprise-jwt-secret"
     jwt_ttl_seconds: int = 3600
     admin_bootstrap_key: str = ""
+    vdaily_room_service_token: str = Field(default="", repr=False)
     default_tenant_id: str = "default"
     database_url: str = ""
     redis_url: str = ""
